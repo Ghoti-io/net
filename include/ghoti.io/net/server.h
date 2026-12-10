@@ -222,7 +222,9 @@ typedef struct GNIO_ServerStats {
   uint64_t refused_total;        ///< Closed past `max_connections`.
   uint64_t refused_address;      ///< Closed past `max_connections_per_address`.
   uint64_t refused_proxy;        ///< Closed past `max_connections_per_proxy`.
-  uint64_t refused_memory;       ///< Closed for want of memory.
+  /** Closed for want of memory: also each connection reset from the
+   *  backlog when the accept itself could not allocate its socket. */
+  uint64_t refused_memory;
   /** Closed because the budget was pressed (`budget_pressure_permille`). */
   uint64_t refused_pressure;
   uint64_t refused_source;       ///< PROXY listener: closed, from an unlisted source.

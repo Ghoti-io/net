@@ -29,6 +29,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -1079,6 +1080,180 @@ TEST(ServerBackoff, AnAcceptThatCannotStartOnABadSocketFailsTheListener) {
 }
 
 // Every error the classification lists, and the default, on both tables.
+namespace starve {
+std::atomic<bool> refuse{false};
+void * m(void *, size_t n) { return refuse ? nullptr : std::malloc(n ? n : 1); }
+void * c(void *, size_t n, size_t z) {
+  return refuse ? nullptr : std::calloc(n ? n : 1, z ? z : 1);
+}
+void * r(void *, void * p, size_t n) {
+  return refuse ? nullptr : std::realloc(p, n ? n : 1);
+}
+void f(void *, void * p) { std::free(p); }
+std::atomic<int> listener_failed{0};
+std::atomic<int> last_error{0};
+// The pause's timer cannot be started while this is set.
+std::atomic<bool> no_timer{false};
+std::atomic<int> timers_refused{0};
+GCU_Loop_Result timer_start(GCU_Loop * loop, GCU_Loop_Op * op, uint64_t ms) {
+  if (no_timer) {
+    timers_refused++;
+    return GCU_LOOP_ERR_OOM;
+  }
+  return gcu_loop_timer_start(loop, op, ms);
+}
+
+// A server whose allocator can be made to refuse everything, listening on
+// one loop of its own.
+struct Server {
+  GNIO_Allocator a{nullptr, m, c, r, f};
+  GNIO_Server * s = nullptr;
+  GCU_Socket_Address bound{};
+
+  void make(bool seam_timer) {
+    refuse = false;
+    no_timer = false;
+    listener_failed = 0;
+    timers_refused = 0;
+    GNIO_ServerConfig sc;
+    gnio_server_config_default(&sc);
+    sc.allocator = &a;
+    sc.on_event = [](void *, const GNIO_ServerEvent * e) {
+      if (e->kind == GNIO_SERVER_EVENT_LISTENER_FAILED) {
+        listener_failed++;
+        last_error = e->os_error;
+      }
+    };
+    ASSERT_EQ(gnio_server_create(&sc, &s), GNIO_OK);
+    if (seam_timer) {
+      s->timer_start = timer_start;
+    }
+    ASSERT_EQ(gnio_server_run_threads(s, 1), GNIO_OK);
+    GCU_Socket_Address addr;
+    gcu_socket_address_loopback(&addr, GCU_SOCKET_IPV4, 0);
+    GNIO_ListenerConfig lc;
+    std::memset(&lc, 0, sizeof lc);
+    lc.on_accept = [](void *, const GNIO_ConnInfo *, GNIO_ConnHandler * h,
+                       void ** ctx) {
+      std::memset(h, 0, sizeof *h);
+      *ctx = nullptr;
+      return GNIO_OK;
+    };
+    GNIO_Listener * l = nullptr;
+    ASSERT_EQ(gnio_server_listen(s, &addr, &lc, &l), GNIO_OK);
+    ASSERT_EQ(gnio_listener_address(l, &bound), GNIO_OK);
+  }
+
+  ~Server() {
+    refuse = false;
+    no_timer = false;
+    if (!s) {
+      return;
+    }
+    EXPECT_EQ(gnio_server_stop(s, 0), GNIO_OK);
+    EXPECT_EQ(gnio_server_join(s), GNIO_OK);
+    size_t left = 0;
+    EXPECT_EQ(gnio_server_destroy(s, &left), GNIO_OK) << left;
+  }
+
+  std::string counts() {
+    GNIO_ServerStats st = stats_of(s);
+    std::string out = "accepted " + std::to_string(st.accepted)
+        + ", accept_errors " + std::to_string(st.accept_errors)
+        + ", backoffs " + std::to_string(st.backoffs) + ", refused_memory "
+        + std::to_string(st.refused_memory) + ", listener failed "
+        + std::to_string(listener_failed.load()) + " (error "
+        + std::to_string(last_error.load()) + ")";
+    return out;
+  }
+
+  // A client connects while memory is short: what it gets, within 3 s (the
+  // first accept fails at once, and a later one is never more than the
+  // backoff's ceiling, 1 s, away).
+  Got starved_client() {
+    Client cl;
+    if (!cl.connect_to(bound)) {
+      return cl.connect_reset ? Got::RESET : Got::TIMEOUT;
+    }
+    (void)cl.send_text("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    std::string got;
+    return cl.read(got, 3000);
+  }
+
+  // Memory is back: clients connect until one is accepted. A client that
+  // arrives while an accept refused just before is still being handled is
+  // reset with the backlog, as any refused connection is, so a few tries
+  // are allowed; each try that is not accepted must have been told.
+  bool recovers() {
+    for (int i = 0; i < 5; i++) {
+      Client cl;
+      if (!cl.connect_to(bound)) {
+        if (!cl.connect_reset) {
+          return false;
+        }
+        continue;
+      }
+      if (eventually([&] { return stats_of(s).accepted == 1; }, 2000ms)) {
+        return true;
+      }
+      std::string got;
+      Got g = cl.read(got, 100);
+      if (g != Got::RESET && g != Got::END) {
+        return false; // neither accepted nor told
+      }
+    }
+    return false;
+  }
+};
+} // namespace starve
+
+// Memory short from the moment the server listens: the loop's accept takes
+// the new socket's memory before the connection, so the connection would
+// stay in the backlog, its client connected and answered by nothing for as
+// long as memory stays short. Net takes it out by the listening socket's own
+// handle and resets it, counted as refused for memory; once memory returns,
+// the listener accepts again.
+TEST(ServerBackoff, AConnectionWaitingOnMemoryIsResetNotLeftSilent) {
+  starve::Server sv;
+  ASSERT_NO_FATAL_FAILURE(sv.make(false));
+  starve::refuse = true;
+  Got g = sv.starved_client();
+  EXPECT_TRUE(g == Got::RESET || g == Got::END)
+      << "the client was left waiting: " << static_cast<int>(g) << "; "
+      << sv.counts();
+  // Counted before the reset, so already visible.
+  GNIO_ServerStats st = stats_of(sv.s);
+  EXPECT_GE(st.refused_memory, 1u)
+      << "the refusal is not visible to an operator";
+  EXPECT_GE(st.accept_errors, 1u);
+  EXPECT_EQ(st.accepted, 0u);
+  starve::refuse = false;
+  EXPECT_TRUE(sv.recovers()) << "the listener did not recover: "
+                             << sv.counts();
+}
+
+// Memory short for the pause's timer as well (the loop's timer queue cannot
+// grow): the loop is not going away, so the listener stays, accepting again
+// at once instead of pausing, and still resets what waits; once the timer
+// can start, it pauses as before, and once memory is back it accepts.
+TEST(ServerBackoff, APauseWhoseTimerCannotStartKeepsTheListener) {
+  starve::Server sv;
+  ASSERT_NO_FATAL_FAILURE(sv.make(true));
+  starve::no_timer = true;
+  starve::refuse = true;
+  Got g = sv.starved_client();
+  EXPECT_TRUE(g == Got::RESET || g == Got::END)
+      << "the client was left waiting: " << static_cast<int>(g) << "; "
+      << sv.counts();
+  EXPECT_GE(starve::timers_refused.load(), 1);
+  EXPECT_EQ(starve::listener_failed.load(), 0) << sv.counts();
+  starve::no_timer = false;
+  starve::refuse = false;
+  EXPECT_TRUE(sv.recovers()) << "the listener did not recover: "
+                             << sv.counts();
+  EXPECT_EQ(starve::listener_failed.load(), 0);
+}
+
 TEST(ServerAcceptErrors, EachErrorIsClassifiedAsListed) {
   struct Row {
     int e;

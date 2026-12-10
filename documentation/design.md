@@ -754,6 +754,41 @@ POSIX `accept`, the Linux accept(2) page and Winsock's error codes:
   costs a loop a hundred wakeups a second at most, and short enough that a
   descriptor freed is used almost at once; 1 s bounds how late a recovered
   server starts accepting again.
+
+  When it is memory that cutil could not allocate, the pause alone would
+  leave each waiting client unanswered for as long as memory stays short:
+  cutil's accept takes the new socket's memory before it takes a connection,
+  so a refusal leaves the connection in the kernel's backlog, its client
+  connected (the kernel completed the handshake) and sent nothing, not even a
+  FIN or a reset. So before pausing, net takes the waiting connections itself,
+  by the listening socket's own handle (`gcu_socket_native`) and with no
+  allocation, and resets each at once, counting it in `refused_memory` before
+  the reset so an operator sees it no later than the client does. Up to 64
+  accepts are made per refusal, which keeps the loop responsive; anything left,
+  and any client arriving during the pause, is met at the next retry, at most
+  1 s away. Once memory returns, the next retry accepts normally. A client
+  that connects while an accept refused a moment earlier is still being
+  handled is reset with the backlog, even if memory has just come back: it is
+  told at once, like any refused connection, and its next try is accepted.
+
+  The pause itself needs a timer, and cutil's loop refuses to start one when
+  its timer queue cannot grow. That is memory again, not the loop going
+  away, so the listener is not closed: it accepts again at once instead of
+  pausing. While both the timer and the accept's memory are refused, that
+  retries without a pause (shedding the backlog each time), which costs
+  processor time while memory is short but keeps the listener; a listener
+  given up would never accept again. Only when an accept cannot even start
+  and no timer can be started either, so that nothing would ever wake the
+  listener, does it fail, reported as `GNIO_SERVER_EVENT_LISTENER_FAILED`.
+
+  The other reading was that leaving the connection in the backlog is
+  backpressure: the socket cannot be made without memory, so the connection
+  cannot be taken. It was rejected because the refusal is in the socket
+  object, not the connection: the descriptor can be taken without
+  allocating, so the choice is between a client told at once and a client
+  told nothing, and the rule for caps above (accept and reset at once,
+  rather than leave clients in the backlog until their own connect timeout)
+  applies unchanged.
 - *The new connection's own error*: the client aborted it before it was
   accepted (`ECONNABORTED`; on Windows `WSAECONNRESET`, `WSAECONNABORTED`
   and `ERROR_NETNAME_DELETED`), a firewall rule refused it (`EPERM`), or
@@ -1441,6 +1476,8 @@ rules out:
 | `total-cap-unenforced` | the total cap lets one more connection in than it says | `ServerCaps.TheTotalCapRefusesAndTheListenerGoesOn` |
 | `listener-stops-on-cap` | a refused connection leaves the listener unarmed | `ServerCaps.TheTotalCapRefusesAndTheListenerGoesOn` |
 | `emfile-spins` | out of descriptors, the listener accepts again at once | `ServerBackoff.AnAcceptOutOfDescriptorsPausesDoublesToASecondAndResets` |
+| `accept-oom-left-in-backlog` | an accept refused for memory leaves the connection in the backlog, its client answered by nothing | `ServerBackoff.AConnectionWaitingOnMemoryIsResetNotLeftSilent` |
+| `pause-timer-oom-closes-listener` | a pause whose timer cannot be started for memory closes the listener for good | `ServerBackoff.APauseWhoseTimerCannotStartKeepsTheListener` |
 | `proxy-from-unlisted-source` | a source list's prefix is compared only to its last whole byte, so a source one bit outside a /9 is taken | `ServerProxy.ASourceOneBitOutsideItsPrefixIsRefused` |
 | `proxy-unnamed-client-per-address` | a header naming no client is counted against the proxy's address under the per-address cap | `ServerProxy.HeadersNamingNoClientAreCountedAgainstTheProxy` |
 | `proxy-sniffed` | bytes that are not a PROXY header are taken for a client that sent none | `ServerProxy.ANoHeaderConnectionIsRefusedNotGuessed` |

@@ -30,6 +30,9 @@
  * Winsock's error codes and `AcceptEx` for the same on Windows.
  */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE // accept4, so a shed connection is never inheritable
+#endif
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L // F_DUPFD_CLOEXEC
 #endif
@@ -63,6 +66,10 @@
 
 #define BACKOFF_FIRST_MS 10
 #define BACKOFF_MAX_MS 1000
+// The most accepts one refusal for memory makes to empty a backlog,
+// resetting each connection taken, so that shedding never holds the loop for
+// long; any left wait for the next retry, at most BACKOFF_MAX_MS away.
+#define SHED_MAX 64
 
 static uint64_t now_ms(void) {
   int64_t t = gcu_clock_monotonic_ms();
@@ -924,7 +931,12 @@ static void listener_close(GNIO_Listener * l) {
   listener_maybe_close(l);
 }
 
-static void backoff(GNIO_Listener * l, int os_error) {
+static void arm_accept(GNIO_Listener * l);
+
+/* Pause the listener after a failed accept. @p from_start says the accept
+ * could not even start, so an accept started again at once would fail the
+ * same way, synchronously. */
+static void backoff(GNIO_Listener * l, int os_error, bool from_start) {
   GNIO_Server * s = l->server;
   l->backoff_ms = l->backoff_ms == 0 ? BACKOFF_FIRST_MS
       : l->backoff_ms >= BACKOFF_MAX_MS / 2 ? BACKOFF_MAX_MS
@@ -933,13 +945,86 @@ static void backoff(GNIO_Listener * l, int os_error) {
   COUNT_FIELD(s, backoffs);
   unlock(s);
   event(s, GNIO_SERVER_EVENT_ACCEPT_BACKOFF, l, os_error, l->backoff_ms);
-  if (s->timer_start(l->loop->gcu, &l->backoff_op, l->backoff_ms)
-      != GCU_LOOP_OK) {
-    listener_close(l); // the loop is going away
+  GCU_Loop_Result r =
+      s->timer_start(l->loop->gcu, &l->backoff_op, l->backoff_ms);
+  if (r == GCU_LOOP_OK) {
+    return;
   }
+  if (r == GCU_LOOP_ERR_OOM && !from_start) {
+    // No memory for the pause's timer (the loop's timer queue could not
+    // grow). The loop is not going away, so the listener stays: it accepts
+    // again at once instead of pausing, which retries without a pause only
+    // while the timer cannot be started, and sheds the backlog each time.
+    arm_accept(l);
+    return;
+  }
+  if (r == GCU_LOOP_ERR_OOM) {
+    // Neither an accept nor a timer can be started: nothing would ever
+    // wake the listener again, so it fails, and says so.
+    event(s, GNIO_SERVER_EVENT_LISTENER_FAILED, l, os_error, 0);
+  }
+  listener_close(l); // otherwise the loop is going away
 }
 
 static GNIO_AcceptError classify(GCU_Loop_Result status, int e);
+
+/* The accept op takes the memory for the new socket before it takes a
+ * connection, so when memory is short the connection stays in the backlog:
+ * its client has completed its handshake and would wait, unanswered, for as
+ * long as memory stays short. Take each waiting connection here instead, by
+ * the listening socket's own handle and with no allocation, and reset it at
+ * once, as any refused connection is (up to SHED_MAX attempts). The listening
+ * socket is non-blocking, so an empty backlog ends this. On the listener's
+ * loop thread, which is the only one accepting on it. */
+static void shed_one(GNIO_Server * s) {
+  // Counted before the reset, so an operator sees it no later than the
+  // client does.
+  lock(s);
+  COUNT_FIELD(s, refused_memory);
+  unlock(s);
+}
+
+static void shed_backlog(GNIO_Listener * l) {
+  GNIO_Server * s = l->server;
+#ifdef _WIN32
+  // TODO(windows): written from Winsock's documented accept and SO_LINGER;
+  // no test here makes the loop's AcceptEx allocation fail under wine.
+  SOCKET ls = (SOCKET)gcu_socket_native(l->sock);
+  for (size_t i = 0; i < SHED_MAX; i++) {
+    SOCKET c = accept(ls, NULL, NULL);
+    if (c == INVALID_SOCKET) {
+      break;
+    }
+    shed_one(s);
+    struct linger lg = {1, 0};
+    (void)setsockopt(c, SOL_SOCKET, SO_LINGER, (const char *)&lg, sizeof lg);
+    (void)closesocket(c);
+  }
+#else
+  int ls = (int)gcu_socket_native(l->sock);
+  for (size_t i = 0; i < SHED_MAX; i++) {
+    int saved = errno;
+#ifdef __linux__
+    int c = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
+#else
+    int c = accept(ls, NULL, NULL);
+#endif
+    if (c < 0) {
+      int e = errno;
+      errno = saved;
+      if (e == EINTR || e == ECONNABORTED) {
+        continue; // that one is gone; the next may be there (still bounded)
+      }
+      break; // the backlog is empty, or descriptors are short as well
+    }
+    shed_one(s);
+    struct linger lg = {1, 0};
+    (void)setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+    (void)close(c);
+    errno = saved;
+  }
+#endif
+}
 
 static void arm_accept(GNIO_Listener * l) {
   if (l->closing) {
@@ -964,11 +1049,14 @@ static void arm_accept(GNIO_Listener * l) {
   lock(s);
   COUNT_FIELD(s, accept_errors);
   unlock(s);
+  if (r == GCU_LOOP_ERR_OOM) {
+    shed_backlog(l);
+  }
   if (classify(r, e) == GNIO_ACCEPT_FATAL) {
     event(s, GNIO_SERVER_EVENT_LISTENER_FAILED, l, e, 0);
     listener_close(l);
   } else {
-    backoff(l, e);
+    backoff(l, e, true);
   }
 }
 
@@ -1219,12 +1307,15 @@ static void accept_done(GCU_Loop_Op * op, void * ud) {
   lock(s);
   COUNT_FIELD(s, accept_errors);
   unlock(s);
+  if (r->status == GCU_LOOP_ERR_OOM) {
+    shed_backlog(l);
+  }
   switch (classify(r->status, e)) {
   case GNIO_ACCEPT_RETRY:
     arm_accept(l);
     break;
   case GNIO_ACCEPT_BACKOFF:
-    backoff(l, e);
+    backoff(l, e, false);
     break;
   case GNIO_ACCEPT_FATAL:
     event(s, GNIO_SERVER_EVENT_LISTENER_FAILED, l, e, 0);

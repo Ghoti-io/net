@@ -539,9 +539,26 @@ plant listener-stops-on-cap src/server/server.c testServer \
 plant emfile-spins src/server/server.c testServer \
   'ServerBackoff.AnAcceptOutOfDescriptorsPausesDoublesToASecondAndResets' \
   '  case GNIO_ACCEPT_BACKOFF:
-    backoff(l, e);' \
+    backoff(l, e, false);' \
   '  case GNIO_ACCEPT_BACKOFF:
     arm_accept(l);'
+
+# An accept refused for memory leaves the connection in the backlog: its
+# client is connected and answered by nothing while memory stays short.
+plant accept-oom-left-in-backlog src/server/server.c testServer \
+  'ServerBackoff.AConnectionWaitingOnMemoryIsResetNotLeftSilent' \
+  '  if (r->status == GCU_LOOP_ERR_OOM) {
+    shed_backlog(l);
+  }' \
+  '  if (r->status == GCU_LOOP_ERR_OOM) {
+  }'
+
+# A pause whose timer cannot be started for memory closes the listener, as
+# if the loop were going away: it never accepts again.
+plant pause-timer-oom-closes-listener src/server/server.c testServer \
+  'ServerBackoff.APauseWhoseTimerCannotStartKeepsTheListener' \
+  '  if (r == GCU_LOOP_ERR_OOM && !from_start) {' \
+  '  if (r == GCU_LOOP_ERR_OOM && !from_start && false) {'
 
 # The socket transport counts a write the loop has not finished as passed
 # on: the FIN can overtake the last part of a large answer.
@@ -742,8 +759,8 @@ plant fuzz-proxy-refuses-everything src/proxy/proxy.c fuzz-replay \
 # once, which spins while the descriptors stay used up.
 plant accept-backoff-no-pause src/server/server.c testServer \
   'ServerBackoff.AnAcceptOutOfDescriptorsPausesDoublesToASecondAndResets' \
-  '  if (s->timer_start(l->loop->gcu, &l->backoff_op, l->backoff_ms)' \
-  '  if (s->timer_start(l->loop->gcu, &l->backoff_op, 0)'
+  '      s->timer_start(l->loop->gcu, &l->backoff_op, l->backoff_ms);' \
+  '      s->timer_start(l->loop->gcu, &l->backoff_op, 0);'
 
 # The pause is not reset by a taken connection: after one bad spell every
 # later one starts at the longest pause.
