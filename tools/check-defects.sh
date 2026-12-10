@@ -795,6 +795,19 @@ plant unknown-accept-error-retried src/server/server.c testServer \
   }
 #endif'
 
+# A version 2 header longer than the read buffer is never given room: the
+# buffer stays at its size and the header is refused.
+plant proxy-v2-buffer-not-grown src/server/link.c testServer \
+  'ServerProxy.AVersion2HeaderLongerThanTheBufferIsTaken' \
+  '        need = 16 + (((size_t)link->rx[14] << 8) | link->rx[15]);' \
+  '        need = link->rx_cap;'
+
+# An adopted socket is taken as a stream socket whether it listens or not.
+plant adopt-takes-a-non-listener src/server/server.c testServer \
+  'ServerAdopt.ANonListenerOrABadConfigurationIsRefusedAndLeftOpen' \
+  '      gcu_socket_adopt(&sock, copy, GCU_SOCKET_ADOPT_LISTENER, s->alloc));' \
+  '      gcu_socket_adopt(&sock, copy, GCU_SOCKET_ADOPT_STREAM, s->alloc));'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

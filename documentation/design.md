@@ -599,7 +599,10 @@ server's connections. Who the client is takes a decision.
   per address, the cap would bound nothing. A zone is not part of a key.
   A shorter prefix would lump unrelated subscribers of one provider
   together, which is why the cap's default (256) leaves room for a
-  population behind one key.
+  population behind one key. A server test shows it end to end: a loopback
+  has one IPv6 address, so the addresses come in version 1 `TCP6` headers,
+  two in one /64 sharing a cap of one and a third in the next /64 taken,
+  while each connection is told its whole address.
 - **The key of a proxied connection** is the client the PROXY header names,
   on a listener that takes the header; a listed proxy whose clients are named
   only inside the protocol (a forwarding HTTP proxy) is keyed by its own
@@ -753,7 +756,8 @@ previous run linger in `TIME_WAIT`; on Windows the same option lets another
 socket take a bound port over, and the guard there is `SO_EXCLUSIVEADDRUSE`,
 which cutil does not offer yet, so neither is set on Windows for now.
 `SO_REUSEPORT` is never set: it lets another process bind the same port and
-take a share of its connections. An IPv6 listener takes IPv4 clients too only
+take a share of its connections. A test reads both back from a listening
+socket. An IPv6 listener takes IPv4 clients too only
 when asked (`dual_stack`, `IPV6_V6ONLY` off). `gnio_server_adopt_listener`
 takes a listening socket this process did not create (one inherited from a
 service manager, or from a parent that passed it on across `exec`):
@@ -1072,6 +1076,8 @@ rules out:
 | `proxy-unnamed-client-per-address` | a header naming no client is counted against the proxy's address under the per-address cap | `ServerProxy.HeadersNamingNoClientAreCountedAgainstTheProxy` |
 | `proxy-sniffed` | bytes that are not a PROXY header are taken for a client that sent none | `ServerProxy.ANoHeaderConnectionIsRefusedNotGuessed` |
 | `timer-leaked-per-connection` | a closed connection's timer is left running, and holds its state until it fires | `ServerTimers.AnEndedConnectionLeavesNoTimer` |
+| `proxy-v2-buffer-not-grown` | a version 2 header longer than the read buffer is never given room, and is refused | `ServerProxy.AVersion2HeaderLongerThanTheBufferIsTaken` |
+| `adopt-takes-a-non-listener` | an adopted socket is taken whether it listens or not | `ServerAdopt.ANonListenerOrABadConfigurationIsRefusedAndLeftOpen` |
 | `adopt-closes-callers-socket` | a listener that cannot start closes the handle the caller passed to adopt, which the caller still owns | `ServerAdopt.ARefusalLeavesTheSocketOpenAndTheCallers` |
 | `stop-waits-on-connection` | the drain time passes and no connection is ended | `ServerStop.TheDrainTimeEndsEveryConnection` |
 | `drain-time-ignored` | the drain timer is started at 0 ms, so a stop ends every connection at once | `ServerStop.ADrainStillServesAndEndsAtItsTime` |
