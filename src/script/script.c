@@ -35,6 +35,8 @@ typedef enum {
   ACT_PEER_READ,
   ACT_FIN,
   ACT_RESET,
+  ACT_READ_ERROR,
+  ACT_WRITE_ERROR,
   ACT_CALL,
 } ActKind;
 
@@ -64,13 +66,28 @@ struct GNIO_Script {
 
   bool fin;         // the peer has closed its sending side
   bool reset;       // the peer has reset the connection
+  bool read_error;  // reading fails once the bytes sent before are read
+  bool write_error; // writing fails from now on
   size_t window;    // bytes the peer will take before blocking
+
+  // What has been built, so that a script that makes no sense is refused
+  // when it is written rather than run: no byte follows the end of the
+  // peer's stream, and nothing about its streams follows a reset.
+  bool built_read_end;
+  bool built_reset;
+
+  // Running: when this script's next action is due, whether it is waiting
+  // on an advance, and the last instant its connection was ticked.
+  uint64_t at;
+  bool waiting;
+  uint64_t last_tick;
 
   uint8_t * received;
   size_t received_len;
   size_t received_cap;
   bool saw_fin;
   bool closed;
+  bool abortive;
 };
 
 /* The next SEND at or after index i that has been run, or SIZE_MAX. */
@@ -108,6 +125,9 @@ static GNIO_IoStatus script_read(void * ctx, uint8_t * buf, size_t cap,
     return GNIO_IO_OK;
   }
   s->first_cut = s->cursor;
+  if (s->read_error) {
+    return GNIO_IO_ERROR;
+  }
   return s->fin ? GNIO_IO_EOF : GNIO_IO_WOULD_BLOCK;
 }
 
@@ -117,7 +137,7 @@ static GNIO_IoStatus script_write(void * ctx, const uint8_t * data, size_t len,
   if (s->reset) {
     return GNIO_IO_RESET;
   }
-  if (s->saw_fin || s->closed) {
+  if (s->saw_fin || s->closed || s->write_error) {
     return GNIO_IO_ERROR;
   }
   size_t n = len < s->window ? len : s->window;
@@ -153,12 +173,17 @@ static GNIO_IoStatus script_shutdown_write(void * ctx) {
   if (s->reset) {
     return GNIO_IO_RESET;
   }
+  if (s->write_error) {
+    return GNIO_IO_ERROR;
+  }
   s->saw_fin = true;
   return GNIO_IO_OK;
 }
 
-static void script_close(void * ctx) {
-  ((GNIO_Script *)ctx)->closed = true;
+static void script_close(void * ctx, bool abortive) {
+  GNIO_Script * s = ctx;
+  s->closed = true;
+  s->abortive = abortive;
 }
 
 GNIO_Result gnio_script_create(const GNIO_Allocator * allocator,
@@ -230,7 +255,7 @@ static Action * append(GNIO_Script * s, ActKind kind) {
 
 GNIO_Result gnio_script_send(GNIO_Script * s, const uint8_t * data,
     size_t len) {
-  if (!s || (!data && len > 0)) {
+  if (!s || (!data && len > 0) || s->built_read_end) {
     return GNIO_ERR_INVALID;
   }
   if (len == 0) {
@@ -254,7 +279,7 @@ GNIO_Result gnio_script_send(GNIO_Script * s, const uint8_t * data,
 
 GNIO_Result gnio_script_send_cuts(GNIO_Script * s, const uint8_t * data,
     size_t len, size_t cut) {
-  if (!s || (!data && len > 0) || cut == 0) {
+  if (!s || (!data && len > 0) || cut == 0 || s->built_read_end) {
     return GNIO_ERR_INVALID;
   }
   for (size_t off = 0; off < len; off += cut) {
@@ -294,21 +319,47 @@ GNIO_Result gnio_script_peer_read(GNIO_Script * s, size_t bytes) {
 }
 
 GNIO_Result gnio_script_fin(GNIO_Script * s) {
-  if (!s) {
+  if (!s || s->built_read_end) {
     return GNIO_ERR_INVALID;
   }
   if (!append(s, ACT_FIN)) {
     return GNIO_ERR_OOM;
   }
   s->count++;
+  s->built_read_end = true;
   return GNIO_OK;
 }
 
 GNIO_Result gnio_script_reset(GNIO_Script * s) {
-  if (!s) {
+  if (!s || s->built_reset) {
     return GNIO_ERR_INVALID;
   }
   if (!append(s, ACT_RESET)) {
+    return GNIO_ERR_OOM;
+  }
+  s->count++;
+  s->built_reset = true;
+  s->built_read_end = true;
+  return GNIO_OK;
+}
+
+GNIO_Result gnio_script_read_error(GNIO_Script * s) {
+  if (!s || s->built_read_end) {
+    return GNIO_ERR_INVALID;
+  }
+  if (!append(s, ACT_READ_ERROR)) {
+    return GNIO_ERR_OOM;
+  }
+  s->count++;
+  s->built_read_end = true;
+  return GNIO_OK;
+}
+
+GNIO_Result gnio_script_write_error(GNIO_Script * s) {
+  if (!s || s->built_reset) {
+    return GNIO_ERR_INVALID;
+  }
+  if (!append(s, ACT_WRITE_ERROR)) {
     return GNIO_ERR_OOM;
   }
   s->count++;
@@ -341,64 +392,81 @@ static bool conn_open(const GNIO_Script * s) {
 }
 
 /*
- * Let time pass. Every wakeup the connection asks for on the way is honored
- * at its own time, in order, so that a deadline due at 3 s fires at 3 s and
- * not at the end of a 10 s step. Each tick fires each due timer at most once;
- * a protocol that re-arms a timer for the same instant gets one more tick one
- * millisecond later, so the script always reaches its target.
+ * Let time pass from now to target, for every connection at once. Every
+ * wakeup a connection asks for on the way is honored at its own time, in
+ * order across all of them, so that a deadline due at 3 s fires at 3 s and
+ * not at the end of a 10 s step. Each connection is ticked at most once per
+ * instant, and each tick fires each due timer at most once; a protocol that
+ * re-arms a timer for the same instant gets one more tick one millisecond
+ * later, so time always reaches its target. Every connection is ticked at
+ * the target itself.
  */
-static void advance(GNIO_Script * s, GNIO_Conn * conn, uint64_t ms) {
-  const GNIO_Clock * clock = gnio_virtual_clock_clock(s->clock);
-  uint64_t now = gnio_clock_monotonic_ms(clock);
-  uint64_t target = ms >= GNIO_NEVER - 1 - now ? GNIO_NEVER - 1 : now + ms;
-  bool ticked_at_target = false;
-  while (conn_open(s)) {
-    uint64_t wake = gnio_conn_next_wakeup(conn);
+static uint64_t pass_time(const GNIO_ScriptConn * set, size_t n,
+    GNIO_VirtualClock * vc, uint64_t now, uint64_t target) {
+  for (;;) {
+    uint64_t wake = GNIO_NEVER;
+    for (size_t i = 0; i < n; i++) {
+      if (!conn_open(set[i].script)) {
+        continue;
+      }
+      uint64_t w = gnio_conn_next_wakeup(set[i].conn);
+      if (w <= now && set[i].script->last_tick == now) {
+        w = now + 1; // asked again for an instant it was ticked at
+      }
+      wake = w < wake ? w : wake;
+    }
     if (wake > target) {
       break;
     }
     if (wake > now) {
-      gnio_virtual_clock_advance_to(s->clock, wake);
+      gnio_virtual_clock_advance_to(vc, wake);
       now = wake;
     }
-    gnio_conn_tick(conn);
-    ticked_at_target = now == target;
-    if (conn_open(s) && gnio_conn_next_wakeup(conn) <= now) {
-      // Asked again for the same instant: move on rather than spin.
-      if (now == target) {
-        break;
+    for (size_t i = 0; i < n; i++) {
+      GNIO_Script * s = set[i].script;
+      if (conn_open(s) && s->last_tick != now
+          && gnio_conn_next_wakeup(set[i].conn) <= now) {
+        s->last_tick = now;
+        gnio_conn_tick(set[i].conn);
       }
-      gnio_virtual_clock_advance_to(s->clock, now + 1);
-      now++;
     }
   }
-  gnio_virtual_clock_advance_to(s->clock, target);
-  if (conn_open(s) && !ticked_at_target) {
-    gnio_conn_tick(conn);
+  gnio_virtual_clock_advance_to(vc, target);
+  for (size_t i = 0; i < n; i++) {
+    GNIO_Script * s = set[i].script;
+    if (conn_open(s) && s->last_tick != target) {
+      s->last_tick = target;
+      gnio_conn_tick(set[i].conn);
+    }
   }
+  return target;
 }
 
-GNIO_Result gnio_script_run(GNIO_Script * s, GNIO_Conn * conn) {
-  if (!s || !conn) {
-    return GNIO_ERR_INVALID;
-  }
-  while (s->cursor < s->count) {
+/* Run one script's actions due now, up to its next advance. */
+static void run_due(GNIO_Script * s, GNIO_Conn * conn, uint64_t now) {
+  while (!s->waiting && s->cursor < s->count) {
     Action * a = &s->actions[s->cursor++];
     switch (a->kind) {
     case ACT_SEND:
     case ACT_FIN:
     case ACT_RESET:
+    case ACT_READ_ERROR:
       if (a->kind == ACT_FIN) {
         s->fin = true;
       } else if (a->kind == ACT_RESET) {
         s->reset = true;
+      } else if (a->kind == ACT_READ_ERROR) {
+        s->read_error = true;
       }
       if (conn_open(s)) {
         gnio_conn_readable(conn);
       }
       break;
     case ACT_PEER_READ:
-      if (s->window != GNIO_SCRIPT_UNLIMITED) {
+    case ACT_WRITE_ERROR:
+      if (a->kind == ACT_WRITE_ERROR) {
+        s->write_error = true;
+      } else if (s->window != GNIO_SCRIPT_UNLIMITED) {
         s->window = a->len >= GNIO_SCRIPT_UNLIMITED - s->window
             ? GNIO_SCRIPT_UNLIMITED - 1
             : s->window + a->len;
@@ -408,14 +476,65 @@ GNIO_Result gnio_script_run(GNIO_Script * s, GNIO_Conn * conn) {
       }
       break;
     case ACT_ADVANCE:
-      advance(s, conn, a->ms);
+      s->at = a->ms >= GNIO_NEVER - 1 - now ? GNIO_NEVER - 1 : now + a->ms;
+      s->waiting = true;
       break;
     case ACT_CALL:
       a->fn(a->ctx);
       break;
     }
   }
-  return GNIO_OK;
+}
+
+GNIO_Result gnio_script_run_many(const GNIO_ScriptConn * set, size_t count) {
+  if (!set || count == 0) {
+    return GNIO_ERR_INVALID;
+  }
+  for (size_t i = 0; i < count; i++) {
+    if (!set[i].script || !set[i].conn
+        || set[i].script->clock != set[0].script->clock) {
+      return GNIO_ERR_INVALID;
+    }
+    for (size_t j = 0; j < i; j++) {
+      if (set[j].script == set[i].script || set[j].conn == set[i].conn) {
+        return GNIO_ERR_INVALID;
+      }
+    }
+  }
+  GNIO_VirtualClock * vc = set[0].script->clock;
+  uint64_t now = gnio_clock_monotonic_ms(gnio_virtual_clock_clock(vc));
+  for (size_t i = 0; i < count; i++) {
+    set[i].script->waiting = false;
+    set[i].script->last_tick = GNIO_NEVER;
+  }
+  for (;;) {
+    // Every script whose time has come runs, in the order given, up to its
+    // next advance; then time passes to the earliest one any script waits
+    // for.
+    for (size_t i = 0; i < count; i++) {
+      run_due(set[i].script, set[i].conn, now);
+    }
+    uint64_t next = GNIO_NEVER;
+    for (size_t i = 0; i < count; i++) {
+      if (set[i].script->waiting && set[i].script->at < next) {
+        next = set[i].script->at;
+      }
+    }
+    if (next == GNIO_NEVER) {
+      return GNIO_OK;
+    }
+    now = pass_time(set, count, vc, now, next);
+    for (size_t i = 0; i < count; i++) {
+      if (set[i].script->waiting && set[i].script->at == now) {
+        set[i].script->waiting = false;
+      }
+    }
+  }
+}
+
+GNIO_Result gnio_script_run(GNIO_Script * s, GNIO_Conn * conn) {
+  GNIO_ScriptConn one = {s, conn};
+  return gnio_script_run_many(&one, 1);
 }
 
 const uint8_t * gnio_script_received(const GNIO_Script * s, size_t * out_len) {
@@ -429,4 +548,8 @@ bool gnio_script_peer_saw_fin(const GNIO_Script * s) {
 
 bool gnio_script_closed(const GNIO_Script * s) {
   return s->closed;
+}
+
+bool gnio_script_closed_abortively(const GNIO_Script * s) {
+  return s->closed && s->abortive;
 }

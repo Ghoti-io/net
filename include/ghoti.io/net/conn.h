@@ -93,8 +93,16 @@ typedef struct GNIO_Transport {
       size_t * out_n);
   /** Close the sending side (a TCP FIN): ::GNIO_IO_OK or an error. */
   GNIO_IoStatus (*shutdown_write)(void * ctx);
-  /** Release the transport. Called once, when the connection ends. */
-  void (*close)(void * ctx);
+  /**
+   * Release the transport. Called once, when the connection ends. With
+   * @p abortive false the close is orderly: the connection's FIN has gone
+   * out after every byte it queued, and it discarded no byte the peer sent.
+   * With @p abortive true something was cut short (queued output dropped,
+   * received bytes unread, a timeout, a failure), and a socket transport
+   * resets the connection rather than letting the peer read a truncated
+   * stream as a complete one.
+   */
+  void (*close)(void * ctx, bool abortive);
 } GNIO_Transport;
 
 /**

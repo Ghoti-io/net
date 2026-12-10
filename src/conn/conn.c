@@ -289,12 +289,19 @@ static void end_conn(GNIO_Conn * c, GNIO_EndReason reason) {
   if (c->ended) {
     return;
   }
+  // Orderly only when the peer was told the stream is complete and it is:
+  // the FIN went out after every queued byte, and no byte the peer sent is
+  // being thrown away unread. Anything else is an abort, so that a peer never
+  // takes a truncated stream for a whole one (RFC 9293, sections 3.6 and
+  // 3.6.1).
+  bool orderly = c->write_shut && c->out_len == 0 && c->held == 0
+      && reason != GNIO_END_RESET && reason != GNIO_END_IO;
   c->ended = true;
   c->reason = reason;
   c->held = 0;
   c->out_len = 0;
   c->out_start = 0;
-  c->transport.close(c->transport.ctx);
+  c->transport.close(c->transport.ctx, !orderly);
 }
 
 static void finalize(GNIO_Conn * c) {

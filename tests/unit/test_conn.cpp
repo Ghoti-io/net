@@ -302,7 +302,8 @@ TEST(Conn, APeerResetEndsTheConnectionOnce) {
   ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
   n.send("abc");
   ASSERT_EQ(gnio_script_reset(n.script), GNIO_OK);
-  n.send("after");
+  ASSERT_EQ(gnio_script_peer_read(n.script, 10), GNIO_OK);
+  ASSERT_EQ(gnio_script_advance(n.script, 10), GNIO_OK);
   n.run();
   EXPECT_EQ(r.data, "abc");
   EXPECT_EQ(r.end_reason, GNIO_END_RESET);
@@ -431,7 +432,7 @@ struct Liar {
   static GNIO_IoStatus shut(void *) {
     return GNIO_IO_OK;
   }
-  static void close(void * ctx) {
+  static void close(void * ctx, bool) {
     *static_cast<bool *>(ctx) = true;
   }
 };
@@ -496,10 +497,9 @@ TEST(Conn, DestroyFromOnEndMidScriptIsNeverTouchedAgain) {
   ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
   n.send("abc");
   ASSERT_EQ(gnio_script_reset(n.script), GNIO_OK);
-  n.send("more");
   ASSERT_EQ(gnio_script_advance(n.script, 1000), GNIO_OK);
   ASSERT_EQ(gnio_script_peer_read(n.script, 10), GNIO_OK);
-  ASSERT_EQ(gnio_script_fin(n.script), GNIO_OK);
+  ASSERT_EQ(gnio_script_advance(n.script, 1000), GNIO_OK);
   ASSERT_EQ(gnio_script_run(n.script, n.conn), GNIO_OK);
   n.conn = nullptr;
   EXPECT_EQ(r.data, "abc");
@@ -594,6 +594,107 @@ TEST(Conn, AHalfCloseThenAHangupWhilePausedEndsTheConnection) {
   n.run();
   EXPECT_TRUE(has(r.events, "hangup:3"));
   EXPECT_EQ(r.end_reason, GNIO_END_CLOSED);
+}
+
+// The close is orderly only when the peer was told the stream is complete
+// and it is; anything cut short is an abort.
+TEST(Conn, AFullHalfCloseThenTheEndClosesOrderly) {
+  Recorder r; // outlives the connection
+  Net n;
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_write(n.conn, u8("bye"), 3), GNIO_OK);
+  ASSERT_EQ(gnio_conn_shutdown_write(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_script_fin(n.script), GNIO_OK);
+  n.run();
+  EXPECT_EQ(r.end_reason, GNIO_END_CLOSED);
+  EXPECT_TRUE(gnio_script_closed(n.script));
+  EXPECT_FALSE(gnio_script_closed_abortively(n.script));
+}
+
+TEST(Conn, ALocalCloseAfterTheFinIsOrderly) {
+  Recorder r; // outlives the connection
+  Net n;
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_shutdown_write(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_close(n.conn, GNIO_END_LOCAL), GNIO_OK);
+  EXPECT_FALSE(gnio_script_closed_abortively(n.script));
+}
+
+TEST(Conn, ACloseThatDropsOutputIsAbortive) {
+  Recorder r; // outlives the connection
+  Net n(0);
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_write(n.conn, u8("unsent"), 6), GNIO_OK);
+  ASSERT_EQ(gnio_conn_shutdown_write(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_close(n.conn, GNIO_END_LOCAL), GNIO_OK);
+  EXPECT_TRUE(gnio_script_closed_abortively(n.script));
+}
+
+TEST(Conn, ACloseWithoutAFinIsAbortive) {
+  Recorder r; // outlives the connection
+  Net n;
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_close(n.conn, GNIO_END_LIMIT), GNIO_OK);
+  EXPECT_TRUE(gnio_script_closed_abortively(n.script));
+}
+
+TEST(Conn, DiscardingHeldBytesIsAbortive) {
+  Recorder r; // outlives the connection
+  Net n;
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_shutdown_write(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_pause_read(n.conn), GNIO_OK);
+  n.send("unread");
+  ASSERT_EQ(gnio_script_fin(n.script), GNIO_OK);
+  n.run();
+  EXPECT_EQ(r.end_reason, GNIO_END_CLOSED);
+  EXPECT_TRUE(gnio_script_closed_abortively(n.script));
+}
+
+// A transport error, on either side, ends the connection as a failure; the
+// bytes sent before a read error are delivered first.
+TEST(Conn, AReadErrorEndsTheConnectionAfterTheBytesBeforeIt) {
+  Recorder r; // outlives the connection
+  Net n;
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  n.send("abc");
+  ASSERT_EQ(gnio_script_read_error(n.script), GNIO_OK);
+  n.run();
+  EXPECT_EQ(r.data, "abc");
+  EXPECT_EQ(r.end_reason, GNIO_END_IO);
+  EXPECT_FALSE(has(r.events, "eof"));
+  EXPECT_TRUE(gnio_script_closed_abortively(n.script));
+}
+
+TEST(Conn, AWriteErrorEndsTheConnection) {
+  Recorder r; // outlives the connection
+  Net n(0);
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_write(n.conn, u8("abc"), 3), GNIO_OK);
+  ASSERT_EQ(gnio_script_write_error(n.script), GNIO_OK);
+  n.run();
+  EXPECT_EQ(r.end_reason, GNIO_END_IO);
+  EXPECT_EQ(n.received(), "");
+}
+
+TEST(Conn, AWriteErrorFailsTheHalfClose) {
+  Recorder r; // outlives the connection
+  Net n;
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_script_write_error(n.script), GNIO_OK);
+  n.run();
+  EXPECT_EQ(r.end_reason, GNIO_END_OPEN);
+  EXPECT_EQ(gnio_conn_shutdown_write(n.conn), GNIO_OK);
+  EXPECT_EQ(r.end_reason, GNIO_END_IO);
+  EXPECT_FALSE(gnio_script_peer_saw_fin(n.script));
 }
 
 int main(int argc, char ** argv) {

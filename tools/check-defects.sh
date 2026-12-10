@@ -279,6 +279,56 @@ plant bytes-before-tracker-start-lost src/conn/conn.c testProgress \
   }
   if (now > t->last_byte) {'
 
+# The scripted transport is the instrument every test above reads through,
+# so its own promises are planted too. A read that joins two cuts: the cuts a
+# test writes would no longer be the cuts the connection sees.
+plant script-joins-cuts src/script/script.c testScript \
+  'Script.EachCutIsReadAlone' \
+  '    if (s->cut_off == a->len) {
+      s->first_cut = i + 1;
+      s->cut_off = 0;
+    } else {' \
+  '    if (s->cut_off == a->len) {
+      s->first_cut = i + 1;
+      s->cut_off = 0;
+      size_t j = next_sent_cut(s, i + 1);
+      if (j != SIZE_MAX && n < cap) {
+        size_t m = s->actions[j].len < cap - n ? s->actions[j].len : cap - n;
+        memcpy(buf + n, s->actions[j].data, m);
+        n += m;
+        s->first_cut = m == s->actions[j].len ? j + 1 : j;
+        s->cut_off = m == s->actions[j].len ? 0 : m;
+      }
+    } else {'
+
+# Timers fired only at the end of an advance, not each at its own time.
+plant script-ticks-only-at-the-end src/script/script.c testProgress \
+  'Deadline.FiresAtItsTimeAndNotBefore' \
+  '    if (wake > target) {
+      break;
+    }' \
+  '    if (wake >= now) {
+      break;
+    }'
+
+# Bytes the peer sent before a reset still delivered after it.
+plant script-reads-past-a-reset src/script/script.c testScript \
+  'Script.AResetLosesTheBytesNotYetRead' \
+  '  GNIO_Script * s = ctx;
+  if (s->reset) {
+    return GNIO_IO_RESET;
+  }
+  size_t i = next_sent_cut(s, s->first_cut);' \
+  '  GNIO_Script * s = ctx;
+  size_t i = next_sent_cut(s, s->first_cut);' \
+  '  s->first_cut = s->cursor;
+  if (s->read_error) {' \
+  '  s->first_cut = s->cursor;
+  if (s->reset) {
+    return GNIO_IO_RESET;
+  }
+  if (s->read_error) {'
+
 # The fuzz harness's invariants, each seen to fail on the committed corpus.
 plant fuzz-output-bound src/conn/conn.c fuzz-replay 'output bound' \
   '  if (len > c->out_max - c->out_len) {' \

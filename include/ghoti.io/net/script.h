@@ -43,11 +43,21 @@
  *   its receive window; until it does, a write blocks.
  * - **fin**: the peer closes its sending side.
  * - **reset**: the peer resets the connection.
+ * - **read error**, **write error**: the transport fails, as a socket's
+ *   error other than a reset would.
  * - **call**: a function of the test runs at that point, for what the
  *   protocol side does between the peer's actions.
  *
+ * A script that could not happen is refused as it is built
+ * (::GNIO_ERR_INVALID): the peer sends nothing after its fin, a reset or a
+ * read error, and nothing about its streams follows a reset.
+ *
  * The script also records what the peer received: every byte the connection
- * sent, whether it closed its sending side, whether it closed the transport.
+ * sent, whether it closed its sending side, whether it closed the transport
+ * and whether that close was orderly or abortive.
+ *
+ * Several connections, each over its own script, share one virtual clock
+ * through gnio_script_run_many(), which interleaves their scripts by time.
  */
 
 #ifndef GHOTI_IO_GNIO_SCRIPT_H
@@ -75,6 +85,12 @@ typedef struct GNIO_Script GNIO_Script;
 
 /** @brief A test's function, run by a ::GNIO_Script "call" action. */
 typedef void (*GNIO_ScriptCall)(void * ctx);
+
+/** @brief A script and the connection it drives, for gnio_script_run_many(). */
+typedef struct GNIO_ScriptConn {
+  GNIO_Script * script; ///< The script.
+  GNIO_Conn * conn;     ///< The connection over its transport.
+} GNIO_ScriptConn;
 
 /**
  * @brief Create an empty script.
@@ -157,18 +173,42 @@ GNIO_API GNIO_Result gnio_script_peer_read(GNIO_Script * script, size_t bytes);
  *        sent before.
  *
  * @param script The script.
- * @return ::GNIO_OK; ::GNIO_ERR_INVALID; ::GNIO_ERR_OOM.
+ * @return ::GNIO_OK; ::GNIO_ERR_OOM; ::GNIO_ERR_INVALID for NULL, or after a
+ *         fin, a reset or a read error.
  */
 GNIO_API GNIO_Result gnio_script_fin(GNIO_Script * script);
 
 /**
  * @brief Append "the peer resets the connection". Bytes it sent that were
- *        not yet read are lost, as a reset loses them.
+ *        not yet read are lost, as a reset loses them; reads and writes fail
+ *        from then on.
  *
  * @param script The script.
- * @return ::GNIO_OK; ::GNIO_ERR_INVALID; ::GNIO_ERR_OOM.
+ * @return ::GNIO_OK; ::GNIO_ERR_OOM; ::GNIO_ERR_INVALID for NULL or after a
+ *         reset.
  */
 GNIO_API GNIO_Result gnio_script_reset(GNIO_Script * script);
+
+/**
+ * @brief Append "reading fails": once the bytes sent before have been read,
+ *        the next read reports a transport error (::GNIO_IO_ERROR) in place
+ *        of more bytes or an end of stream.
+ *
+ * @param script The script.
+ * @return ::GNIO_OK; ::GNIO_ERR_OOM; ::GNIO_ERR_INVALID for NULL, or after a
+ *         fin, a reset or a read error.
+ */
+GNIO_API GNIO_Result gnio_script_read_error(GNIO_Script * script);
+
+/**
+ * @brief Append "writing fails": every write, and the closing of the sending
+ *        side, reports a transport error (::GNIO_IO_ERROR) from then on.
+ *
+ * @param script The script.
+ * @return ::GNIO_OK; ::GNIO_ERR_OOM; ::GNIO_ERR_INVALID for NULL or after a
+ *         reset.
+ */
+GNIO_API GNIO_Result gnio_script_write_error(GNIO_Script * script);
 
 /**
  * @brief Append "run @p fn(@p ctx)".
@@ -186,14 +226,35 @@ GNIO_API GNIO_Result gnio_script_call(GNIO_Script * script, GNIO_ScriptCall fn,
  *
  * The connection must have been created over this script's transport and
  * started. Actions appended later are run by the next call. Once the
- * connection has ended, the remaining actions still run (so a test's calls
- * still happen), but the connection is told nothing more.
+ * connection has closed its transport, the remaining actions still run (so a
+ * test's calls still happen), but the connection is told nothing more, and is
+ * never touched again: it may have been destroyed from one of its callbacks
+ * or by a call action.
  *
  * @param script The script.
  * @param conn The connection.
  * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL arguments.
  */
 GNIO_API GNIO_Result gnio_script_run(GNIO_Script * script, GNIO_Conn * conn);
+
+/**
+ * @brief Run several scripts, each against its own connection, on their one
+ *        shared virtual clock.
+ *
+ * At each instant every script whose time has come runs, in the order given,
+ * up to its next advance; then time passes to the earliest instant any
+ * script waits for, firing every connection's wakeups on the way in time
+ * order, as gnio_script_run() does for one. gnio_script_run() is this with a
+ * set of one.
+ *
+ * @param set The scripts and their connections.
+ * @param count How many; at least one.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for a NULL or empty @p set, a NULL
+ *         script or connection, a script or connection named twice, or
+ *         scripts on different clocks.
+ */
+GNIO_API GNIO_Result gnio_script_run_many(const GNIO_ScriptConn * set,
+    size_t count);
 
 /**
  * @brief Every byte the peer has received, in order.
@@ -221,6 +282,16 @@ GNIO_API bool gnio_script_peer_saw_fin(const GNIO_Script * script);
  * @return True once it has.
  */
 GNIO_API bool gnio_script_closed(const GNIO_Script * script);
+
+/**
+ * @brief Whether the connection closed the transport abortively: something
+ *        was cut short, and a socket would have reset the connection.
+ *
+ * @param script The script.
+ * @return True once it has closed so; false while open or after an orderly
+ *         close.
+ */
+GNIO_API bool gnio_script_closed_abortively(const GNIO_Script * script);
 
 #ifdef __cplusplus
 }

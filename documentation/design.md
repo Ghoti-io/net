@@ -432,11 +432,41 @@ refuses it.
 peer's actions: bytes sent, in the cuts the test chooses (a read never joins
 two cuts); time passing on the virtual clock; the peer reading part of the
 output, opening its receive window; the peer closing its sending side;
-a reset; and a call into the test between actions. Running the script carries
-the actions out in order against a connection and tells it what a socket's
-readiness would have; the script records every byte the peer received,
-whether the connection closed its sending side, and whether it closed the
-transport. A reset loses the bytes not yet read, as a reset does.
+a reset; a transport error on reading (in its place in the stream, after the
+bytes sent before it) or on writing (from then on); and a call into the test
+between actions. Running the script carries the actions out in order against
+a connection and tells it what a socket's readiness would have; the script
+records every byte the peer received, whether the connection closed its
+sending side, and whether it closed the transport, orderly or abortively. A
+reset loses the bytes not yet read, as a reset does.
+
+- **A script that could not happen is refused as it is written**
+  (`GNIO_ERR_INVALID`): no byte, fin or read error after the peer's fin, a
+  reset or a read error, and no reset or write error after a reset. A test
+  that scripted bytes after a fin would otherwise test a peer no network can
+  produce, and pass or fail for reasons of its own.
+- **Several connections on one clock.** `gnio_script_run_many` runs several
+  scripts, each against its own connection, on their one virtual clock: at
+  each instant every script whose time has come runs, in the order given, up
+  to its next advance, and time then passes to the earliest instant any of
+  them waits for, firing every connection's wakeups on the way in time order.
+  `gnio_script_run` is the same driver with one script. A server's tests need
+  this the moment two clients overlap in time.
+- **The driver never touches a connection that has closed its transport**:
+  it reads its own record of the close, not the connection, because a
+  connection destroyed from its own callback, or by the test, is gone.
+- **The close is orderly or abortive.** The transport's `close` is told
+  which. It is orderly only when the connection's FIN went out after every
+  byte it queued and it discarded no byte the peer sent. Anything cut short
+  is abortive - output dropped, held bytes unread, no FIN sent (a connection
+  closed or timed out mid-stream, or never started), a reset, a failure - and
+  a socket transport resets the connection, so that the peer never reads a
+  truncated stream as a complete one. RFC 9293 names the two ways a
+  connection ends, the FIN handshake and the abort (section 3.6), and has a
+  close with received data still pending send a reset "to show that data was
+  lost" (section 3.6.1). The staged (lingering) close is built on this: it
+  closes the sending side, reads and discards for the protocol's bounds, then
+  closes.
 
 It is public interface, documented and versioned with the rest, not test
 code: a protocol library above this one (the HTTP server first) builds its own
@@ -504,6 +534,9 @@ rules out:
 | `timer-refires-in-one-call` | a timer re-armed for now from `on_timeout` fires again within the same call, which never returns | `Deadline.ReArmedForNowFiresOncePerCall` |
 | `bytes-before-tracker-start-lost` | a rule starts only at the end of the call that made it run, losing that call's bytes | `WriteProgress.BytesTakenByTheWriteThatQueuedThemCount` |
 | `deadline-on-wall-clock` | a second, wall-clock copy of the deadline fires it too; without a clock being set it never fires early, so only the jump shows it | `Deadline.IsKeptOnTheMonotonicClockNotTheWallClock` |
+| `script-joins-cuts` | the scripted peer's read joins two cuts | `Script.EachCutIsReadAlone` |
+| `script-ticks-only-at-the-end` | the scripted clock fires timers only at the end of an advance | `Deadline.FiresAtItsTimeAndNotBefore` |
+| `script-reads-past-a-reset` | the scripted peer delivers bytes sent before a reset | `Script.AResetLosesTheBytesNotYetRead` |
 | `fuzz-output-bound` | as `write-past-output-bound` | `fuzz_net_stream`: output bound |
 | `fuzz-write-after-end` | a write after the end is accepted | `fuzz_net_stream`: use after close |
 | `fuzz-budget-unchecked` | the budget never refuses | `fuzz_net_stream`: budget exceeded |
