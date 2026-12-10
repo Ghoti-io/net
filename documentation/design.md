@@ -1,9 +1,9 @@
 # Net: design
 
-**Status:** in progress. The first stage - streams, memory, deadlines and the
-test seam - is being built; *What exists* lists what is done. Everything else
-here (listening, TLS wrapping, dialing, fibers) is design, built in later
-stages.
+**Status:** in progress. Streams, memory, deadlines, the test seam and the
+server (listening, the hand-off to event loops, the caps, the PROXY protocol,
+stop and destroy) are built; *What exists* lists them. Everything else here
+(TLS wrapping, dialing, fibers) is design, built in later stages.
 
 ## Purpose
 
@@ -103,8 +103,8 @@ build.
 
 ## What exists
 
-The first stage (streams, memory, deadlines and the test seam) is being built;
-this list grows with it.
+Built so far: streams, memory, deadlines and the test seam, then the server
+on top of them. This list grows as the rest is built.
 
 - The result vocabulary, `GNIO_Result`, with `gnio_result_string`: the nine
   codes every Ghoti.io library shares, in the same order, then the optional
@@ -164,8 +164,13 @@ the same number in every Ghoti.io library that uses it:
   elsewhere, and a server's metrics count refusals apart from faults. Folding it
   into `GNIO_ERR_LIMIT` would lose that distinction (a limit is something the
   input passed; a refusal is the library's own state), and into `GNIO_ERR_IO`
-  would report a fault where none happened. The listeners and the dialer,
-  each built in a later stage, return it; nothing built so far does.
+  would report a fault where none happened. A connection the server refuses
+  is reset and counted (see *Listening*), since nobody called anything that
+  could return a code; the code itself is returned by
+  `gnio_server_destroy` while the server holds anything,
+  `gnio_server_detach_loop` while the loop is in use, and
+  `gnio_budget_destroy` while a block is live. The dialer, built in a later
+  stage, will return it too.
 - `GNIO_ERR_CANCELLED` (10): the operation was withdrawn before it finished, by
   its caller or because the object it was waiting on went away. A connection
   layer has operations that end that way without anything failing: a lookup
@@ -174,9 +179,12 @@ the same number in every Ghoti.io library that uses it:
   taking it. Folding that
   into `GNIO_ERR_IO` would make a caller that canceled on purpose treat its own
   decision as a fault, and folding it into `GNIO_OK` would report work that
-  never happened. It is returned by the socket hand-off (listeners) and by
-  resolver lookups (dialing), each built in a later stage; nothing built so far
-  returns it.
+  never happened. It is returned now by every connection function that can
+  call the protocol back, when the protocol destroyed the connection inside
+  that call (see *Streams*). A hand-off withdrawn because its loop was
+  destroyed is not reported by a code: nobody is waiting on it, and the
+  socket is reset and its cap given back (see *Listening*). Resolver lookups
+  (dialing), built in a later stage, will return it.
 
 Compare a result with its library's own constant all the same: a library
 that does not use the pair, or that adds a code of its own, numbers
@@ -517,8 +525,8 @@ length (the bytes after it are the connection's own), a refusal, or "not yet".
   header is present, because a client that could send its own would then
   choose its address. Bytes that do not begin a header are refused, never
   taken for a connection without one; whether a listener expects the header
-  at all is its configuration, and from whom, a list of sources (see the
-  listener, when it lands).
+  at all is its configuration, and from whom, a list of sources (see
+  *Listening*).
 - **Decided as early as the bytes allow.** The specification asks a
   receiver to abort "as soon as possible", so input is refused at the first
   byte no valid header could have there, and waits only while it could
