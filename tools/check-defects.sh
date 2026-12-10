@@ -150,6 +150,15 @@ plant default-field-unset src/core/core.c testLimits \
 ' \
   ''
 
+# A free is not counted: the bytes stay "held" and the budget refuses room
+# it has.
+plant free-not-counted src/memory/budget.c testBudget \
+  'Budget.FreeingEveryBlockReturnsTheCountToZero' \
+  '  size_t old = size_of(ptr);
+  release(budget, old + HEADER);' \
+  '  size_t old = size_of(ptr);
+  (void)old;'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

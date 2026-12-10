@@ -116,6 +116,9 @@ int main(void) {
   `GNIO_VERSION_*` macros of the headers.
 - `allocator.h`: `GNIO_Allocator`, which is cutil's `GCU_Allocator`, and
   `gnio_allocator_default`.
+- `budget.h`: `GNIO_Budget`, a memory budget whose counting allocator wraps
+  the caller's, refuses an allocation that would pass its limit, and reports
+  the bytes held and the peak; safe to allocate through from any thread.
 - `net.h` includes everything.
 
 The design, and the conventions the code to come will follow, are in

@@ -118,6 +118,7 @@ this list grows with it.
   and the install directory.
 - `GNIO_Allocator`, cutil's `GCU_Allocator` under this library's name, and
   `gnio_allocator_default`.
+- The memory budget, `GNIO_Budget` (see *Memory*).
 - Unit tests of all of the above; a fuzz harness, `tests/fuzz/fuzz_core.cpp`,
   that drives the same entry points until the stream harness replaces it; the
   gates `make test` runs, among them `check-defects` (see *Plants*) and
@@ -180,6 +181,38 @@ does not change shape when the mechanism arrives.
 | `handshake_ms` | 10 s | TLS wrapping | Accept to the end of the handshake, a revocation suspension included: several round trips and retransmissions over a slow, lossy link, plus a revocation fetch, fit; an attacker holding a handshake open costs a connection for at most this long |
 | `linger_ms` | 2 s | the staged close | Long enough for the request bytes already in flight to arrive over a slow path; the close happens then whatever the peer does |
 
+## Memory
+
+A server's memory is bounded by one budget, `GNIO_Budget`: a limit, a count of
+the bytes held under it, and a counting allocator that wraps the caller's.
+Every connection allocates through it (its own state, its holding buffer, its
+output), and so, from the TLS stage on, does every TLS context and the stores
+its caller builds, through the same wrapper, so that TLS state is counted
+server-wide rather than per connection: a connection allocates through its
+context's allocator, so a context built with the counting wrapper is what makes
+its connections counted.
+
+- **What is counted.** Each block's requested size plus a header in front of it
+  that records the size (`gnio_budget_overhead()`, a whole number of the
+  strictest alignment). The header is memory the process holds, so it is
+  counted; a free subtracts the block's size and header, and a reallocation
+  counts the difference between the old and new sizes.
+- **The limit.** An allocation that would take the count past the limit
+  returns NULL without asking the allocator underneath, and is counted in
+  `gnio_budget_refused()`. The bytes are reserved before the underlying
+  allocator is called, with a compare-and-swap on the count, so that several
+  threads allocating at once cannot together pass a limit that each checked
+  alone; if the underlying allocator then fails, the reservation is given back.
+  A growing reallocation reserves the difference the same way; a shrinking one
+  is counted only once it has happened, because a failed shrink leaves the
+  block where it was.
+- **Threads.** The counting allocator may be used from any thread; its counts
+  are cutil atomics. `gnio_budget_in_use()` and `gnio_budget_peak()` read them.
+- **Not trusted alone.** A counter can be wrong in a way its own tests share,
+  so the load gate compares the budget's peak with the operating system's
+  account of the server process's memory, and both must stay under the budget
+  plus a stated slack (run with the heavy gates, once the listener exists).
+
 ## Plants
 
 A test is a gate only once it has been seen to fail. `tools/check-defects.sh`
@@ -191,6 +224,7 @@ each plant stands for a defect the design above rules out:
 | Plant | The defect | Caught by |
 | --- | --- | --- |
 | `default-field-unset` | `gnio_limits_default` forgets a field | `LimitsDefault.SetsEveryFieldWhateverTheStructHeldBefore` |
+| `free-not-counted` | a free is not subtracted from the budget | `Budget.FreeingEveryBlockReturnsTheCountToZero` |
 
 ## Sources
 
