@@ -155,8 +155,9 @@ the same number in every Ghoti.io library that uses it:
 - `GNIO_ERR_CANCELLED` (10): the operation was withdrawn before it finished, by
   its caller or because the object it was waiting on went away. A connection
   layer has operations that end that way without anything failing: a lookup
-  the dialer no longer needs once another address family answered first, and a
-  socket handed to an event loop that stopped before taking it. Folding that
+  the dialer no longer needs once another address family answered first (RFC
+  8305, section 3), and a socket handed to an event loop that stopped before
+  taking it. Folding that
   into `GNIO_ERR_IO` would make a caller that canceled on purpose treat its own
   decision as a fault, and folding it into `GNIO_OK` would report work that
   never happened. It is returned by the socket hand-off (listeners) and by
@@ -425,18 +426,24 @@ invariant has a plant, run against the replay of that corpus.
 A test is a gate only once it has been seen to fail. `tools/check-defects.sh`
 (run by `make test` as `check-defects`) copies the tree, plants one defect at a
 time by an exact textual edit, and requires that the test written for it fails,
-naming that test, while the unpatched copy passes. The script is the plant list;
-each plant stands for a defect the design above rules out:
+naming that test, while the unpatched copy passes. Each run has a time limit
+(`GHOTI_PLANT_TIMEOUT`, 900 s by default): a plant that makes the code hang
+has not been shown to turn the tests red, so it fails the gate rather than
+holding it open, and so does a control that does not finish. The nested builds
+use the same `BUILD` as the make that runs the gate, so `make test-debug` plants
+into a debug build, and no more parallel jobs than that make was given. The
+script is the plant list; each plant stands for a defect the design above
+rules out:
 
 | Plant | The defect | Caught by |
 | --- | --- | --- |
 | `default-field-unset` | `gnio_limits_default` forgets a field | `LimitsDefault.SetsEveryFieldWhateverTheStructHeldBefore` |
 | `free-not-counted` | a free is not subtracted from the budget | `Budget.FreeingEveryBlockReturnsTheCountToZero` |
 | `write-past-output-bound` | the output bound checks each write alone, not with what is already held | `Conn.AWritePastTheOutputBoundIsRefusedWhole` |
-| `half-close-stops-reading` | closing the sending side stops reading too | `Conn.HalfCloseSendsFinAfterTheQueuedBytesAndKeepsReading` |
+| `half-close-stops-reading` | nothing more is read once the half-close is asked for (no end of stream invented) | `Conn.HalfCloseSendsFinAfterTheQueuedBytesAndKeepsReading` |
 | `peer-close-not-reported-while-paused` | no read stays posted while paused, so a close goes unseen | `Conn.APeerCloseWhilePausedIsReportedBeforeReadingResumes` |
 | `rate-from-last-call` | the rate window restarts at every byte | `ReadProgress.TheRateIsMeasuredOverAWindowFromItsStart` |
-| `deadline-on-wall-clock` | the deadline is compared with the wall clock | `Deadline.IsKeptOnTheMonotonicClockNotTheWallClock` |
+| `deadline-on-wall-clock` | a second, wall-clock copy of the deadline fires it too; without a clock being set it never fires early, so only the jump shows it | `Deadline.IsKeptOnTheMonotonicClockNotTheWallClock` |
 | `fuzz-output-bound` | as `write-past-output-bound` | `fuzz_net_stream`: output bound |
 | `fuzz-write-after-end` | a write after the end is accepted | `fuzz_net_stream`: use after close |
 | `fuzz-budget-unchecked` | the budget never refuses | `fuzz_net_stream`: budget exceeded |
@@ -460,6 +467,9 @@ the text it was written from:
   protocol's (see *Limits and timeouts*).
 - RFC 8446, TLS 1.3: section 5.1, the 2^14-byte limit on a record's plaintext
   that sizes the holding buffer.
+- RFC 8305, Happy Eyeballs version 2: section 3, the address-family queries a
+  dialer issues together and stops waiting on, and section 5, the connection
+  attempts it races and abandons; the operations `GNIO_ERR_CANCELLED` reports.
 
 ## Conventions the code will follow
 

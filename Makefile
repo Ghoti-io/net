@@ -21,6 +21,9 @@ DEPS := cutil
 EDGES_ALLOWED := cutil
 
 BUILD ?= release
+# BUILD as given, before the platform rewrite below prefixes it; a nested
+# make is passed this.
+BUILD_TYPE := $(BUILD)
 MAJOR_VERSION := 0
 MINOR_VERSION := 0.0
 VERSION_MINOR_ONLY := $(word 1,$(subst ., ,$(MINOR_VERSION)))
@@ -413,8 +416,12 @@ check-edges: $(APP_DIR)/$(TARGET) ## Fail on an #include or NEEDED edge outside 
 specs: ## Download the cited specification texts into .specs/ and check their pins
 	@tools/specs/fetch.sh
 
+# The nested makes get this make's own -j (none given means 1), so that the
+# gate never runs more jobs than its caller asked for, and the same BUILD.
 check-defects: ## Fail unless the tests catch each planted defect
-	@tools/check-defects.sh "$(MAKE)" "$(BUILD_DIR)" $(if $(PREFIX),PREFIX=$(PREFIX))
+	@GHOTI_CHECK_JOBS=$(or $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS))),1) \
+		tools/check-defects.sh "$(MAKE)" "$(BUILD_DIR)" "$(EXE_EXTENSION)" \
+		BUILD=$(BUILD_TYPE) $(if $(PREFIX),PREFIX=$(PREFIX))
 
 # Every fuzz harness, built with the ordinary compiler and flags and no
 # libFuzzer, fed each file of its own corpus once. A harness aborts when an

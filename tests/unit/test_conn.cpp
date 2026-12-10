@@ -225,7 +225,7 @@ TEST(Conn, PausedBytesAreHeldAndDeliveredInOrderOnResume) {
   EXPECT_EQ(gnio_conn_held(n.conn), 0u);
 }
 
-// B5: while the protocol has paused reading, one bounded read stays posted,
+// While the protocol has paused reading, one bounded read stays posted,
 // so a peer that closes is seen and the protocol told at once - RFC 9293,
 // section 3.6: the peer's close is signaled "even if no RECEIVEs are
 // outstanding". The held bytes and the end of stream still arrive in order

@@ -31,16 +31,44 @@
 # each one stands for.
 #
 # Usage (from the library root, by `make check-defects`):
-#   tools/check-defects.sh <make> <build-dir> [make arguments...]
-# The make arguments (PREFIX=...) are passed to every nested make.
+#   tools/check-defects.sh <make> <build-dir> <exe-extension> [make arguments...]
+# The make arguments (PREFIX=..., BUILD=...) are passed to every nested make.
+#
+# Environment:
+#   GHOTI_CHECK_JOBS      the nested makes' -j; `make check-defects` passes
+#                         the outer make's own -j, so that nesting never runs
+#                         more jobs than the caller asked for. Capped at 4.
+#   GHOTI_PLANT_TIMEOUT   seconds one run (the control, or one plant) may
+#                         take; default 900. A run that takes longer is a
+#                         failure of this gate, never a pass: a plant that
+#                         makes the code hang has not been shown to turn the
+#                         tests red, and a hung control proves nothing.
 
 set -u
 
-MAKE_CMD="${1:?usage: check-defects.sh <make> <build-dir> [make args]}"
-BUILD_DIR="${2:?usage: check-defects.sh <make> <build-dir> [make args]}"
-shift 2
+MAKE_CMD="${1:?usage: check-defects.sh <make> <build-dir> <exe-ext> [make args]}"
+BUILD_DIR="${2:?usage: check-defects.sh <make> <build-dir> <exe-ext> [make args]}"
+EXE="${3?usage: check-defects.sh <make> <build-dir> <exe-ext> [make args]}"
+shift 3
+JOBS=${GHOTI_CHECK_JOBS:-1}
+case $JOBS in
+  ''|*[!0-9]*) JOBS=1 ;;
+esac
+[ "$JOBS" -gt 4 ] && JOBS=4
+[ "$JOBS" -lt 1 ] && JOBS=1
 # Kept in a variable: inside a function "$@" is the function's own arguments.
-MARGS="-j${GHOTI_CHECK_JOBS:-$(n=$(nproc 2>/dev/null || echo 4); [ "$n" -gt 4 ] && n=4; echo "$n")} $*"
+MARGS="-j$JOBS $*"
+LIMIT=${GHOTI_PLANT_TIMEOUT:-900}
+
+# Run a command with the time limit, where the platform has `timeout`; exit
+# status 124 means it was stopped at the limit.
+bounded() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 10 "$LIMIT" "$@"
+  else
+    "$@"
+  fi
+}
 
 # The parent make's flags (a jobserver whose descriptors this shell does not
 # have, -j, variable overrides) would only confuse the nested makes; what they
@@ -69,17 +97,21 @@ copy_tree() {
 fail=0
 
 copy_tree "$SCRATCH/control"
-if ! ( cd "$SCRATCH/control" && "$MAKE_CMD" --no-print-directory test TEST_GATES= $MARGS \
-    && "$MAKE_CMD" --no-print-directory fuzz-replay $MARGS ) \
+if ! ( cd "$SCRATCH/control" && bounded "$MAKE_CMD" --no-print-directory test TEST_GATES= $MARGS \
+    && bounded "$MAKE_CMD" --no-print-directory fuzz-replay $MARGS ) \
     > "$SCRATCH/control.log" 2>&1; then
-  printf 'check-defects: the CONTROL (unpatched) copy fails its own tests, so no\n' >&2
+  printf 'check-defects: the CONTROL (unpatched) copy fails its own tests (or\n' >&2
+  printf 'passed the %ss limit), so no\n' "$LIMIT" >&2
   printf 'result below would mean anything. Its log:\n' >&2
   tail -40 "$SCRATCH/control.log" >&2
   exit 1
 fi
 printf 'check-defects: control passes\n'
 
-# plant <name> <file> <program> <expected failure> <old> <new>
+# plant <name> <file> <program> <expected failure> <old> <new> [<old> <new>]...
+#
+# Each <old> must occur exactly once in <file> when its edit is applied; the
+# edits are applied in order, so one plant can add a field and use it.
 #
 # <program> is a unit-test executable, whose <expected failure> is the name of
 # the test that must fail, or `fuzz-replay`, whose <expected failure> is the
@@ -88,17 +120,23 @@ printf 'check-defects: control passes\n'
 # defect that breaks an earlier one as well would otherwise never reach the
 # test named for it.
 plant() {
-  name=$1 file=$2 exe=$3 expect=$4 old=$5 new=$6
+  name=$1 file=$2 exe=$3 expect=$4
+  shift 4
   dir="$SCRATCH/$name"
   cp -a "$SCRATCH/control" "$dir"
-  python3 - "$dir/$file" "$old" "$new" <<'PY'
+  python3 - "$dir/$file" "$@" <<'PY'
 import sys
-path, old, new = sys.argv[1:4]
-text = open(path).read()
-if text.count(old) != 1:
-    sys.stderr.write("anchor matched %d times in %s\n" % (text.count(old), path))
+path, edits = sys.argv[1], sys.argv[2:]
+if not edits or len(edits) % 2:
+    sys.stderr.write("edits come in <old> <new> pairs\n")
     sys.exit(3)
-open(path, "w").write(text.replace(old, new))
+text = open(path).read()
+for old, new in zip(edits[0::2], edits[1::2]):
+    if text.count(old) != 1:
+        sys.stderr.write("anchor matched %d times in %s\n" % (text.count(old), path))
+        sys.exit(3)
+    text = text.replace(old, new)
+open(path, "w").write(text)
 PY
   rc=$?
   if [ $rc -ne 0 ]; then
@@ -120,16 +158,20 @@ PY
   rm -rf "$dir/$BUILD_DIR"/apps/test* "$dir/$BUILD_DIR"/apps/*.a \
     "$dir/$BUILD_DIR"/apps/*.so* "$dir/$BUILD_DIR"/apps/fuzz
   if [ "$exe" = fuzz-replay ]; then
-    ( cd "$dir" && "$MAKE_CMD" --no-print-directory fuzz-replay $MARGS ) > "$dir.log" 2>&1
+    ( cd "$dir" && bounded "$MAKE_CMD" --no-print-directory fuzz-replay $MARGS ) > "$dir.log" 2>&1
     rc=$?
     pattern="fuzz_net_stream: invariant: $expect"
   else
-    ( cd "$dir" && "$MAKE_CMD" --no-print-directory test TEST_GATES= \
-        TEST_EXECUTABLES="$BUILD_DIR/apps/$exe" $MARGS ) > "$dir.log" 2>&1
+    ( cd "$dir" && bounded "$MAKE_CMD" --no-print-directory test TEST_GATES= \
+        TEST_EXECUTABLES="$BUILD_DIR/apps/$exe$EXE" $MARGS ) > "$dir.log" 2>&1
     rc=$?
     pattern="FAILED.*$expect"
   fi
-  if [ $rc -eq 0 ]; then
+  if [ $rc -eq 124 ] || [ $rc -eq 137 ]; then
+    printf '\033[0;31mcheck-defects: %s: %s did not finish in %ss; a hang is not a caught defect\033[0m\n' \
+      "$name" "$exe" "$LIMIT" >&2
+    fail=1
+  elif [ $rc -eq 0 ]; then
     printf '\033[0;31mcheck-defects: %s: %s PASSED with the defect planted\033[0m\n' "$name" "$exe" >&2
     fail=1
   elif grep -q "$pattern" "$dir.log"; then
@@ -166,17 +208,19 @@ plant write-past-output-bound src/conn/conn.c testConn \
   '  if (len > c->out_max - c->out_len) {' \
   '  if (len > c->out_max) {'
 
-# Closing the sending side stops reading too: the half-close becomes a full
-# close, and what the peer sends afterwards is lost (RFC 9293, section 3.6).
+# Closing the sending side stops reading too: nothing more is read once the
+# protocol has asked for the half-close, so what the peer sends afterwards is
+# never delivered (RFC 9293, section 3.6), with no end of stream invented.
 plant half-close-stops-reading src/conn/conn.c testConn \
   'Conn.HalfCloseSendsFinAfterTheQueuedBytesAndKeepsReading' \
-  '  c->shut_requested = true;
-  enter(c);' \
-  '  c->shut_requested = true;
-  c->eof_pending = true;
-  enter(c);'
+  '  if (c->read_eof || c->eof_pending) {
+    return false;
+  }' \
+  '  if (c->read_eof || c->eof_pending || c->shut_requested) {
+    return false;
+  }'
 
-# B5: no read stays posted while the protocol has paused reading, so a peer's
+# No read stays posted while the protocol has paused reading, so a peer's
 # close goes unseen until the protocol resumes.
 plant peer-close-not-reported-while-paused src/conn/conn.c testConn \
   'Conn.APeerCloseWhilePausedIsReportedBeforeReadingResumes' \
@@ -195,12 +239,22 @@ plant rate-from-last-call src/conn/conn.c testProgress \
   '    t->window_bytes = sat_add(t->window_bytes, n);
     t->window_start = now;'
 
-# The deadline is compared with the wall clock, so setting the system clock
-# fires (or delays) it.
+# The deadline is also kept as a wall-clock second, a cautious-looking second
+# check that fires at whichever comes first. While neither clock is set it
+# never fires early (the wall second is rounded up past the monotonic time),
+# so only the wall clock being set forward shows it.
 plant deadline-on-wall-clock src/conn/conn.c testProgress \
   'Deadline.IsKeptOnTheMonotonicClockNotTheWallClock' \
-  '  uint64_t deadline_now = now;' \
-  '  uint64_t deadline_now = (uint64_t)c->clock.unix_s(c->clock.ctx) * 1000u;'
+  '  uint64_t deadline; // monotonic ms, or GNIO_NEVER' \
+  '  uint64_t deadline; // monotonic ms, or GNIO_NEVER
+  int64_t deadline_wall;' \
+  '  c->deadline = at_ms;' \
+  '  c->deadline = at_ms;
+  c->deadline_wall = c->clock.unix_s(c->clock.ctx)
+      + (int64_t)((at_ms - now_ms(c)) / 1000u) + 2;' \
+  '  if (c->deadline != GNIO_NEVER && deadline_now >= c->deadline) {' \
+  '  if (c->deadline != GNIO_NEVER && (deadline_now >= c->deadline
+      || c->clock.unix_s(c->clock.ctx) >= c->deadline_wall)) {'
 
 # The fuzz harness's invariants, each seen to fail on the committed corpus.
 plant fuzz-output-bound src/conn/conn.c fuzz-replay 'output bound' \

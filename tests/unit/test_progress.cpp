@@ -71,7 +71,7 @@ TEST(Deadline, FiresAtItsTimeAndNotBefore) {
   EXPECT_EQ(gnio_conn_end_reason(n.conn), GNIO_END_OPEN);
 }
 
-// E48: deadlines are on the monotonic clock. The wall clock jumping an hour
+// Deadlines are on the monotonic clock. The wall clock jumping an hour
 // forward - a clock being set - fires nothing, and jumping it back delays
 // nothing.
 TEST(Deadline, IsKeptOnTheMonotonicClockNotTheWallClock) {
