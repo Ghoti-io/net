@@ -494,10 +494,19 @@ length (the bytes after it are the connection's own), a refusal, or "not yet".
   taken for a connection without one; whether a listener expects the header
   at all is its configuration, and from whom, a list of sources (see the
   listener, when it lands).
-- **Decided as early as the bytes allow.** The first byte that differs from a
-  signature refuses the input; a version 2 length too short for its
-  addresses is refused before the addresses arrive. More bytes never change
-  an answer already given, which the fuzz harness checks over every prefix.
+- **Decided as early as the bytes allow.** The specification asks a
+  receiver to abort "as soon as possible", so input is refused at the first
+  byte no valid header could have there, and waits only while it could
+  still be valid. In version 1 that is checked byte by byte: the protocol
+  name must be a beginning of `TCP4`, `TCP6` or `UNKNOWN`, and each address
+  and port a beginning of one (so `PROXY Q` and `PROXY TCP4 \x01` are
+  refused at their last byte, not when a CRLF or the 107th byte arrives);
+  each field is checked whole at the space or CR that ends it. In version
+  2, the signature, the version and command, the family and transport,
+  and a length too short for the addresses are each refused at their byte,
+  before the addresses arrive; the fields are decided when the whole header
+  is in. More bytes never change an answer already given, which the fuzz
+  harness checks over every prefix.
 - **Bounded.** A version 1 line must end, in CRLF, within 107 bytes (the
   specification's longest line); a CR or LF alone ends nothing. A version 2
   header is its 16-byte fixed part and the length that part states, at most
@@ -514,19 +523,36 @@ length (the bytes after it are the connection's own), a refusal, or "not yet".
   `PROXY`; any other is refused, as the specification requires. `LOCAL` (a
   proxy's own health check) keeps the connection's own addresses and skips
   the block, its family included. Under `PROXY`, a family or transport nibble
-  the specification does not define is refused. TCP over IPv4 or IPv6 gives
-  the addresses; the defined combinations this library does not carry (the
-  unspecified family or transport, UDP, Unix sockets) keep the connection's
-  own, which the specification allows ("falls back to the UNSPEC mode").
-- **Type-length-value fields** after a known address block must each fit in
-  the header, or the header is refused. Two are checked, and every other is
-  skipped: a checksum field (`PP2_TYPE_CRC32C`) must be four bytes, appear
-  once, and hold the CRC32c (RFC 4960, appendix B) of the header with the
-  field's value zeroed, or the header is `GNIO_ERR_CORRUPT`; the
-  specification says a receiver must verify one that is present. A unique ID
-  (`PP2_TYPE_UNIQUE_ID`) is at most 128 bytes, the specification's bound. The
-  rest (ALPN, authority, the TLS details, a namespace) are skipped, as nothing
-  here uses them.
+  the specification does not define is refused, whatever the length after
+  it. TCP over IPv4 or IPv6 gives the addresses; the defined combinations
+  this library does not carry (the unspecified family or transport, UDP,
+  Unix sockets) keep the connection's own, which the specification allows
+  ("falls back to the UNSPEC mode").
+- **Where the type-length-value fields are.** They follow the family's
+  address block: 12 bytes for IPv4, 36 for IPv6, 216 for Unix sockets, and
+  none for the `UNSPEC` family, whose fields start right after the 16-byte
+  fixed part. Under `PROXY` with a defined family and transport they are the
+  header's, and each must fit or the header is refused. Under `PROXY` with
+  the `UNSPEC` family the same holds: there is no address block, so the
+  bytes after the fixed part can only be fields, and a header whose bytes
+  are not is refused (the specification leaves an `UNSPEC` header to the
+  receiver to take or refuse). That is also what keeps a family byte changed
+  to `UNSPEC` from hiding a checksum. Under `LOCAL`, whose block is
+  discarded "including the family which is ignored", and under `PROXY` with
+  an `UNSPEC` transport, whose address block's form the specification does
+  not give, fields are looked for where the family's block ends; found,
+  they are checked like any other header's, and bytes there that are not
+  fields are discarded with the block, because a `LOCAL` header must be
+  accepted.
+- **Which fields are checked.** Wherever fields are found, two are checked,
+  and every other is skipped: a checksum field (`PP2_TYPE_CRC32C`) must be
+  four bytes, appear once, and hold the CRC32c (RFC 4960, appendix B) of the
+  header with the field's value zeroed, or the header is `GNIO_ERR_CORRUPT`.
+  The specification says a receiver that supports the checksum MUST verify
+  one that is provided, with no exception for `LOCAL` or `UNSPEC`, so a
+  wrong checksum refuses those too. A unique ID (`PP2_TYPE_UNIQUE_ID`) is at
+  most 128 bytes, the specification's bound. The rest (ALPN, authority, the
+  TLS details, a namespace) are skipped, as nothing here uses them.
 - **The checksum's byte order.** The specification calls the value "a 32-bit
   number" and points at RFC 4960 for the computation; every other number in
   the header is in network byte order. Run as a black box, HAProxy 3.0.11
@@ -890,9 +916,23 @@ the start of a TCP over IPv4 version 2 header) in front of the rest, so that a
 campaign reaches the fields rather than the signature, and may fill in the
 right checksum, so that it reaches what lies past one. It asks the parser
 about the whole input and its prefixes (every length up to 512 bytes, then
-a sample, then the last few) and reads the header again itself, independently
-of the library. A broken invariant is printed as
-`fuzz_net_proxy: invariant: <name>`:
+a sample, then the last few), and judges each answer against an oracle: a
+reading of the header written in the harness from the specification alone,
+sharing no code with the library. The oracle reads a version 1 line's
+addresses with the system's `inet_pton` (an implementation of RFC 4291's
+text forms that agrees with the library's on every string of up to nine
+characters drawn from `0`, `1`, `9`, `f`, `:` and `.`, about twelve million,
+and on every dotted-quad candidate of up to ten characters) and computes the CRC32c bit by
+bit. Its byte order for the checksum is not the parser's: when the harness
+starts, it reproduces the checksums in three headers HAProxy wrote and takes
+the one byte order in which all three match (and stops, as **oracle broken**,
+if none or both do). Wherever the oracle can decide (a version 1 line whose
+CRLF has arrived or whose 107 bytes are in, a version 2 header that has
+arrived whole, any input whose fixed part already fails) the parser must
+agree both ways: what the oracle takes, the parser takes, with the same
+length and the same addresses and ports read from the bytes; what the oracle
+refuses, the parser refuses, with the same result. A broken invariant is
+printed as `fuzz_net_proxy: invariant: <name>`:
 
 - **decision changed**: once a prefix gets an answer (a header or a refusal),
   every longer one gets the same;
@@ -901,13 +941,18 @@ of the library. A broken invariant is printed as
 - **not reparsed**: the header's own bytes, alone or with a byte after them,
   give the same header;
 - **guessed**: input that does not begin a signature is refused;
-- **unknown family accepted**: a header whose addresses are used names TCP
-  over IPv4 or IPv6, with addresses of that family, and a version 2 family,
-  transport or command the specification does not define is never accepted;
-- **field overrun**: every field after a version 2 address block fits, and a
-  unique ID is at most 128 bytes;
-- **checksum not checked**: an accepted header with a checksum field holds the
-  right checksum.
+- **refused when valid**: the oracle takes the header and the parser does not;
+- **wrong refusal**: both refuse, with different results;
+- **wrong header**: both take it, and its length, version, whether it names a
+  client, or the addresses and ports differ;
+- **accepted when invalid**: the oracle refuses and the parser takes the
+  header or still waits; named instead by the oracle's reason where it has
+  one: **unknown family accepted** (a version 2 version, command, family or
+  transport the specification does not define, or a length too short for the
+  addresses), **field overrun** (a field that does not fit, or a unique ID
+  past 128 bytes), **checksum not checked** (a checksum field of the wrong
+  size, a second one, or one that does not match), **line unbounded** (a
+  version 1 line with no CRLF in its first 107 bytes).
 
 Its corpus, `tests/fuzz/corpus/net_proxy/`, comes from the same script:
 headers a real sender wrote, each form of each version, and the malformed
@@ -923,7 +968,12 @@ naming that test, while the unpatched copy passes. Each run has a time limit
 has not been shown to turn the tests red, so it fails the gate rather than
 holding it open, and so does a control that does not finish. The nested builds
 use the same `BUILD` as the make that runs the gate, so `make test-debug` plants
-into a debug build, and no more parallel jobs than that make was given. The
+into a debug build, and no more parallel jobs than that make was given. Each
+plant caught is reported with every test (or fuzz invariant) it fails in the
+program run, not only the one named for it, and the same is written, one
+tab-separated line per plant, to `check-defects.txt` in the build directory,
+which outlives the scratch copies: a plant that turns many tests red says
+something different from one only its own test sees. The
 script is the plant list; each plant stands for a defect the design above
 rules out:
 
@@ -977,6 +1027,13 @@ rules out:
 | `fuzz-proxy-unique-id-unbounded` | a unique ID of 129 bytes is accepted | `fuzz_net_proxy`: field overrun |
 | `fuzz-proxy-undefined-family` | a version 2 family nibble the specification does not define is accepted | `fuzz_net_proxy`: unknown family accepted |
 | `fuzz-proxy-length-short` | a version 2 header's length is reported one byte short | `fuzz_net_proxy`: not reparsed |
+| `fuzz-proxy-line-never-refused` | a version 1 line with no CRLF in 107 bytes waits for ever | `fuzz_net_proxy`: line unbounded |
+| `fuzz-proxy-checksum-little-endian` | the checksum is read least significant byte first, so every header a real sender wrote with one is refused | `fuzz_net_proxy`: refused when valid |
+| `fuzz-proxy-refuses-everything` | every header is refused, which no invariant that only judges accepted headers can see | `fuzz_net_proxy`: refused when valid |
+| `proxy-v1-protocol-at-crlf` | a version 1 protocol name is checked only once its line ends | `ProxyV1.ALineIsRefusedAtTheFirstByteNoLineCouldHave` |
+| `proxy-v1-fields-at-their-end` | a version 1 address or port is checked only once whole | `ProxyV1.ALineIsRefusedAtTheFirstByteNoLineCouldHave` |
+| `proxy-checksum-only-with-addresses` | a checksum after a `LOCAL` or `UNSPEC`-transport header's block goes unread | `ProxyV2.ChecksTheChecksumWhenNoAddressesAreTaken` |
+| `proxy-unspec-family-discards` | an `UNSPEC` family's bytes that are not fields are discarded, so a family byte changed to `UNSPEC` hides the checksum that would refuse it | `ProxyV2.AChangedCommandFamilyOrLengthBitIsNeverTaken` |
 
 ## Sources
 

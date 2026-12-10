@@ -92,21 +92,29 @@ typedef struct GNIO_ProxyHeader {
  *   4291 section 2.2, ports 0 to 65535 with no leading zeros. `UNKNOWN` may
  *   be followed by anything up to the CRLF, which is ignored.
  * - **Version 2**: the version must be 2 and the command `LOCAL` or
- *   `PROXY`; the family and transport nibbles must be ones the
- *   specification defines. `LOCAL` discards the address block, family
- *   included. `PROXY` over TCP for IPv4 or IPv6 needs a length that holds
- *   the addresses (12 or 36 bytes); the other defined families and
- *   transports are taken as unspecified, as the specification allows. The
- *   type-length-value fields after a known address block must each fit in
- *   the header; a `PP2_TYPE_CRC32C` field must be 4 bytes, appear once, and
- *   match the CRC32c (RFC 4960, appendix B) of the header with its value
- *   zeroed; a `PP2_TYPE_UNIQUE_ID` field is at most 128 bytes. Every other
- *   field is skipped.
+ *   `PROXY`; under `PROXY` the family and transport nibbles must be ones
+ *   the specification defines. `LOCAL` discards the address block, family
+ *   included. `PROXY` with a defined family and transport needs a length
+ *   that holds its addresses (12, 36 or 216 bytes); TCP over IPv4 or IPv6
+ *   gives the addresses, and the others are taken as unspecified, as the
+ *   specification allows. The type-length-value fields start after the
+ *   family's address block (at once, for the `UNSPEC` family, which has
+ *   none). Under `PROXY` with a defined transport, or the `UNSPEC` family,
+ *   they must each fit in the header; under `LOCAL`, or an `UNSPEC`
+ *   transport, bytes there that are not fields are discarded with the
+ *   block. Wherever fields are found, a `PP2_TYPE_CRC32C` field must be 4
+ *   bytes, appear once, and match the CRC32c (RFC 4960, appendix B) of the
+ *   header with its value zeroed, read most significant byte first; a
+ *   `PP2_TYPE_UNIQUE_ID` field is at most 128 bytes. Every other field is
+ *   skipped.
  *
  * A header is decided as early as the bytes allow: input that cannot begin
- * one is refused from its first byte that differs, and one that has not
- * ended yet waits for more. More input never changes a decision already
- * made.
+ * a valid header is refused at the first byte that no valid header could
+ * have there (a signature byte, a version 1 protocol name, a character no
+ * address or port could continue with, a version 2 version, command,
+ * family or transport, or a length too short for the addresses), and one
+ * that could still be valid waits for more. More input never changes a
+ * decision already made.
  *
  * @param data The bytes received so far; may be NULL when @p len is 0.
  * @param len How many.

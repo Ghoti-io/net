@@ -96,6 +96,13 @@ copy_tree() {
 
 fail=0
 
+# The record of what each plant fails, kept after the scratch copies are
+# removed: one line per plant caught, "<plant> <program> <named test> <every
+# test that failed>", tab-separated.
+RECORD="$ROOT/$BUILD_DIR/check-defects.txt"
+mkdir -p "$ROOT/$BUILD_DIR"
+: > "$RECORD"
+
 copy_tree "$SCRATCH/control"
 if ! ( cd "$SCRATCH/control" && bounded "$MAKE_CMD" --no-print-directory test TEST_GATES= $MARGS \
     && bounded "$MAKE_CMD" --no-print-directory fuzz-replay $MARGS ) \
@@ -175,7 +182,17 @@ PY
     printf '\033[0;31mcheck-defects: %s: %s PASSED with the defect planted\033[0m\n' "$name" "$exe" >&2
     fail=1
   elif grep -q "$pattern" "$dir.log"; then
-    printf 'check-defects: %s: caught by %s\n' "$name" "$expect"
+    # Every test the plant fails in that program, not only the one named for
+    # it: what else turns red is part of what the plant shows.
+    if [ "$exe" = fuzz-replay ]; then
+      all=$(grep -o 'fuzz_net_[a-z_]*: invariant: .*' "$dir.log" | sort -u \
+        | sed 's/^fuzz_net_[a-z_]*: invariant: //' | paste -sd ';' -)
+    else
+      all=$(sed -n 's/.*\[  FAILED  \] \([A-Za-z0-9_./]*\).*/\1/p' "$dir.log" \
+        | sort -u | paste -sd ' ' -)
+    fi
+    printf 'check-defects: %s: caught by %s; fails: %s\n' "$name" "$expect" "$all"
+    printf '%s\t%s\t%s\t%s\n' "$name" "$exe" "$expect" "$all" >> "$RECORD"
   else
     printf '\033[0;31mcheck-defects: %s: the run failed, but not in %s - read %s\033[0m\n' \
       "$name" "$expect" "$dir.log" >&2
@@ -410,6 +427,10 @@ plant fuzz-proxy-guessed src/proxy/proxy.c fuzz-replay 'guessed' \
 plant fuzz-proxy-line-unbounded src/proxy/proxy.c fuzz-replay 'decision changed' \
   '  size_t limit = len < GNIO_PROXY_V1_MAX ? len : GNIO_PROXY_V1_MAX;' \
   '  size_t limit = len;'
+plant fuzz-proxy-line-never-refused src/proxy/proxy.c fuzz-replay 'line unbounded' \
+  '  return len >= GNIO_PROXY_V1_MAX ? GNIO_ERR_FORMAT : NEED_MORE;' \
+  '  (void)len;
+  return NEED_MORE;'
 plant fuzz-proxy-checksum-unchecked src/proxy/proxy.c fuzz-replay 'checksum not checked' \
   '    if (crc != got) {' \
   '    if (crc != got && got == 0) {'
@@ -605,6 +626,59 @@ plant inherited-left-inheritable src/inherit/inherit.c testInherit \
   '    if (before[set] < 0
         || fcntl(fd, F_SETFD, before[set] | FD_CLOEXEC) != 0) {' \
   '    if (before[set] < 0) {'
+
+# The PROXY parser.
+
+# A version 1 line's protocol name is checked only once its CRLF arrives.
+plant proxy-v1-protocol-at-crlf src/proxy/proxy.c testProxy \
+  'ProxyV1.ALineIsRefusedAtTheFirstByteNoLineCouldHave' \
+  '    if (!proto_viable(d + start, i - start + 1)) {' \
+  '    if (!proto_viable(d + start, i - start + 1) && i - start + 1 > 7) {'
+
+# A version 1 line's addresses and ports are checked only once whole.
+plant proxy-v1-fields-at-their-end src/proxy/proxy.c testProxy \
+  'ProxyV1.ALineIsRefusedAtTheFirstByteNoLineCouldHave' \
+  '      if (!ok) {
+        return GNIO_ERR_FORMAT;
+      }' \
+  '      (void)ok;'
+
+# A checksum after a LOCAL or UNSPEC-transport header's block goes unread.
+plant proxy-checksum-only-with-addresses src/proxy/proxy.c testProxy \
+  'ProxyV2.ChecksTheChecksumWhenNoAddressesAreTaken' \
+  '    if (tlvs(d, 16 + block, total) == GNIO_ERR_CORRUPT) {' \
+  '    if (total == 0) {'
+
+# An UNSPEC family's bytes are discarded when they are not fields, so a
+# family byte changed to UNSPEC hides the checksum that would refuse it.
+plant proxy-unspec-family-discards src/proxy/proxy.c testProxy \
+  'ProxyV2.AChangedCommandFamilyOrLengthBitIsNeverTaken' \
+  '  if (listed || (proxy && family == PP2_FAM_UNSPEC)) {' \
+  '  if (listed) {'
+
+# The checksum is read least significant byte first (X10): the headers a
+# real sender wrote are refused.
+plant fuzz-proxy-checksum-little-endian src/proxy/proxy.c fuzz-replay \
+  'refused when valid' \
+  '    uint32_t got = ((uint32_t)d[crc_at] << 24) | ((uint32_t)d[crc_at + 1] << 16)
+        | ((uint32_t)d[crc_at + 2] << 8) | (uint32_t)d[crc_at + 3];' \
+  '    uint32_t got = ((uint32_t)d[crc_at + 3] << 24) | ((uint32_t)d[crc_at + 2] << 16)
+        | ((uint32_t)d[crc_at + 1] << 8) | (uint32_t)d[crc_at];'
+
+# Every header is refused (X11): a parser that takes nothing breaks no
+# invariant that only judges what it takes.
+plant fuzz-proxy-refuses-everything src/proxy/proxy.c fuzz-replay \
+  'refused when valid' \
+  '  if (r == NEED_MORE) {
+    *out_used = 0;
+    return GNIO_OK;
+  }
+  return r;' \
+  '  if (r == NEED_MORE) {
+    *out_used = 0;
+    return GNIO_OK;
+  }
+  return r == GNIO_OK ? GNIO_ERR_FORMAT : r;'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2

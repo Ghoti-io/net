@@ -175,6 +175,21 @@ PROXY_SEEDS = {
     'v2-short-block': raw(v2(0x21, 0x21, bytes(35))),
     'v2-bad-command': raw(v2(0x22, 0x11, TCP4)),
     'v2-prefix': bytes([3]) + bytes([0, 12]) + TCP4,
+    'v1-protocol-refused': raw(b'PROXY Q'),
+    'v1-field-refused': raw(b'PROXY TCP4 \x01'),
+    'v1-tcp6-v4-tail': raw(b'PROXY TCP6 1:2:3:4:5:6:1.2.3.4 ::1 0 65535\r\n'),
+    'v1-tcp6-v4-tail-late': raw(b'PROXY TCP6 1:2:3:4:5:6:7:1.2.3.4 ::1 1 2'
+                                b'\r\n'),
+    'v2-local-checksum': fixed(v2(0x20, 0x00, tlv(0x03, bytes(4)))),
+    'v2-local-bad-checksum': raw(v2(0x20, 0x00, tlv(0x03, b'\0\0\0\1'))),
+    'v2-local-tcp4-bad-checksum': raw(v2(0x20, 0x11, TCP4
+                                         + tlv(0x03, b'\0\0\0\1'))),
+    'v2-unspec-checksum': fixed(v2(0x21, 0x00, tlv(0x03, bytes(4)))),
+    'v2-unspec-bad-checksum': raw(v2(0x21, 0x00, tlv(0x03, b'\0\0\0\1'))),
+    'v2-unspec-transport-checksum': fixed(v2(0x21, 0x10, TCP4
+                                             + tlv(0x03, bytes(4)))),
+    'v2-unspec-not-fields': raw(v2(0x21, 0x00, b'\x01' * 9)),
+    'v2-undefined-family-216': raw(v2(0x21, 0x51, bytes(300))),
     'no-header-http': raw(b'GET / HTTP/1.1\r\nHost: a\r\n\r\n'),
     'no-header-tls': raw(bytes([0x16, 0x03, 0x01, 0x00, 0x05]) + b'hello'),
 }

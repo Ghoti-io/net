@@ -329,12 +329,22 @@ TEST(ProxyV1, TheLineEndsWithinOneHundredAndSevenBytes) {
 }
 
 TEST(ProxyV1, OnlyACarriageReturnAndLineFeedEndTheLine) {
-  EXPECT_EQ(parse(text("PROXY TCP4 1.2.3.4 1.2.3.4 1 2\n")).used, 0u);
+  // A line feed cannot continue a port or a protocol name: refused.
+  EXPECT_EQ(parse(text("PROXY TCP4 1.2.3.4 1.2.3.4 1 2\n")).r,
+      GNIO_ERR_FORMAT);
   EXPECT_EQ(parse(text("PROXY TCP4 1.2.3.4 1.2.3.4 1 2\n\r\n")).r,
       GNIO_ERR_FORMAT);
   EXPECT_EQ(parse(text("PROXY TCP4 1.2.3.4 1.2.3.4 1 2\r\r\n")).r,
       GNIO_ERR_FORMAT);
-  EXPECT_EQ(parse(text("PROXY UNKNOWN\n")).used, 0u);
+  EXPECT_EQ(parse(text("PROXY UNKNOWN\n")).r, GNIO_ERR_FORMAT);
+  // After UNKNOWN and a space, a carriage return alone is part of what is
+  // ignored, and the line still waits for its CRLF.
+  Parsed p = parse(text("PROXY UNKNOWN a\rb"));
+  EXPECT_EQ(p.r, GNIO_OK);
+  EXPECT_EQ(p.used, 0u);
+  p = parse(text("PROXY UNKNOWN a\rb\r\n"));
+  EXPECT_EQ(p.r, GNIO_OK);
+  EXPECT_EQ(p.used, 19u);
 }
 
 TEST(ProxyV1, EveryPrefixWaitsForMore) {
@@ -346,6 +356,58 @@ TEST(ProxyV1, ADifferentByteIsRefusedAsSoonAsItArrives) {
   EXPECT_EQ(parse(text("PROXX")).r, GNIO_ERR_FORMAT);
   EXPECT_EQ(parse(text("PR0")).r, GNIO_ERR_FORMAT);
   EXPECT_EQ(parse(text("PROXY\t")).r, GNIO_ERR_FORMAT);
+  EXPECT_EQ(parse(text("PROXY Q")).r, GNIO_ERR_FORMAT);
+  EXPECT_EQ(parse(text("PROXY TCP4 \x01")).r, GNIO_ERR_FORMAT);
+}
+
+// Each line's last byte is the first that no valid line can have there: the
+// line without it waits, and with it is refused, long before a CRLF.
+TEST(ProxyV1, ALineIsRefusedAtTheFirstByteNoLineCouldHave) {
+  const char * lines[] = {
+      "PROXY Q",
+      "PROXY TCP5",
+      "PROXY TCP4\r",
+      "PROXY TCP4 \x01",
+      "PROXY TCP4  ",
+      "PROXY UNKNOWNX",
+      "PROXY UNKNOWN\n",
+      "PROXY UNKNOWN\rX",
+      "PROXY TCP4 1.2.3.4.",
+      "PROXY TCP4 1..",
+      "PROXY TCP4 .",
+      "PROXY TCP4 256",
+      "PROXY TCP4 1.2.3.1000",
+      "PROXY TCP4 01",
+      "PROXY TCP4 1:",
+      "PROXY TCP4 1.2.3 ",
+      "PROXY TCP4 1.2.3.4 1.2.3.4 65536",
+      "PROXY TCP4 1.2.3.4 1.2.3.4 123456",
+      "PROXY TCP4 1.2.3.4 1.2.3.4 1 02",
+      "PROXY TCP4 1.2.3.4 1.2.3.4 1 x",
+      "PROXY TCP4 1.2.3.4 1.2.3.4 1 2 ",
+      "PROXY TCP4 1.2.3.4 1.2.3.4 1 2\rX",
+      "PROXY TCP4 1.2.3.4 1.2.3.4 1\r",
+      "PROXY TCP6 g",
+      "PROXY TCP6 12345",
+      "PROXY TCP6 :1",
+      "PROXY TCP6 :::",
+      "PROXY TCP6 1::2::",
+      "PROXY TCP6 1:2:3:4:5:6:7:8:",
+      "PROXY TCP6 1:2:3:4:5:6:7::1",
+      "PROXY TCP6 1.",
+      "PROXY TCP6 1:2:3:4:5:6:7:1.",
+      "PROXY TCP6 ::1:2:3:4:5:6:1.",
+      "PROXY TCP6 ::1.2.3.4:",
+      "PROXY TCP6 ::01.",
+      "PROXY TCP6 1:2:3:4:5:6:7 ",
+  };
+  for (const char * l : lines) {
+    std::string line = l;
+    Parsed before = parse(text(line.substr(0, line.size() - 1)));
+    EXPECT_EQ(before.r, GNIO_OK) << line;
+    EXPECT_EQ(before.used, 0u) << line;
+    EXPECT_EQ(parse(text(line)).r, GNIO_ERR_FORMAT) << line;
+  }
 }
 
 // ---- Version 2 ---------------------------------------------------------------
@@ -386,14 +448,42 @@ TEST(ProxyV2, AFamilyOrTransportItDoesNotCarryKeepsTheRealAddresses) {
   struct {
     uint8_t fam;
     size_t len;
-  } cases[] = {{0x00, 0}, {0x00, 9}, {0x10, 12}, {0x01, 12}, {0x12, 12},
-      {0x22, 36}, {0x31, 216}, {0x32, 216}, {0x20, 0}};
+  } cases[] = {{0x00, 0}, {0x10, 12}, {0x10, 3}, {0x12, 12}, {0x22, 36},
+      {0x31, 216}, {0x32, 216}, {0x20, 0}};
   for (auto & c : cases) {
     Bytes b = v2(0x21, c.fam, Bytes(c.len, 1));
     Parsed p = parse(b);
     ASSERT_EQ(p.r, GNIO_OK) << int(c.fam);
     EXPECT_TRUE(p.h.local) << int(c.fam);
     EXPECT_EQ(p.used, b.size());
+  }
+}
+
+// With an UNSPEC family there is no address block: what follows the fixed
+// part are fields, read like any other header's, and bytes that are not
+// fields are refused.
+TEST(ProxyV2, AnUnspecifiedFamilyCarriesOnlyFields) {
+  for (uint8_t fam : {0x00, 0x01, 0x02}) {
+    Bytes ok = v2(0x21, fam, tlv(0x04, Bytes(6, 1)));
+    Parsed p = parse(ok);
+    ASSERT_EQ(p.r, GNIO_OK) << int(fam);
+    EXPECT_TRUE(p.h.local);
+    EXPECT_EQ(p.used, ok.size());
+    EXPECT_EQ(parse(v2(0x21, fam, Bytes(9, 1))).r, GNIO_ERR_FORMAT) << int(fam);
+    EXPECT_EQ(parse(v2(0x21, fam, kTcp4)).r, GNIO_ERR_FORMAT) << int(fam);
+  }
+}
+
+// A family past AF_UNIX is refused from its byte, however long the block
+// that follows and whatever it holds.
+TEST(ProxyV2, AnUndefinedFamilyIsRefusedWhateverItsLength) {
+  for (uint8_t fam : {0x41, 0x51, 0x40, 0xF1}) {
+    for (size_t len : {216u, 217u, 300u, 1000u}) {
+      Bytes b = v2(0x21, fam, Bytes(len, 0));
+      EXPECT_EQ(parse(b).r, GNIO_ERR_FORMAT) << int(fam) << " " << len;
+      EXPECT_EQ(parse(Bytes(b.begin(), b.begin() + 14)).r, GNIO_ERR_FORMAT)
+          << int(fam);
+    }
   }
 }
 
@@ -447,9 +537,6 @@ TEST(ProxyV2, ChecksTheChecksumWhereverItStands) {
     ASSERT_EQ(p.r, GNIO_OK);
     EXPECT_EQ(p.used, h.size());
     for (size_t i = 0; i < h.size(); i++) {
-      if (i == 12 || i == 13 || i == 14 || i == 15) {
-        continue; // changes what the header is, not only its bytes
-      }
       if (i + 2 < h.size() && h[i] == 0x03 && h[i + 1] == 0
           && h[i + 2] == 4 && i >= 28) {
         continue; // the checksum's own type: another type is not checked
@@ -460,10 +547,92 @@ TEST(ProxyV2, ChecksTheChecksumWhereverItStands) {
       if (i < 12) {
         EXPECT_EQ(q.r, GNIO_ERR_FORMAT) << i;
       } else {
-        EXPECT_NE(q.r, GNIO_OK) << "byte " << i << " changed and taken";
+        // Refused, or (a length made longer) still waiting: never taken.
+        EXPECT_TRUE(q.r != GNIO_OK || q.used == 0)
+            << "byte " << i << " changed and taken";
       }
     }
   }
+}
+
+namespace {
+
+// A header with a CRC32c field as the first after the body given, the
+// checksum filled in (and then changed by @p delta).
+Bytes crc_after(uint8_t ver_cmd, uint8_t fam, const Bytes & block,
+    uint32_t delta) {
+  Bytes body = block;
+  size_t at = 16 + body.size() + 3;
+  Bytes c = tlv(0x03, Bytes(4, 0));
+  body.insert(body.end(), c.begin(), c.end());
+  Bytes h = v2(ver_cmd, fam, body);
+  uint32_t crc = crc32c(h) ^ delta;
+  h[at] = static_cast<uint8_t>(crc >> 24);
+  h[at + 1] = static_cast<uint8_t>(crc >> 16);
+  h[at + 2] = static_cast<uint8_t>(crc >> 8);
+  h[at + 3] = static_cast<uint8_t>(crc);
+  return h;
+}
+
+} // namespace
+
+// Section 2.2.3: a receiver that supports the checksum MUST verify it when
+// it is provided. A LOCAL header, and one whose family or transport is
+// UNSPEC, carries its fields after the family's address block (none for
+// UNSPEC), and a checksum there is verified like any other.
+TEST(ProxyV2, ChecksTheChecksumWhenNoAddressesAreTaken) {
+  struct {
+    uint8_t cmd;
+    uint8_t fam;
+    size_t block;
+  } cases[] = {{0x20, 0x00, 0}, {0x21, 0x00, 0}, {0x21, 0x01, 0},
+      {0x21, 0x02, 0}, {0x20, 0x11, 12}, {0x20, 0x21, 36}, {0x20, 0x31, 216},
+      {0x21, 0x10, 12}, {0x21, 0x20, 36}, {0x21, 0x30, 216}};
+  for (auto & c : cases) {
+    Bytes good = crc_after(c.cmd, c.fam, Bytes(c.block, 7), 0);
+    Parsed p = parse(good);
+    ASSERT_EQ(p.r, GNIO_OK) << int(c.cmd) << "/" << int(c.fam);
+    EXPECT_TRUE(p.h.local);
+    EXPECT_EQ(p.used, good.size());
+    for (uint32_t delta : {1u, 0x80000000u, 0x00010000u}) {
+      Bytes bad = crc_after(c.cmd, c.fam, Bytes(c.block, 7), delta);
+      EXPECT_EQ(parse(bad).r, GNIO_ERR_CORRUPT)
+          << int(c.cmd) << "/" << int(c.fam) << " " << delta;
+    }
+  }
+}
+
+// With a checksum present, no change to a bit of the command, the family
+// and transport, or the length is taken: each either names a header that is
+// refused outright, or one whose checksum is still found and no longer
+// matches, or one still waiting for bytes.
+TEST(ProxyV2, AChangedCommandFamilyOrLengthBitIsNeverTaken) {
+  Bytes captured = hex("0d0a0d0a000d0a515549540a211100137f0000017f0000019c411f41"
+                       "0300045fa9d775");
+  Bytes noop = tlv(0x04, Bytes(5, 0));
+  for (auto & h : {captured, with_crc({}, {}), with_crc(noop, {}),
+           crc_after(0x21, 0x21, Bytes(36, 3), 0)}) {
+    ASSERT_EQ(parse(h).used, h.size());
+    for (size_t i = 12; i < 16; i++) {
+      for (int bit = 0; bit < 8; bit++) {
+        Bytes bad = h;
+        bad[i] ^= static_cast<uint8_t>(1u << bit);
+        Parsed q = parse(bad);
+        EXPECT_TRUE(q.r != GNIO_OK || q.used == 0)
+            << "byte " << i << " bit " << bit << " changed and taken";
+      }
+    }
+  }
+}
+
+// A LOCAL header's bytes after its block that are not fields are discarded
+// with it: there is no checksum to find.
+TEST(ProxyV2, LocalBytesThatAreNotFieldsAreDiscarded) {
+  Bytes b = v2(0x20, 0x00, Bytes{0x03, 0x00, 0x04, 1, 2, 3});
+  Parsed p = parse(b);
+  ASSERT_EQ(p.r, GNIO_OK);
+  EXPECT_TRUE(p.h.local);
+  EXPECT_EQ(p.used, b.size());
 }
 
 TEST(ProxyV2, RefusesAChecksumOfTheWrongSizeOrASecondOne) {

@@ -13,33 +13,62 @@
  *             reached; clear, the checksum stays as the input wrote it
  *
  * The parser's answer for the whole input is checked against its answers for
- * the input's prefixes and against a reading of the header written here,
- * independently of the library. A failed invariant is printed as
+ * the input's prefixes, and against an oracle: a reading of the header
+ * written here from the specification alone, sharing no code with the
+ * library. The oracle reads a version 1 line's addresses with the system's
+ * inet_pton, and computes the CRC32c bit by bit; its byte order for the
+ * checksum is fixed by headers HAProxy wrote, checked when the harness
+ * starts, not by the parser's. Wherever the oracle can decide (a version 1
+ * line whose CRLF has arrived or whose 107 bytes are in, a version 2 header
+ * whose bytes have all arrived, anything whose signature differs) the parser
+ * must decide the same, both ways: a header the oracle takes is taken with
+ * the same length and the same addresses and ports, and one it refuses is
+ * refused with the same result. A failed invariant is printed as
  * "fuzz_net_proxy: invariant: <name>" before the harness aborts:
  *   decision changed      once a prefix is decided (a header, or a refusal),
  *                         every longer prefix gets the same answer; before
  *                         that, every prefix waits
- *   used out of range     a header's length is within the input and within
- *                         its version's bounds, and a version 1 header ends
- *                         in CRLF
+ *   used out of range     a header's length is within the input
  *   not reparsed          the header's own bytes, alone or with any byte
  *                         after them, parse to the same header
  *   guessed               input that does not begin a header's signature is
  *                         refused, never taken for a connection without one
+ *   refused when valid    the oracle takes the header and the parser does
+ *                         not
+ *   accepted when invalid the oracle refuses the header and the parser takes
+ *                         it, or still waits for more; named instead, where
+ *                         the oracle's reason is one of these:
+ *   line unbounded        a version 1 line with no CRLF in its first 107
+ *                         bytes
  *   unknown family accepted
- *                         a header whose addresses are used names TCP over
- *                         IPv4 or IPv6, and its addresses are of that family;
- *                         a version 2 family or transport the specification
- *                         does not define is never accepted
- *   field overrun         every field after a version 2 address block fits
- *                         in the header, and a unique ID is at most 128 bytes
- *   checksum not checked  an accepted version 2 header with a CRC32c field
- *                         has the right checksum in it
+ *                         a version 2 version, command, family or transport
+ *                         the specification does not define, or a length
+ *                         too short for the addresses
+ *   field overrun         a field after a version 2 address block that does
+ *                         not fit, or a unique ID past 128 bytes
+ *   checksum not checked  a CRC32c field that is not 4 bytes, a second one,
+ *                         or one that does not match the header
+ *   wrong refusal         both refuse, with different results (a checksum
+ *                         that does not match is GNIO_ERR_CORRUPT; anything
+ *                         else malformed is GNIO_ERR_FORMAT)
+ *   wrong header          both take the header, and its length, its
+ *                         version, whether it names a client, or the
+ *                         addresses and ports differ from the bytes
+ *   oracle broken         the oracle's own checksum does not reproduce the
+ *                         ones HAProxy wrote (checked once, at start)
  *
  * Copyright 2026 by Corey Pennycuff
  */
 
 #include <ghoti.io/net/net.h>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -47,6 +76,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -98,6 +128,9 @@ bool same(const Answer & a, const Answer & b) {
               && same_address(a.h.destination, b.h.destination)));
 }
 
+// ---- The oracle ---------------------------------------------------------
+
+// RFC 4960, appendix B: the reflected Castagnoli polynomial, bit by bit.
 uint32_t crc32c(const uint8_t * p, size_t n) {
   uint32_t c = 0xFFFFFFFFu;
   for (size_t i = 0; i < n; i++) {
@@ -109,136 +142,359 @@ uint32_t crc32c(const uint8_t * p, size_t n) {
   return c ^ 0xFFFFFFFFu;
 }
 
-// A version 2 header's own reading: its length if the signature and the
-// length are there, and where the fields after the address block start, if
-// the command is PROXY over TCP for IPv4 or IPv6; 0 otherwise.
-struct V2 {
-  size_t total = 0;
-  size_t fields = 0;
-};
+// How the oracle reads the 4 bytes of a CRC32c field: most significant
+// first, or least. Fixed once, at start, by the headers HAProxy wrote.
+bool g_crc_big_endian = true;
 
-V2 read_v2(const std::vector<uint8_t> & d) {
-  V2 v;
-  if (d.size() < 16 || std::memcmp(d.data(), kSig, 12) != 0) {
-    return v;
+uint32_t read_crc(const uint8_t * p) {
+  if (g_crc_big_endian) {
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16)
+        | (uint32_t(p[2]) << 8) | p[3];
   }
-  v.total = 16 + ((size_t(d[14]) << 8) | d[15]);
-  if (d[12] == 0x21 && (d[13] == 0x11 || d[13] == 0x21)) {
-    v.fields = 16 + (d[13] == 0x11 ? 12 : 36);
-  } else if (d[12] == 0x21 && (d[13] == 0x12 || d[13] == 0x22
-                                   || d[13] == 0x31 || d[13] == 0x32)) {
-    v.fields = 16 + (d[13] == 0x12 ? 12 : d[13] == 0x22 ? 36 : 216);
-  }
-  if (v.fields > v.total) {
-    v.fields = 0;
-  }
-  return v;
+  return (uint32_t(p[3]) << 24) | (uint32_t(p[2]) << 16)
+      | (uint32_t(p[1]) << 8) | p[0];
 }
 
-// Give every 4-byte CRC32c field in a version 2 header the right checksum.
-void fix_checksum(std::vector<uint8_t> & d) {
-  V2 v = read_v2(d);
-  if (!v.fields || v.total > d.size()) {
+// Headers HAProxy 3.0.11 wrote with `proxy-v2-options crc32c` (and one with
+// a unique ID), and the checksum each carries, as the bytes read. The oracle
+// must reproduce each one in exactly one byte order, which becomes its own.
+void calibrate() {
+  static const struct {
+    const char * hex;
+    size_t crc_at;
+  } captures[] = {
+      {"0d0a0d0a000d0a515549540a211100137f0000017f0000019c411f41"
+       "0300045fa9d775",
+          31},
+      {"0d0a0d0a000d0a515549540a2121002b"
+       "00000000000000000000000000000001"
+       "00000000000000000000000000000001"
+       "9c421f420300049334a44e",
+          55},
+      {"0d0a0d0a000d0a515549540a211100447f0000017f0000019c461f46"
+       "0300041bf4d07d05002e37463030303030313a394334365f37463030"
+       "303030313a314634365f36423141384535365f303030353a30303039",
+          31},
+  };
+  // The check value RFC 4960 and every CRC32c implementation agree on.
+  if (crc32c(reinterpret_cast<const uint8_t *>("123456789"), 9)
+      != 0xE3069283u) {
+    broken("oracle broken");
+  }
+  int big = 0;
+  int little = 0;
+  for (auto & c : captures) {
+    std::vector<uint8_t> h;
+    for (const char * p = c.hex; *p; p += 2) {
+      h.push_back(uint8_t(std::strtoul(std::string(p, 2).c_str(), nullptr,
+          16)));
+    }
+    std::vector<uint8_t> z = h;
+    std::memset(&z[c.crc_at], 0, 4);
+    uint32_t want = crc32c(z.data(), z.size());
+    g_crc_big_endian = true;
+    big += read_crc(&h[c.crc_at]) == want;
+    g_crc_big_endian = false;
+    little += read_crc(&h[c.crc_at]) == want;
+  }
+  if (big == 3 && little == 0) {
+    g_crc_big_endian = true;
+  } else if (little == 3 && big == 0) {
+    g_crc_big_endian = false;
+  } else {
+    broken("oracle broken");
+  }
+}
+
+enum class Verdict { Undecided, Refused, Corrupt, Header };
+
+struct Reading {
+  Verdict v = Verdict::Undecided;
+  // Why a refused header is refused: the invariant a parser that takes it
+  // anyway breaks.
+  const char * why = "accepted when invalid";
+  size_t used = 0;
+  unsigned version = 0;
+  bool local = true;
+  bool v6 = false;
+  uint8_t src[16] = {};
+  uint8_t dst[16] = {};
+  unsigned sport = 0;
+  unsigned dport = 0;
+};
+
+// A port: one to five digits, no leading zero, at most 65535 (section 2.1).
+bool port_text(const std::string & s, unsigned * out) {
+  if (s.empty() || s.size() > 5 || (s.size() > 1 && s[0] == '0')) {
+    return false;
+  }
+  unsigned long v = 0;
+  for (char c : s) {
+    if (c < '0' || c > '9') {
+      return false;
+    }
+    v = v * 10 + unsigned(c - '0');
+  }
+  if (v > 65535) {
+    return false;
+  }
+  *out = unsigned(v);
+  return true;
+}
+
+// An address the system's own reader takes, with nothing it would stop at
+// (a NUL) hidden inside.
+bool address_text(const std::string & s, bool v6, uint8_t * out) {
+  if (s.empty() || std::strlen(s.c_str()) != s.size()) {
+    return false;
+  }
+  return inet_pton(v6 ? AF_INET6 : AF_INET, s.c_str(), out) == 1;
+}
+
+// Section 2.1: "PROXY", one space, the protocol, and for TCP4 and TCP6 two
+// addresses and two ports, one space between each, ended by the first CRLF,
+// which ends within 107 bytes.
+Reading oracle_v1(const std::vector<uint8_t> & d) {
+  Reading o;
+  static const char kSig1[] = "PROXY ";
+  for (size_t i = 0; i < d.size() && i < 6; i++) {
+    if (d[i] != uint8_t(kSig1[i])) {
+      o.v = Verdict::Refused;
+      return o;
+    }
+  }
+  size_t end = SIZE_MAX;
+  for (size_t i = 0; i + 1 < d.size() && i + 2 <= GNIO_PROXY_V1_MAX; i++) {
+    if (d[i] == '\r' && d[i + 1] == '\n') {
+      end = i;
+      break;
+    }
+  }
+  if (end == SIZE_MAX) {
+    if (d.size() >= GNIO_PROXY_V1_MAX) {
+      o.v = Verdict::Refused;
+      o.why = "line unbounded";
+    }
+    return o; // no line yet: undecided
+  }
+  if (end < 6) {
+    o.v = Verdict::Refused;
+    return o;
+  }
+  std::string line(d.begin() + 6, d.begin() + std::ptrdiff_t(end));
+  o.v = Verdict::Refused;
+  if (line == "UNKNOWN" || line.compare(0, 8, "UNKNOWN ") == 0) {
+    o.v = Verdict::Header;
+    o.used = end + 2;
+    o.version = 1;
+    o.local = true;
+    return o;
+  }
+  std::vector<std::string> f;
+  size_t from = 0;
+  for (;;) {
+    size_t sp = line.find(' ', from);
+    f.push_back(line.substr(from, sp == std::string::npos ? sp : sp - from));
+    if (sp == std::string::npos) {
+      break;
+    }
+    from = sp + 1;
+  }
+  if (f.size() != 5 || (f[0] != "TCP4" && f[0] != "TCP6")) {
+    return o;
+  }
+  bool v6 = f[0] == "TCP6";
+  if (!address_text(f[1], v6, o.src) || !address_text(f[2], v6, o.dst)
+      || !port_text(f[3], &o.sport) || !port_text(f[4], &o.dport)) {
+    return o;
+  }
+  o.v = Verdict::Header;
+  o.used = end + 2;
+  o.version = 1;
+  o.local = false;
+  o.v6 = v6;
+  return o;
+}
+
+// The fields from @p at to @p end: Refused if one does not fit, a checksum
+// is not 4 bytes or comes twice, or a unique ID passes 128 bytes; Corrupt if
+// the checksum does not match the header; else Header.
+Verdict fields(const std::vector<uint8_t> & d, size_t at, size_t end,
+    const char ** why) {
+  *why = "field overrun";
+  size_t crc_at = SIZE_MAX;
+  while (at < end) {
+    if (end - at < 3) {
+      return Verdict::Refused;
+    }
+    size_t len = (size_t(d[at + 1]) << 8) | d[at + 2];
+    if (len > end - at - 3) {
+      return Verdict::Refused;
+    }
+    if (d[at] == 0x03) {
+      if (len != 4 || crc_at != SIZE_MAX) {
+        *why = "checksum not checked";
+        return Verdict::Refused;
+      }
+      crc_at = at + 3;
+    }
+    if (d[at] == 0x05 && len > 128) {
+      return Verdict::Refused;
+    }
+    at += 3 + len;
+  }
+  if (crc_at != SIZE_MAX) {
+    std::vector<uint8_t> z(d.begin(), d.begin() + std::ptrdiff_t(end));
+    std::memset(&z[crc_at], 0, 4);
+    if (crc32c(z.data(), z.size()) != read_crc(&d[crc_at])) {
+      *why = "checksum not checked";
+      return Verdict::Corrupt;
+    }
+  }
+  return Verdict::Header;
+}
+
+// Section 2.2.
+Reading oracle_v2(const std::vector<uint8_t> & d) {
+  Reading o;
+  for (size_t i = 0; i < d.size() && i < 12; i++) {
+    if (d[i] != kSig[i]) {
+      o.v = Verdict::Refused;
+      return o;
+    }
+  }
+  if (d.size() > 12 && d[12] != 0x20 && d[12] != 0x21) {
+    o.v = Verdict::Refused; // a version or command not defined
+    o.why = "unknown family accepted";
+    return o;
+  }
+  bool proxy = d.size() > 12 && d[12] == 0x21;
+  unsigned fam = d.size() > 13 ? d[13] >> 4 : 0;
+  unsigned proto = d.size() > 13 ? d[13] & 0x0F : 0;
+  if (proxy && d.size() > 13 && (fam > 3 || proto > 2)) {
+    o.v = Verdict::Refused; // LOCAL ignores the family; PROXY may not
+    o.why = "unknown family accepted";
+    return o;
+  }
+  if (d.size() < 16) {
+    return o;
+  }
+  size_t alen = (size_t(d[14]) << 8) | d[15];
+  size_t block = fam == 1 ? 12 : fam == 2 ? 36 : fam == 3 ? 216 : 0;
+  bool listed = proxy && fam != 0 && proto != 0;
+  if (listed && alen < block) {
+    o.v = Verdict::Refused;
+    o.why = "unknown family accepted";
+    return o;
+  }
+  size_t total = 16 + alen;
+  if (d.size() < total) {
+    return o;
+  }
+  o.used = total;
+  o.version = 2;
+  o.local = true;
+  if (listed || (proxy && fam == 0)) {
+    // The bytes after the block (all of them, for UNSPEC) are fields.
+    o.v = fields(d, 16 + block, total, &o.why);
+  } else if (fam <= 3 && alen >= block) {
+    // LOCAL, or an UNSPEC transport: fields found where the block ends are
+    // checked for a checksum; bytes that are not fields are discarded.
+    Verdict f = fields(d, 16 + block, total, &o.why);
+    o.v = f == Verdict::Corrupt ? Verdict::Corrupt : Verdict::Header;
+  } else {
+    o.v = Verdict::Header;
+  }
+  if (o.v == Verdict::Header && listed && proto == 1 && (fam == 1 || fam == 2)) {
+    o.local = false;
+    o.v6 = fam == 2;
+    size_t n = o.v6 ? 16 : 4;
+    std::memcpy(o.src, &d[16], n);
+    std::memcpy(o.dst, &d[16 + n], n);
+    o.sport = (unsigned(d[16 + 2 * n]) << 8) | d[17 + 2 * n];
+    o.dport = (unsigned(d[18 + 2 * n]) << 8) | d[19 + 2 * n];
+  }
+  return o;
+}
+
+Reading oracle(const std::vector<uint8_t> & d) {
+  if (d.empty()) {
+    return Reading{};
+  }
+  if (d[0] == 'P') {
+    return oracle_v1(d);
+  }
+  if (d[0] == 0x0D) {
+    return oracle_v2(d);
+  }
+  Reading o;
+  o.v = Verdict::Refused;
+  return o;
+}
+
+bool address_is(const GCU_Socket_Address & a, bool v6, const uint8_t * bytes,
+    unsigned port) {
+  return a.family == (v6 ? GCU_SOCKET_IPV6 : GCU_SOCKET_IPV4)
+      && a.port == port && std::memcmp(a.bytes, bytes, v6 ? 16 : 4) == 0
+      && a.scope_id == 0;
+}
+
+// The parser's answer against the oracle's, wherever the oracle decides.
+void judge(const Reading & o, const Answer & a) {
+  switch (o.v) {
+  case Verdict::Undecided:
+    return;
+  case Verdict::Refused:
+  case Verdict::Corrupt:
+    if (a.r == GNIO_OK) {
+      // Taken, or still waiting for bytes that cannot make it valid.
+      broken(o.why);
+    }
+    if (a.r != (o.v == Verdict::Corrupt ? GNIO_ERR_CORRUPT : GNIO_ERR_FORMAT)) {
+      broken("wrong refusal");
+    }
+    return;
+  case Verdict::Header:
+    if (a.r != GNIO_OK || a.used == 0) {
+      broken("refused when valid");
+    }
+    if (a.used != o.used || a.h.version != o.version || a.h.local != o.local) {
+      broken("wrong header");
+    }
+    if (!o.local && (!address_is(a.h.source, o.v6, o.src, o.sport)
+                        || !address_is(a.h.destination, o.v6, o.dst,
+                            o.dport))) {
+      broken("wrong header");
+    }
     return;
   }
-  for (size_t at = v.fields; at + 3 <= v.total;) {
+}
+
+// Give every 4-byte CRC32c field in a version 2 header the right checksum,
+// the fields read from where the oracle reads them.
+void fix_checksum(std::vector<uint8_t> & d) {
+  if (d.size() < 16 || std::memcmp(d.data(), kSig, 12) != 0) {
+    return;
+  }
+  size_t total = 16 + ((size_t(d[14]) << 8) | d[15]);
+  unsigned fam = d[13] >> 4;
+  size_t block = fam == 1 ? 12 : fam == 2 ? 36 : fam == 3 ? 216 : 0;
+  if (total > d.size() || 16 + block > total) {
+    return;
+  }
+  for (size_t at = 16 + block; at + 3 <= total;) {
     size_t len = (size_t(d[at + 1]) << 8) | d[at + 2];
-    if (len > v.total - at - 3) {
+    if (len > total - at - 3) {
       return;
     }
     if (d[at] == 0x03 && len == 4) {
       std::memset(&d[at + 3], 0, 4);
-      uint32_t c = crc32c(d.data(), v.total);
-      d[at + 3] = uint8_t(c >> 24);
-      d[at + 4] = uint8_t(c >> 16);
-      d[at + 5] = uint8_t(c >> 8);
-      d[at + 6] = uint8_t(c);
+      uint32_t c = crc32c(d.data(), total);
+      for (int k = 0; k < 4; k++) {
+        d[at + 3 + size_t(k)] =
+            uint8_t(c >> (g_crc_big_endian ? 24 - 8 * k : 8 * k));
+      }
       return;
-    }
-    at += 3 + len;
-  }
-}
-
-void check_v1(const std::vector<uint8_t> & d, const Answer & a) {
-  if (a.used > GNIO_PROXY_V1_MAX || a.used < 15 || d[a.used - 2] != '\r'
-      || d[a.used - 1] != '\n') {
-    broken("used out of range");
-  }
-  if (std::memcmp(d.data(), "PROXY ", 6) != 0) {
-    broken("guessed");
-  }
-  bool unknown = std::memcmp(d.data() + 6, "UNKNOWN", 7) == 0;
-  if (a.h.local != unknown) {
-    broken("unknown family accepted");
-  }
-  if (!a.h.local) {
-    bool v6 = std::memcmp(d.data() + 6, "TCP6 ", 5) == 0;
-    bool v4 = std::memcmp(d.data() + 6, "TCP4 ", 5) == 0;
-    GCU_Socket_Family want = v6 ? GCU_SOCKET_IPV6
-                                : GCU_SOCKET_IPV4;
-    if ((!v4 && !v6) || a.h.source.family != want
-        || a.h.destination.family != want) {
-      broken("unknown family accepted");
-    }
-  }
-}
-
-void check_v2(const std::vector<uint8_t> & d, const Answer & a) {
-  if (a.used < 16 || a.used > GNIO_PROXY_V2_MAX) {
-    broken("used out of range");
-  }
-  if (std::memcmp(d.data(), kSig, 12) != 0) {
-    broken("guessed");
-  }
-  V2 v = read_v2(d);
-  if (v.total != a.used) {
-    broken("used out of range");
-  }
-  uint8_t cmd = d[12];
-  uint8_t fam = d[13];
-  if (cmd != 0x20 && cmd != 0x21) {
-    broken("unknown family accepted");
-  }
-  if (cmd == 0x21 && ((fam >> 4) > 3 || (fam & 0x0F) > 2)) {
-    broken("unknown family accepted");
-  }
-  bool carried = cmd == 0x21 && (fam == 0x11 || fam == 0x21);
-  if (a.h.local == carried) {
-    broken("unknown family accepted");
-  }
-  if (carried) {
-    GCU_Socket_Family want = fam == 0x11 ? GCU_SOCKET_IPV4
-                                         : GCU_SOCKET_IPV6;
-    if (a.h.source.family != want || a.h.destination.family != want) {
-      broken("unknown family accepted");
-    }
-  }
-  if (!v.fields) {
-    return;
-  }
-  for (size_t at = v.fields; at < v.total;) {
-    if (v.total - at < 3) {
-      broken("field overrun");
-    }
-    size_t len = (size_t(d[at + 1]) << 8) | d[at + 2];
-    if (len > v.total - at - 3) {
-      broken("field overrun");
-    }
-    if (d[at] == 0x05 && len > 128) {
-      broken("field overrun");
-    }
-    if (d[at] == 0x03) {
-      std::vector<uint8_t> z(d.begin(), d.begin() + std::ptrdiff_t(v.total));
-      if (len != 4) {
-        broken("checksum not checked");
-      }
-      std::memset(&z[at + 3], 0, 4);
-      uint32_t c = crc32c(z.data(), z.size());
-      uint32_t got = (uint32_t(d[at + 3]) << 24) | (uint32_t(d[at + 4]) << 16)
-          | (uint32_t(d[at + 5]) << 8) | d[at + 6];
-      if (c != got) {
-        broken("checksum not checked");
-      }
     }
     at += 3 + len;
   }
@@ -247,6 +503,11 @@ void check_v2(const std::vector<uint8_t> & d, const Answer & a) {
 } // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
+  static bool calibrated = false;
+  if (!calibrated) {
+    calibrate();
+    calibrated = true;
+  }
   if (size == 0) {
     return 0;
   }
@@ -278,10 +539,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   // last few, so that the longest headers stay cheap to check.
   bool seen = false;
   Answer first{};
+  std::vector<size_t> sampled;
   for (size_t n = 0; n <= d.size();
        n = (n < 512 || n + 8 >= d.size()) ? n + 1
                                           : std::min(n + 251, d.size() - 8)) {
     Answer p = ask(d.data(), n);
+    sampled.push_back(n);
     if (!seen) {
       if (p.decided()) {
         seen = true;
@@ -304,8 +567,19 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   if (d[0] != 'P' && d[0] != 0x0D && whole.r != GNIO_ERR_FORMAT) {
     broken("guessed");
   }
-  if (whole.r != GNIO_OK || whole.used == 0) {
+
+  // The oracle, over the whole input and every prefix sampled: last, so
+  // that a defect the invariants above name is reported under that name.
+  auto judged = [&]() {
+    judge(oracle(d), whole);
+    for (size_t n : sampled) {
+      std::vector<uint8_t> head(d.begin(), d.begin() + std::ptrdiff_t(n));
+      judge(oracle(head), ask(head.data(), n));
+    }
     return 0;
+  };
+  if (whole.r != GNIO_OK || whole.used == 0) {
+    return judged();
   }
 
   // The header alone, and with one byte after it.
@@ -319,12 +593,5 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     broken("not reparsed");
   }
 
-  if (whole.h.version == 1) {
-    check_v1(d, whole);
-  } else if (whole.h.version == 2) {
-    check_v2(d, whole);
-  } else {
-    broken("used out of range");
-  }
-  return 0;
+  return judged();
 }
