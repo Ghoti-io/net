@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-3.0-only
+"""Write the seed corpus of fuzz_net_stream.
+
+Each seed is a small scripted session in the harness's input format (see the
+comment at the top of tests/fuzz/fuzz_net_stream.cpp), chosen so that the
+corpus reaches every mechanism the harness checks: the output bound under a
+slow reader, the holding read with a close and with a reset, the half-close,
+a deadline, a progress rule, a budget too small for the read buffer, and a
+line longer than the toy protocol's limit. Run from the library's root:
+
+    tools/make-fuzz-seeds.py
+
+It overwrites the seeds it names and leaves any other corpus file alone.
+"""
+
+import os
+
+SEND, ADVANCE, PEER_READ, FIN, RESET, PAUSE, RESUME, SHUT, DEADLINE = range(9)
+
+
+def opt(hold=3, output=3, budget=3, slow_peer=False, progress=None):
+    """The options byte, then the four progress bytes if a rule is set."""
+    b = hold | (output << 2) | (budget << 4)
+    b |= 0x40 if slow_peer else 0
+    out = bytearray()
+    if progress is not None:
+        b |= 0x80
+        out += bytes(progress)
+    return bytearray([b]) + out
+
+
+def send(data):
+    out = bytearray()
+    for i in range(0, len(data), 64):
+        chunk = data[i:i + 64]
+        out += bytes([SEND, len(chunk) - 1]) + chunk
+    return out
+
+
+def op(code, arg=None):
+    return bytearray([code] if arg is None else [code, arg])
+
+
+SEEDS = {
+    'session': opt() + send(b'EHLO a\r\nNOOP\r\nECHO hi\r\nSTARTTLS\r\n')
+    + send(b'FROB\r\nQUIT\r\n') + op(FIN),
+    'slow-reader': opt(hold=1, output=1, budget=2, slow_peer=True)
+    + send(b'BIG 100\nBIG 20\nNOOP\nECHO x\n') + op(PEER_READ, 4)
+    + op(PEER_READ, 20) + op(PEER_READ, 255) + op(FIN) + op(PEER_READ, 255),
+    'pause-hangup': opt(hold=0) + op(PAUSE) + send(b'NOOP\nNOOP\nNOOP\n')
+    + op(FIN) + op(RESUME),
+    'pause-reset': opt() + op(PAUSE) + send(b'ECHO a\n') + op(RESET)
+    + op(RESUME),
+    'half-close': opt(slow_peer=True) + send(b'ECHO a\n') + op(SHUT)
+    + send(b'ECHO b\n') + op(PEER_READ, 10) + op(FIN),
+    'deadline': opt() + op(DEADLINE, 5) + send(b'NOOP\n') + op(ADVANCE, 4)
+    + op(ADVANCE, 20) + send(b'NOOP\n'),
+    'progress': opt(progress=[0, 10, 5, 20]) + send(b'NO')
+    + op(ADVANCE, 15) + send(b'OP\n') + op(ADVANCE, 40),
+    'tiny-budget': opt(hold=3, budget=0) + send(b'NOOP\n'),
+    'long-line': opt(hold=1) + send(b'ECHO ' + b'A' * 300 + b'\n'),
+}
+
+
+def main():
+    root = os.path.join('tests', 'fuzz', 'corpus', 'net_stream')
+    os.makedirs(root, exist_ok=True)
+    for name, data in sorted(SEEDS.items()):
+        with open(os.path.join(root, name), 'wb') as f:
+            f.write(data)
+
+
+if __name__ == '__main__':
+    main()

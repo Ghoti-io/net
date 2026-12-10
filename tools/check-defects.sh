@@ -202,6 +202,24 @@ plant deadline-on-wall-clock src/conn/conn.c testProgress \
   '  uint64_t deadline_now = now;' \
   '  uint64_t deadline_now = (uint64_t)c->clock.unix_s(c->clock.ctx) * 1000u;'
 
+# The fuzz harness's invariants, each seen to fail on the committed corpus.
+plant fuzz-output-bound src/conn/conn.c fuzz-replay 'output bound' \
+  '  if (len > c->out_max - c->out_len) {' \
+  '  if (len > c->out_max) {'
+
+plant fuzz-write-after-end src/conn/conn.c fuzz-replay 'use after close' \
+  '  if (!c->started || c->ended || c->shut_requested) {' \
+  '  if (!c->started || c->shut_requested) {'
+
+plant fuzz-budget-unchecked src/memory/budget.c fuzz-replay 'budget exceeded' \
+  '    if (n > budget->limit || current > budget->limit - n) {' \
+  '    if (false) {'
+
+plant fuzz-hold-buffer-leaked src/conn/conn.c fuzz-replay 'allocation not freed' \
+  '  conn_free(c, c->hold);
+  c->hold = NULL;' \
+  '  c->hold = NULL;'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

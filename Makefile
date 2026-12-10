@@ -216,10 +216,11 @@ LIBOBJECTS := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(SOURCES))
 
 TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cflags gtest`
 
-# Nothing here reads input yet, so the one fuzz harness drives the entry points
-# that exist (see tests/fuzz/fuzz_core.cpp). It is not a gate: it needs clang,
-# and `make fuzz` is a campaign, not a check. The first function that reads
-# input brings its own harness and corpus.
+# The fuzz harness (tests/fuzz/fuzz_net_stream.cpp) runs a connection and the
+# toy line protocol against a peer whose every action comes from the input.
+# `make fuzz` is a campaign, not a gate: it needs clang. `fuzz-replay`, which
+# feeds the committed corpus through the harness built with the ordinary
+# compiler, is the gate.
 #
 # coverage clears this: --coverage links the gcov runtime, whose mangle_path
 # check-symbols is right to reject in a shipping library.
@@ -345,7 +346,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 .PHONY: libver-gen
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
-.PHONY: fuzz fuzz-clean fuzz-core fuzz-run-core
+.PHONY: fuzz fuzz-clean fuzz-net-stream fuzz-run-net-stream
 
 watch: ## Watch sources and rebuild
 	@while true; do \
@@ -684,32 +685,33 @@ $(FUZZ_OBJ_DIR)/%.o: src/%.c $(FUZZ_FLAGS_STAMP) | $(LIBVER_GEN)
 	@mkdir -p $(@D)
 	$(FUZZ_CC) $(FUZZ_LIB_FLAGS) -std=c17 -w $(INCLUDE) -c $< -o $@
 
-# $1 = harness basename (fuzz_core), $2 = target suffix (core)
+# $1 = harness basename (fuzz_net_stream), $2 = target suffix (net-stream),
+# $3 = corpus directory (net_stream)
 define fuzz-rule
 fuzz-$2: ## Build the $2 fuzz harness (requires clang)
 fuzz-$2: $$(FUZZ_APP_DIR)/$1
 
-$$(FUZZ_APP_DIR)/$1: tests/fuzz/$1.cpp $$(wildcard tests/fuzz/*.h) \
+$$(FUZZ_APP_DIR)/$1: tests/fuzz/$1.cpp $$(wildcard tests/fuzz/*.h tests/*.h) \
 		$$(FUZZ_OBJECTS) $$(FUZZ_FLAGS_STAMP) | $$(LIBVER_GEN)
 	@if [ -z "$$(FUZZ_CC_OK)" ]; then \
 		echo "fuzzing requires $$(FUZZ_CXX); install clang or set FUZZ_CC/FUZZ_CXX" >&2; \
 		exit 1; \
 	fi
 	@mkdir -p $$(@D)
-	$$(FUZZ_CXX) $$(FUZZ_BIN_FLAGS) -std=c++20 -w $$(INCLUDE) \
+	$$(FUZZ_CXX) $$(FUZZ_BIN_FLAGS) -std=c++20 -w $$(INCLUDE) -Itests \
 		-o $$@ $$< $$(FUZZ_OBJECTS) $$(DEP_LIBS)
 
 fuzz-run-$2: ## Run the $2 fuzzer for $$(FUZZ_TIME) seconds, seeded from its corpus
 fuzz-run-$2: $$(FUZZ_APP_DIR)/$1
-	@mkdir -p $$(FUZZ_CORPUS)/$2
+	@mkdir -p $$(FUZZ_CORPUS)/$3
 	@printf '\n### Fuzzing $2 for $$(FUZZ_TIME)s ###\n'
-	@LD_LIBRARY_PATH="$$(TEST_LD_PATH)" $$(FUZZ_APP_DIR)/$1 $$(FUZZ_CORPUS)/$2 \
+	@LD_LIBRARY_PATH="$$(TEST_LD_PATH)" $$(FUZZ_APP_DIR)/$1 $$(FUZZ_CORPUS)/$3 \
 		-max_total_time=$$(FUZZ_TIME) -print_final_stats=1
 endef
 
-$(eval $(call fuzz-rule,fuzz_core,core))
+$(eval $(call fuzz-rule,fuzz_net_stream,net-stream,net_stream))
 
-fuzz: fuzz-run-core ## Build and run every fuzzer for $(FUZZ_TIME) seconds each
+fuzz: fuzz-run-net-stream ## Build and run every fuzzer for $(FUZZ_TIME) seconds each
 
 fuzz-clean: ## Remove the fuzz build (keeps the corpus)
 	-@rm -rf $(FUZZ_DIR)

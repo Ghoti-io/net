@@ -128,9 +128,8 @@ this list grows with it.
 - The scripted transport, `GNIO_Script` (see *The test seam*), and the toy
   line protocol the tests drive through it.
 - Unit tests of all of the above, most of them through the scripted transport
-  and the toy line protocol; a fuzz harness, `tests/fuzz/fuzz_core.cpp`,
-  that drives the same entry points until the stream harness replaces it; the
-  gates `make test` runs, among them `check-defects` (see *Plants*) and
+  and the toy line protocol; the fuzz harness `fuzz_net_stream` (see
+  *Fuzzing*); the gates `make test` runs, among them `check-defects` (see *Plants*) and
   `fuzz-replay`; and `tools/specs/fetch.sh`, which downloads the texts cited
   here and checks them against their pins (see *Sources*).
 
@@ -397,6 +396,30 @@ plaintext sent after the command (RFC 3207, section 4.2). The tests run whole
 sessions through it under every cut size and every two-way split of the input,
 and require the same replies each time.
 
+## Fuzzing
+
+`tests/fuzz/fuzz_net_stream.cpp` runs a connection and the toy line protocol
+against a scripted peer whose every action comes from the input: bytes in any
+cuts, time passing, the peer reading part of the output, its close and its
+reset, and the protocol's own pause, resume, half-close and deadline. Its first
+byte chooses the holding buffer, the output bound, the budget (from one too
+small for the read buffer to one that never binds), whether the peer reads
+only when told, and a read progress rule. After every action it checks four
+invariants, and a broken one is printed as
+`fuzz_net_stream: invariant: <name>` before the harness aborts:
+
+- **output bound**: the output held never passes `max_output_bytes`;
+- **use after close**: no callback after `on_end`, and a write after the end
+  is refused;
+- **budget exceeded**: the budget's peak never passes its limit;
+- **allocation not freed**: once the connection is destroyed, the budget holds
+  nothing.
+
+The seed corpus, `tests/fuzz/corpus/net_stream/`, is written by
+`tools/make-fuzz-seeds.py`, one small session per mechanism the invariants
+watch, so that the replay gate (`fuzz-replay`) reaches each of them. Each
+invariant has a plant, run against the replay of that corpus.
+
 ## Plants
 
 A test is a gate only once it has been seen to fail. `tools/check-defects.sh`
@@ -414,6 +437,10 @@ each plant stands for a defect the design above rules out:
 | `peer-close-not-reported-while-paused` | no read stays posted while paused, so a close goes unseen | `Conn.APeerCloseWhilePausedIsReportedBeforeReadingResumes` |
 | `rate-from-last-call` | the rate window restarts at every byte | `ReadProgress.TheRateIsMeasuredOverAWindowFromItsStart` |
 | `deadline-on-wall-clock` | the deadline is compared with the wall clock | `Deadline.IsKeptOnTheMonotonicClockNotTheWallClock` |
+| `fuzz-output-bound` | as `write-past-output-bound` | `fuzz_net_stream`: output bound |
+| `fuzz-write-after-end` | a write after the end is accepted | `fuzz_net_stream`: use after close |
+| `fuzz-budget-unchecked` | the budget never refuses | `fuzz_net_stream`: budget exceeded |
+| `fuzz-hold-buffer-leaked` | the read buffer is dropped, not freed, at the end | `fuzz_net_stream`: allocation not freed |
 
 ## Sources
 
