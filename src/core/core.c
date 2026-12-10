@@ -48,8 +48,10 @@ const char * gnio_result_string(GNIO_Result result) {
     return "Invalid argument";
   case GNIO_ERR_INTERNAL:
     return "Internal error";
+  case GNIO_ERR_REFUSED:
+    return "Refused";
   case GNIO_ERR_CANCELLED:
-    return "Operation cancelled";
+    return "Canceled";
   case GNIO_RESULT_COUNT:
     break;
   }

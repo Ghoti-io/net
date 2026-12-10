@@ -106,8 +106,8 @@ The first stage (streams, memory, deadlines and the test seam) is being built;
 this list grows with it.
 
 - The result vocabulary, `GNIO_Result`, with `gnio_result_string`: the nine
-  codes every Ghoti.io library shares, in the same order, then
-  `GNIO_ERR_CANCELLED` (see *Results*).
+  codes every Ghoti.io library shares, in the same order, then the optional
+  pair `GNIO_ERR_REFUSED` and `GNIO_ERR_CANCELLED` (see *Results*).
 - `GNIO_Limits` and `GNIO_Timeouts` with `gnio_limits_default` and
   `gnio_timeouts_default` (see *Limits and timeouts*).
 - The version: `GNIO_VERSION_MAJOR`, `_MINOR`, `_PATCH`, `_STRING` and
@@ -137,10 +137,22 @@ this list grows with it.
 
 A function that can fail returns `GNIO_Result`. The first nine codes are the
 suite's shared vocabulary in its order, so that a value means the same thing
-whichever library returned it. One code is added after them, so that they keep
-their numbers:
+whichever library returned it. After them come the shared vocabulary's
+optional pair, in its order and with its numbers, so that the same name means
+the same number in every Ghoti.io library that uses it:
 
-- `GNIO_ERR_CANCELLED` (9): the operation was withdrawn before it finished, by
+- `GNIO_ERR_REFUSED` (9): well-formed work the library declines to start, with
+  nothing attempted. An accept taken while the listener is draining, over the
+  connection caps (`max_connections`, `max_connections_per_address`,
+  `max_connections_per_proxy`), or with the memory budget nearly spent, and a
+  dial asked of a dialer that is draining or over its budget, are refused, not
+  failed: no socket was touched, the peer or the caller may try again later or
+  elsewhere, and a server's metrics count refusals apart from faults. Folding it
+  into `GNIO_ERR_LIMIT` would lose that distinction (a limit is something the
+  input passed; a refusal is the library's own state), and into `GNIO_ERR_IO`
+  would report a fault where none happened. The listeners and the dialer,
+  each built in a later stage, return it; nothing built so far does.
+- `GNIO_ERR_CANCELLED` (10): the operation was withdrawn before it finished, by
   its caller or because the object it was waiting on went away. A connection
   layer has operations that end that way without anything failing: a lookup
   the dialer no longer needs once another address family answered first, and a
@@ -151,9 +163,9 @@ their numbers:
   resolver lookups (dialing), each built in a later stage; nothing built so far
   returns it.
 
-The shape libraries also append a code with this name, after a
-`ERR_REFUSED` this library does not have, so the number differs between them:
-compare a result with its library's own constant, never with a number.
+Compare a result with its library's own constant all the same: a library
+that does not use the pair, or that adds a code of its own, numbers
+differently past the shared nine.
 
 ## Limits and timeouts
 

@@ -50,12 +50,15 @@ TEST(Result, VocabularyIsTheSuitesInItsOrder) {
   EXPECT_EQ(GNIO_ERR_INTERNAL, 8);
 }
 
-// The library's one addition comes after the shared nine, so that they keep
-// their numbers, and RESULT_COUNT still closes the enum.
-TEST(Result, CancelledIsAppendedAfterTheSharedVocabulary) {
-  EXPECT_EQ(GNIO_ERR_CANCELLED, 9);
-  EXPECT_EQ(GNIO_RESULT_COUNT, 10);
-  EXPECT_STREQ(gnio_result_string(GNIO_ERR_CANCELLED), "Operation cancelled");
+// The optional pair comes after the shared nine, REFUSED then CANCELLED, with
+// the numbers they have in every Ghoti.io library that uses them, and
+// RESULT_COUNT still closes the enum.
+TEST(Result, TheOptionalPairFollowsTheSharedVocabularyInOrder) {
+  EXPECT_EQ(GNIO_ERR_REFUSED, 9);
+  EXPECT_EQ(GNIO_ERR_CANCELLED, 10);
+  EXPECT_EQ(GNIO_RESULT_COUNT, 11);
+  EXPECT_STREQ(gnio_result_string(GNIO_ERR_REFUSED), "Refused");
+  EXPECT_STREQ(gnio_result_string(GNIO_ERR_CANCELLED), "Canceled");
 }
 
 int main(int argc, char ** argv) {

@@ -41,9 +41,11 @@ extern "C" {
  * Zero is success. ::GNIO_RESULT_COUNT closes the enum so that a test can
  * check the string table is complete. The first nine are the vocabulary the
  * Ghoti.io libraries share, in their order, so a value means the same thing in
- * each of them. ::GNIO_ERR_CANCELLED is this library's one addition, appended
- * after them so that they keep their numbers; a code this library comes to
- * need later is added before ::GNIO_RESULT_COUNT for the same reason.
+ * each of them. The last two are the shared vocabulary's optional pair, in the
+ * order and with the numbers they have wherever a Ghoti.io library uses them,
+ * so the same name means the same number across the suite. A code this
+ * library comes to need later is added before ::GNIO_RESULT_COUNT, so the
+ * values here keep their numbers.
  */
 typedef enum {
   GNIO_OK = 0,          ///< Operation succeeded.
@@ -55,6 +57,14 @@ typedef enum {
   GNIO_ERR_OOM,         ///< The allocator returned NULL.
   GNIO_ERR_INVALID,     ///< A caller-supplied argument is wrong.
   GNIO_ERR_INTERNAL,    ///< The library's own invariant failed; a bug.
+  /**
+   * Well-formed work the library declines to start: an accept or a dial
+   * while draining, over a connection cap, or with the memory budget nearly
+   * spent. Nothing was attempted, and the same call may succeed later or
+   * elsewhere. Nothing built so far returns it; `documentation/design.md`,
+   * under *Results*, says which calls will.
+   */
+  GNIO_ERR_REFUSED,
   /**
    * The operation was withdrawn before it finished, by its caller or by the
    * object it was waiting on going away: a lookup canceled, a socket handed

@@ -110,8 +110,8 @@ int main(void) {
 ## The API so far
 
 - `core.h`: `GNIO_Result`, the result vocabulary every Ghoti.io library shares
-  plus `GNIO_ERR_CANCELLED`, and `gnio_result_string`; `GNIO_Limits` and
-  `GNIO_Timeouts` with their `_default()` initializers; the version of the
+  plus the optional pair `GNIO_ERR_REFUSED` and `GNIO_ERR_CANCELLED`, and
+  `gnio_result_string`; `GNIO_Limits` and `GNIO_Timeouts` with their `_default()` initializers; the version of the
   linked library (`gnio_version_string`, `gnio_version_number`) beside the
   `GNIO_VERSION_*` macros of the headers.
 - `allocator.h`: `GNIO_Allocator`, which is cutil's `GCU_Allocator`, and
