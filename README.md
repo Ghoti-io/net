@@ -135,6 +135,9 @@ int main(void) {
 - `script.h`: `GNIO_Script`, the scripted transport: a peer that sends bytes
   in chosen cuts, reads output, lets virtual time pass, closes and resets, so
   that a protocol is tested without sockets or real time.
+- `proxy.h`: `gnio_proxy_parse`, the PROXY protocol header, versions 1 and
+  2, read from the first bytes of a connection: bounded, checked field by
+  field (the checksum included), and never guessed at.
 - `net.h` includes everything.
 
 The design, and the conventions the code to come will follow, are in
@@ -158,8 +161,8 @@ the version namespace (`check-symbols`), strict-aliasing warnings are armed
 library includes and links nothing but its declared dependencies
 (`check-edges`), the examples build, and the ASan+UBSan test programs build
 (`check-sanitizer-build`). `make test-asan` and `make test-valgrind` run the
-tests under the sanitizers and Valgrind, and `make fuzz` runs the fuzz harness
-(it needs clang). `make help` lists every target.
+tests under the sanitizers and Valgrind, and `make fuzz` runs the fuzz
+harnesses (it needs clang). `make help` lists every target.
 
 ## License
 

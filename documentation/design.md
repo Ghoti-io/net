@@ -128,11 +128,14 @@ this list grows with it.
   progress rates (see *Deadlines and progress*).
 - The scripted transport, `GNIO_Script` (see *The test seam*), and the toy
   line protocol the tests drive through it.
+- The PROXY protocol header parser, `gnio_proxy_parse` (see *The PROXY
+  protocol*).
 - Unit tests of all of the above. The connection's mechanisms are tested
   through the scripted transport with a protocol that records each callback,
   so that a test can assert the exact order of events; the toy line protocol
   then runs whole sessions over the same mechanisms, the way a real protocol
-  drives them. The fuzz harness `fuzz_net_stream` (see *Fuzzing*); the gates
+  drives them. The fuzz harnesses `fuzz_net_stream` and `fuzz_net_proxy`
+  (see *Fuzzing*); the gates
   `make test` runs, among them `check-defects` (see *Plants*) and
   `fuzz-replay`; and `tools/specs/fetch.sh`, which downloads the texts cited
   here and checks them against their pins (see *Sources*).
@@ -466,6 +469,63 @@ refuses it.
   seconds past a deadline due at three fires it at three, so a test of a
   timer asserts the time it fired, not just that it did.
 
+## The PROXY protocol
+
+A proxy in front of a server (a load balancer, a TLS terminator) connects to
+the server itself, so the server sees the proxy's address as the peer. The
+PROXY protocol (HAProxy's `proxy-protocol.txt`) has the proxy send, before
+anything else on each connection, a header naming the original client and the
+address it connected to. Version 1 is one line of text, version 2 a binary
+block. `gnio_proxy_parse` reads either from the bytes a connection has
+received so far and answers one of three ways: a complete header and its
+length (the bytes after it are the connection's own), a refusal, or "not yet".
+
+- **Never a guess.** The specification forbids a receiver to guess whether a
+  header is present, because a client that could send its own would then
+  choose its address. Bytes that do not begin a header are refused, never
+  taken for a connection without one; whether a listener expects the header
+  at all is its configuration, and from whom, a list of sources (see the
+  listener, when it lands).
+- **Decided as early as the bytes allow.** The first byte that differs from a
+  signature refuses the input; a version 2 length too short for its
+  addresses is refused before the addresses arrive. More bytes never change
+  an answer already given, which the fuzz harness checks over every prefix.
+- **Bounded.** A version 1 line must end, in CRLF, within 107 bytes (the
+  specification's longest line); a CR or LF alone ends nothing. A version 2
+  header is its 16-byte fixed part and the length that part states, at most
+  65,535 more bytes.
+- **Version 1 fields** are exactly the specification's: `TCP4` or `TCP6`, two
+  addresses of that family, two ports, one space between each. IPv4 is a
+  dotted quad, IPv6 any text form of RFC 4291 section 2.2 (the compressed
+  `::`, and the trailing dotted quad a sender's formatter writes for an
+  IPv4-mapped address); no zone, no brackets. Numbers have no leading zeros,
+  which the specification forbids so that none is read as octal, and ports
+  are 0 to 65535. `UNKNOWN` keeps the connection's own addresses and ignores
+  the rest of its line, as the specification says.
+- **Version 2 fields.** The version must be 2 and the command `LOCAL` or
+  `PROXY`; any other is refused, as the specification requires. `LOCAL` (a
+  proxy's own health check) keeps the connection's own addresses and skips
+  the block, its family included. Under `PROXY`, a family or transport nibble
+  the specification does not define is refused. TCP over IPv4 or IPv6 gives
+  the addresses; the defined combinations this library does not carry (the
+  unspecified family or transport, UDP, Unix sockets) keep the connection's
+  own, which the specification allows ("falls back to the UNSPEC mode").
+- **Type-length-value fields** after a known address block must each fit in
+  the header, or the header is refused. Two are checked, and every other is
+  skipped: a checksum field (`PP2_TYPE_CRC32C`) must be four bytes, appear
+  once, and hold the CRC32c (RFC 4960, appendix B) of the header with the
+  field's value zeroed, or the header is `GNIO_ERR_CORRUPT`; the
+  specification says a receiver must verify one that is present. A unique ID
+  (`PP2_TYPE_UNIQUE_ID`) is at most 128 bytes, the specification's bound. The
+  rest (ALPN, authority, the TLS details, a namespace) are skipped, as nothing
+  here uses them.
+- **The checksum's byte order.** The specification calls the value "a 32-bit
+  number" and points at RFC 4960 for the computation; every other number in
+  the header is in network byte order. Run as a black box, HAProxy 3.0.11
+  writes it in network byte order too (the most significant byte first), and
+  that is what is checked. The headers it wrote, with and without a checksum
+  and a unique ID, are unit tests and seeds of the fuzz corpus.
+
 ## The test seam
 
 `GNIO_Script` (`script.h`) is a transport whose far side is a script of the
@@ -563,6 +623,35 @@ The seed corpus, `tests/fuzz/corpus/net_stream/`, is written by
 watch, so that the replay gate (`fuzz-replay`) reaches each of them. Each
 invariant has a plant, run against the replay of that corpus.
 
+`tests/fuzz/fuzz_net_proxy.cpp` feeds the PROXY header parser the first bytes
+of a connection. Its first byte may put a version 1 or version 2 signature (or
+the start of a TCP over IPv4 version 2 header) in front of the rest, so that a
+campaign reaches the fields rather than the signature, and may fill in the
+right checksum, so that it reaches what lies past one. It asks the parser
+about the whole input and its prefixes (every length up to 512 bytes, then
+a sample, then the last few) and reads the header again itself, independently
+of the library. A broken invariant is printed as
+`fuzz_net_proxy: invariant: <name>`:
+
+- **decision changed**: once a prefix gets an answer (a header or a refusal),
+  every longer one gets the same;
+- **used out of range**: the header's length is within the input and its
+  version's bounds, and a version 1 header ends in CRLF;
+- **not reparsed**: the header's own bytes, alone or with a byte after them,
+  give the same header;
+- **guessed**: input that does not begin a signature is refused;
+- **unknown family accepted**: a header whose addresses are used names TCP
+  over IPv4 or IPv6, with addresses of that family, and a version 2 family,
+  transport or command the specification does not define is never accepted;
+- **field overrun**: every field after a version 2 address block fits, and a
+  unique ID is at most 128 bytes;
+- **checksum not checked**: an accepted header with a checksum field holds the
+  right checksum.
+
+Its corpus, `tests/fuzz/corpus/net_proxy/`, comes from the same script:
+headers a real sender wrote, each form of each version, and the malformed
+input each invariant is about.
+
 ## Plants
 
 A test is a gate only once it has been seen to fail. `tools/check-defects.sh`
@@ -599,6 +688,13 @@ rules out:
 | `fuzz-output-buffer-oversized` | the output buffer grows past the bound though the bytes queued do not | `fuzz_net_stream`: output bound |
 | `fuzz-budget-unchecked` | the budget never refuses | `fuzz_net_stream`: budget exceeded |
 | `fuzz-hold-buffer-leaked` | the read buffer is dropped, not freed, at the end | `fuzz_net_stream`: allocation not freed |
+| `fuzz-proxy-guessed` | bytes that are no PROXY header wait for more instead of being refused, so a connection without one would be taken | `fuzz_net_proxy`: guessed |
+| `fuzz-proxy-line-unbounded` | a version 1 line is searched for its CRLF past 107 bytes | `fuzz_net_proxy`: decision changed |
+| `fuzz-proxy-checksum-unchecked` | a wrong checksum is accepted | `fuzz_net_proxy`: checksum not checked |
+| `fuzz-proxy-field-overrun` | a field may run up to three bytes past the header | `fuzz_net_proxy`: field overrun |
+| `fuzz-proxy-unique-id-unbounded` | a unique ID of 129 bytes is accepted | `fuzz_net_proxy`: field overrun |
+| `fuzz-proxy-undefined-family` | a version 2 family nibble the specification does not define is accepted | `fuzz_net_proxy`: unknown family accepted |
+| `fuzz-proxy-length-short` | a version 2 header's length is reported one byte short | `fuzz_net_proxy`: not reparsed |
 
 ## Sources
 
@@ -624,6 +720,11 @@ the text it was written from:
 - RFC 8305, Happy Eyeballs version 2: section 3, the address-family queries a
   dialer issues together and stops waiting on, and section 5, the connection
   attempts it races and abandons; the operations `GNIO_ERR_CANCELLED` reports.
+- The PROXY protocol, versions 1 and 2, as served with HAProxy 3.0
+  (`proxy-protocol.txt`): section 2.1, version 1; 2.2, version 2; 2.2.3, the
+  checksum; 2.2.5, the unique ID (see *The PROXY protocol*).
+- RFC 4291, IPv6 addressing: section 2.2, the text forms of an IPv6 address.
+- RFC 4960, SCTP: appendix B, the CRC32c.
 
 ## Conventions the code will follow
 

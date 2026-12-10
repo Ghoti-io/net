@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-only
-"""Write the seed corpus of fuzz_net_stream.
+"""Write the seed corpora of fuzz_net_stream and fuzz_net_proxy.
 
-Each seed is a small scripted session in the harness's input format (see the
+Each fuzz_net_stream seed is a small scripted session in the harness's input format (see the
 comment at the top of tests/fuzz/fuzz_net_stream.cpp), chosen so that the
 corpus reaches every mechanism the harness checks: the output bound under a
 slow reader, the holding read with a close and with a reset, the half-close,
@@ -10,8 +10,15 @@ a deadline, a progress rule, a budget too small for the read buffer, and a
 line longer than the toy protocol's limit; and the protocol's own calls: a
 write-progress rule, writes of chosen sizes, a close, a destroy from inside a
 callback and from the test, a wall-clock jump, transport errors, and the
-staged close ending each of its three ways. Run from
-the library's root:
+staged close ending each of its three ways.
+
+Each fuzz_net_proxy seed is the first bytes of a connection behind the options
+byte (see the comment at the top of tests/fuzz/fuzz_net_proxy.cpp): headers a
+real sender wrote (HAProxy 3.0.11, with and without its checksum and unique
+ID), each version 1 form, each version 2 command, family and transport, and
+the malformed ones each invariant is about: a line too long, a field that
+overruns, a wrong checksum, an undefined family, a unique ID one byte too
+long, and bytes that are no header at all. Run from the library's root:
 
     tools/make-fuzz-seeds.py
 
@@ -95,12 +102,95 @@ SEEDS = {
 }
 
 
-def main():
-    root = os.path.join('tests', 'fuzz', 'corpus', 'net_stream')
+SIG2 = bytes([0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49,
+              0x54, 0x0A])
+TCP4 = bytes([192, 0, 2, 1, 198, 51, 100, 7, 0xD4, 0x31, 0x01, 0xBB])
+
+
+def v2(cmd, fam, body):
+    return SIG2 + bytes([cmd, fam]) + len(body).to_bytes(2, 'big') + body
+
+
+def tlv(t, value):
+    return bytes([t]) + len(value).to_bytes(2, 'big') + value
+
+
+def raw(b):
+    """Options byte 0: the bytes as they are."""
+    return bytes([0]) + b
+
+
+def fixed(b):
+    """Options byte 4: any checksum field gets the right checksum."""
+    return bytes([4]) + b
+
+
+PROXY_SEEDS = {
+    'haproxy-v1-tcp4': raw(bytes.fromhex(
+        '50524f58592054435034203132372e302e302e31203132372e302e302e3120'
+        '34303030332038303033') + b'\r\nhello\n'),
+    'haproxy-v1-tcp6': raw(b'PROXY TCP6 ::1 ::1 40004 8004\r\nhello\n'),
+    'haproxy-v2-tcp4': raw(bytes.fromhex(
+        '0d0a0d0a000d0a515549540a2111000c7f0000017f0000019c451f45')
+        + b'hello\n'),
+    'haproxy-v2-crc-tcp4': raw(bytes.fromhex(
+        '0d0a0d0a000d0a515549540a211100137f0000017f0000019c411f41'
+        '0300045fa9d775') + b'hello\n'),
+    'haproxy-v2-crc-tcp6': raw(bytes.fromhex(
+        '0d0a0d0a000d0a515549540a2121002b' + '00' * 15 + '01' + '00' * 15
+        + '01' + '9c421f420300049334a44e') + b'hello\n'),
+    'haproxy-v2-crc-unique-id': raw(bytes.fromhex(
+        '0d0a0d0a000d0a515549540a211100447f0000017f0000019c461f46'
+        '0300041bf4d07d05002e37463030303030313a394334365f37463030'
+        '303030313a314634365f36423141384535365f303030353a30303039')
+        + b'hello\n'),
+    'v1-unknown': raw(b'PROXY UNKNOWN\r\nGET /'),
+    'v1-unknown-rest': raw(b'PROXY UNKNOWN ff::1 1.2.3.4 9 9\r\n'),
+    'v1-tcp6-forms': raw(b'PROXY TCP6 2001:db8::1 ::ffff:192.0.2.1 1 65535'
+                         b'\r\n'),
+    'v1-longest': raw(b'PROXY UNKNOWN ' + b'x' * 91 + b'\r\n'),
+    'v1-too-long': raw(b'PROXY UNKNOWN ' + b'x' * 104 + b'\r\n'),
+    'v1-leading-zero': raw(b'PROXY TCP4 1.2.3.4 1.2.3.4 01 2\r\n'),
+    'v1-lf-only': raw(b'PROXY TCP4 1.2.3.4 1.2.3.4 1 2\n'),
+    'v1-prefix': bytes([1]) + b'TCP4 10.0.0.1 10.0.0.2 1 2\r\n',
+    'v2-local': raw(v2(0x20, 0x00, b'')),
+    'v2-local-junk': raw(v2(0x20, 0x47, b'\xab' * 9)),
+    'v2-unspec': raw(v2(0x21, 0x00, b'\x01' * 5)),
+    'v2-udp4': raw(v2(0x21, 0x12, TCP4)),
+    'v2-unix': raw(v2(0x21, 0x31, bytes(216) + tlv(0x04, b'abc'))),
+    'v2-tcp6': raw(v2(0x21, 0x21, bytes(36))),
+    'v2-fields': fixed(v2(0x21, 0x11, TCP4 + tlv(0x01, b'h2')
+                          + tlv(0x02, b'example.com') + tlv(0x03, bytes(4))
+                          + tlv(0x05, b'u' * 128) + tlv(0x20, bytes(9)))),
+    'v2-bad-checksum': raw(v2(0x21, 0x11, TCP4 + tlv(0x03, b'\0\0\0\1'))),
+    'v2-short-checksum': raw(v2(0x21, 0x11, TCP4 + tlv(0x03, b'\0\0\0'))),
+    'v2-two-checksums': fixed(v2(0x21, 0x11, TCP4 + tlv(0x03, bytes(4))
+                                 + tlv(0x03, bytes(4)))),
+    'v2-field-overrun': raw(v2(0x21, 0x11, TCP4 + tlv(0x04, b'abcd')[:-2])),
+    'v2-field-cut': raw(v2(0x21, 0x11, TCP4 + b'\x04\x00')),
+    'v2-unique-id-over': raw(v2(0x21, 0x11, TCP4 + tlv(0x05, b'u' * 129))),
+    'v2-undefined-family': raw(v2(0x21, 0x41, TCP4)),
+    'v2-undefined-family-long': raw(v2(0x21, 0x41, bytes(216))),
+    'v2-undefined-transport': raw(v2(0x21, 0x13, TCP4)),
+    'v2-short-block': raw(v2(0x21, 0x21, bytes(35))),
+    'v2-bad-command': raw(v2(0x22, 0x11, TCP4)),
+    'v2-prefix': bytes([3]) + bytes([0, 12]) + TCP4,
+    'no-header-http': raw(b'GET / HTTP/1.1\r\nHost: a\r\n\r\n'),
+    'no-header-tls': raw(bytes([0x16, 0x03, 0x01, 0x00, 0x05]) + b'hello'),
+}
+
+
+def write(corpus, seeds):
+    root = os.path.join('tests', 'fuzz', 'corpus', corpus)
     os.makedirs(root, exist_ok=True)
-    for name, data in sorted(SEEDS.items()):
+    for name, data in sorted(seeds.items()):
         with open(os.path.join(root, name), 'wb') as f:
             f.write(data)
+
+
+def main():
+    write('net_stream', SEEDS)
+    write('net_proxy', PROXY_SEEDS)
 
 
 if __name__ == '__main__':

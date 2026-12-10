@@ -1,5 +1,6 @@
-# The specification texts documentation/design.md cites, each as the RFC
-# Editor's plain-text file, pinned by SHA-256 as downloaded on 2026-12-10.
+# The specification texts documentation/design.md cites, pinned by SHA-256 as
+# downloaded on 2026-12-10: each RFC as the RFC Editor's plain-text file, and
+# each other text as its publisher serves it.
 # tools/specs/fetch.sh puts each in .specs/ and checks it against this list.
 # Columns: SHA-256, file name, URL.
 #
@@ -17,6 +18,12 @@
 # RFC 8305 (Happy Eyeballs v2): sections 3 and 5, the resolver queries and
 #   connection attempts a dialer races and abandons, the reason the result
 #   vocabulary carries a cancelled code.
+# The PROXY protocol, versions 1 and 2, as served with HAProxy 3.0: the header
+#   a listener reads first from a listed proxy.
+# RFC 4291 (IPv6 addressing): section 2.2, the text forms a version 1 PROXY
+#   header writes IPv6 addresses in.
+# RFC 4960 (SCTP): appendix B, the CRC32c a version 2 PROXY header's checksum
+#   field carries.
 6d9ac8be4b0286f8c3d337addf442b2eb6a9b14e1366594ea7fbc273f93dc2d9	rfc9293.txt	https://www.rfc-editor.org/rfc/rfc9293.txt
 b004a203791a1ca664d39a49d73369f88f5f3870486a6639e3f833df2118e4ac	rfc3207.txt	https://www.rfc-editor.org/rfc/rfc3207.txt
 7d560eddff1b213c17d4e1e5f95005728b2f05bc2b3947f0fcc91717c6707634	rfc5321.txt	https://www.rfc-editor.org/rfc/rfc5321.txt
@@ -24,3 +31,6 @@ e4f426bac6206b67fdf9e0da826154f70588db2133a0a86b15cde4ff725d8937	rfc9112.txt	htt
 47871bc8820a2c3b6ea89f061055577058862cf543686b82d10131239702b3bd	rfc8446.txt	https://www.rfc-editor.org/rfc/rfc8446.txt
 9bb65e288b32acae072d1bf403c609f71c32ea7a5087d0056ee9af3cedca47e1	rfc8305.txt	https://www.rfc-editor.org/rfc/rfc8305.txt
 a00ef91b64e111a282e77ec66980f5242e77c0bb5e33e0927e3b6757080506de	rfc9113.txt	https://www.rfc-editor.org/rfc/rfc9113.txt
+66be61883fcad0dafc27af8c73c5c4d9aba6e43039ffe35fd72cf4d07266c98d	proxy-protocol.txt	https://www.haproxy.org/download/3.0/doc/proxy-protocol.txt
+4d58dff6b432d5d524bf3a3b7f0337a4177fa65f92ed72f2a92e97b471de48b2	rfc4291.txt	https://www.rfc-editor.org/rfc/rfc4291.txt
+b99873dae5a67ed1ab8b4f552ef86afbc8783745560130bdbe0efa7c07c76a6c	rfc4960.txt	https://www.rfc-editor.org/rfc/rfc4960.txt

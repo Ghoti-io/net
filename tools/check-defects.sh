@@ -160,7 +160,7 @@ PY
   if [ "$exe" = fuzz-replay ]; then
     ( cd "$dir" && bounded "$MAKE_CMD" --no-print-directory fuzz-replay $MARGS ) > "$dir.log" 2>&1
     rc=$?
-    pattern="fuzz_net_stream: invariant: $expect"
+    pattern="fuzz_net_[a-z_]*: invariant: $expect"
   else
     ( cd "$dir" && bounded "$MAKE_CMD" --no-print-directory test TEST_GATES= \
         TEST_EXECUTABLES="$BUILD_DIR/apps/$exe$EXE" $MARGS ) > "$dir.log" 2>&1
@@ -379,6 +379,32 @@ plant fuzz-hold-buffer-leaked src/conn/conn.c fuzz-replay 'allocation not freed'
   '  conn_free(c, c->hold);
   c->hold = NULL;' \
   '  c->hold = NULL;'
+
+# fuzz_net_proxy's invariants, each seen to fail on the committed corpus.
+plant fuzz-proxy-guessed src/proxy/proxy.c fuzz-replay 'guessed' \
+  '    // Not a header, and never taken for a connection without one.
+    r = GNIO_ERR_FORMAT;' \
+  '    r = NEED_MORE;'
+plant fuzz-proxy-line-unbounded src/proxy/proxy.c fuzz-replay 'decision changed' \
+  '  size_t limit = len < GNIO_PROXY_V1_MAX ? len : GNIO_PROXY_V1_MAX;' \
+  '  size_t limit = len;'
+plant fuzz-proxy-checksum-unchecked src/proxy/proxy.c fuzz-replay 'checksum not checked' \
+  '    if (crc != got) {' \
+  '    if (crc != got && got == 0) {'
+plant fuzz-proxy-field-overrun src/proxy/proxy.c fuzz-replay 'field overrun' \
+  '    if (tlen > end - at - 3) {' \
+  '    if (tlen > end - at) {'
+plant fuzz-proxy-unique-id-unbounded src/proxy/proxy.c fuzz-replay 'field overrun' \
+  '    } else if (type == PP2_TYPE_UNIQUE_ID && tlen > PP2_UNIQUE_ID_MAX) {' \
+  '    } else if (type == PP2_TYPE_UNIQUE_ID && tlen > PP2_UNIQUE_ID_MAX + 1) {'
+plant fuzz-proxy-undefined-family src/proxy/proxy.c fuzz-replay 'unknown family accepted' \
+  '      && (family > PP2_FAM_UNIX || proto > PP2_PROTO_DGRAM)) {' \
+  '      && (family > 0xFu || proto > PP2_PROTO_DGRAM)) {'
+plant fuzz-proxy-length-short src/proxy/proxy.c fuzz-replay 'not reparsed' \
+  '  *out = h;
+  *out_used = total;' \
+  '  *out = h;
+  *out_used = total - 1;'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
