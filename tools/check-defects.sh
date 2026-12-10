@@ -146,7 +146,7 @@ PY
 # _default() forgets a field: the field keeps whatever the struct held.
 plant default-field-unset src/core/core.c testLimits \
   'LimitsDefault.SetsEveryFieldWhateverTheStructHeldBefore' \
-  '  limits->linger_bytes = 64u * 1024u;
+  '  limits->max_handshakes_per_loop = 256;
 ' \
   ''
 

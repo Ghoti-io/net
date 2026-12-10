@@ -194,13 +194,22 @@ does not change shape when the mechanism arrives.
 | `max_handshakes_per_loop` | 256 | TLS wrapping | A handshake does public-key work on the loop's thread; 256 in progress bounds what a flood of handshakes can queue on one loop while a reconnect burst still gets through |
 | `hold_bytes` | 16 KiB | connections | The holding read (see *Streams*): 2^14 bytes is the largest TLS record's plaintext (RFC 8446, section 5.1), so a paused protocol never holds less than a whole record, and 10,000 paused connections hold 160 MiB |
 | `max_output_bytes` | 64 KiB | connections | The output a connection holds for a peer that has not taken it. It must hold whole the largest unit a protocol here writes at once: a full TLS record with its overhead, or HTTP/2's default 65,535-byte flow-control window. Beyond that a larger buffer adds no throughput (the operating system's send buffer is behind it) and only lets a peer that does not read pin more memory. Not among the plan's proposals; settled by that reasoning |
-| `linger_bytes` | 64 KiB | the staged close | After closing for writing, the bytes read and discarded so that a client's request still in flight does not reach a closed socket, whose reset could destroy the response before the client reads it; 64 KiB covers a pipelined burst without reading an upload to its end |
 | `budget_bytes` | 512 MiB | the budget | Bounds everything a server holds (see *Memory*): room for 10,000 connections' holding buffers (160 MiB) and their TLS state with headroom, while staying well inside a small host's memory |
 
 | Field | Default | Read by | Why this number |
 | --- | --- | --- | --- |
 | `handshake_ms` | 10 s | TLS wrapping | Accept to the end of the handshake, a revocation suspension included: several round trips and retransmissions over a slow, lossy link, plus a revocation fetch, fit; an attacker holding a handshake open costs a connection for at most this long |
-| `linger_ms` | 2 s | the staged close | Long enough for the request bytes already in flight to arrive over a slow path; the close happens then whatever the peer does |
+
+The staged (lingering) close is not among these. After a connection closes
+its sending side it may go on reading and discarding what the peer still
+sends, for a while and up to a number of bytes, so that a request already in
+flight does not reach a closed socket whose reset could destroy the response
+before the client reads it. How long and how much are the protocol's values,
+not this library's: RFC 9112, section 9.6, describes the staged close for
+HTTP/1.1 and leaves when to stop reading to the server, so an HTTP server
+chooses them, and another protocol has its own. So the staged close, built in a later stage,
+takes both bounds from its caller, for each connection, and this library
+supplies the mechanism without a default for either.
 
 ## Memory
 
@@ -420,6 +429,10 @@ the text it was written from:
   protocol's reserved `STARTTLS` exists to exercise.
 - RFC 5321, SMTP: section 4.2, the reply-code shape the toy line protocol
   borrows.
+- RFC 9112, HTTP/1.1: section 9.6, the staged close, whose bounds are the
+  protocol's (see *Limits and timeouts*).
+- RFC 8446, TLS 1.3: section 5.1, the 2^14-byte limit on a record's plaintext
+  that sizes the holding buffer.
 
 ## Conventions the code will follow
 

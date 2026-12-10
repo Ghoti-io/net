@@ -70,7 +70,6 @@ void gnio_limits_default(GNIO_Limits * limits) {
   limits->max_handshakes_per_loop = 256;
   limits->hold_bytes = 16u * 1024u;
   limits->max_output_bytes = 64u * 1024u;
-  limits->linger_bytes = 64u * 1024u;
   limits->budget_bytes = (uint64_t)512u * 1024u * 1024u;
 }
 
@@ -79,5 +78,4 @@ void gnio_timeouts_default(GNIO_Timeouts * timeouts) {
     return;
   }
   timeouts->handshake_ms = 10000;
-  timeouts->linger_ms = 2000;
 }

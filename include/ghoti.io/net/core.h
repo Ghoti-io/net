@@ -127,9 +127,6 @@ typedef struct {
    * least 1. 64 KiB.
    */
   uint64_t max_output_bytes;
-  /** Bytes read and discarded during a staged (lingering) close (read by the
-   *  staged close). 64 KiB. */
-  uint64_t linger_bytes;
   /** The memory budget shared by everything a server holds, in bytes; see
    *  gnio_budget_create(). 512 MiB. */
   uint64_t budget_bytes;
@@ -154,9 +151,6 @@ typedef struct {
   /** From accept to the end of the TLS handshake, a revocation suspension
    *  included (read by TLS wrapping). 10 s. */
   uint64_t handshake_ms;
-  /** How long a staged (lingering) close reads before it closes (read by the
-   *  staged close). 2 s. */
-  uint64_t linger_ms;
 } GNIO_Timeouts;
 
 /**
