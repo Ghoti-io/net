@@ -559,9 +559,11 @@ static void post_done(GCU_Loop_Op * op, void * ud) {
   if (op->result.status != GCU_LOOP_OK) {
     // The loop was destroyed before it took the socket: close it, and give
     // back what it was counted for.
+    GNIO_Loop * loop = link->loop;
     gnio_server_reset_socket(link->sock);
-    gnio_server_link_gone(s, link->loop, link->table, &link->key, false);
+    gnio_server_link_gone(s, loop, link->table, &link->key, false);
     l_free(s, link);
+    gnio_loop_check_drained(loop);
     return;
   }
   gnio_server_link_taken(link->loop);

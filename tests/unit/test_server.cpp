@@ -265,6 +265,15 @@ struct TestLoop {
   // Stop (or, for an idle loop, release) the thread, destroy the loop on
   // it, and detach.
   void finish() {
+    end();
+    if (loop) {
+      EXPECT_EQ(gnio_server_detach_loop(loop), GNIO_OK);
+      loop = nullptr;
+    }
+  }
+
+  // Stop (or release) the thread and destroy the loop, still attached.
+  void end() {
     if (!th.joinable()) {
       return;
     }
@@ -281,8 +290,30 @@ struct TestLoop {
       cv.notify_all();
     }
     th.join();
-    EXPECT_EQ(gnio_server_detach_loop(loop), GNIO_OK);
-    loop = nullptr;
+  }
+
+  // Run @p fn on the loop's thread, and wait for it.
+  void on_thread(std::function<void()> fn) {
+    struct Rec {
+      GCU_Loop_Op op;
+      std::function<void()> fn;
+      std::mutex m;
+      std::condition_variable cv;
+      bool done = false;
+    } rec;
+    rec.fn = std::move(fn);
+    gcu_loop_op_init(&rec.op, [](GCU_Loop_Op *, void * ud) {
+      Rec * r = static_cast<Rec *>(ud);
+      r->fn();
+      {
+        std::lock_guard<std::mutex> lk(r->m);
+        r->done = true;
+      }
+      r->cv.notify_all();
+    }, &rec);
+    ASSERT_EQ(gcu_loop_post(gcu, &rec.op), GCU_LOOP_OK);
+    std::unique_lock<std::mutex> lk(rec.m);
+    rec.cv.wait(lk, [&] { return rec.done; });
   }
 };
 
@@ -1069,7 +1100,141 @@ TEST(ServerStop, AttachingOrListeningAfterAStopIsRefused) {
   GNIO_ListenerConfig lc = f.listener_config();
   GCU_Socket_Address a = addr("127.0.0.1");
   EXPECT_EQ(gnio_server_listen(f.s, &a, &lc, nullptr), GNIO_ERR_INVALID);
+  GCU_Loop * g = nullptr;
+  ASSERT_EQ(gcu_loop_create(&g, nullptr), GCU_LOOP_OK);
+  GNIO_Loop * late = nullptr;
+  EXPECT_EQ(gnio_server_attach_loop(f.s, g, &late), GNIO_ERR_INVALID);
+  EXPECT_EQ(late, nullptr);
+  ASSERT_EQ(gcu_loop_destroy(g), GCU_LOOP_OK); // lets go of what attach began
   EXPECT_TRUE(f.wait([&] { return f.stopped; }, 3000ms));
+}
+
+/* ---- Loops: destroyed, detached, attached from the wrong thread ------------------ */
+
+// A loop destroyed while still attached is never handed a connection again:
+// the server learns of the destroy from its own timer there, which the
+// destroy cancels before it frees the loop.
+TEST(ServerLoops, ALoopDestroyedWhileAttachedIsNeverChosen) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  TestLoop * gone = f.add_loop();
+  GCU_Socket_Address a = f.listen();
+  gone->end(); // destroyed, not detached
+  // Kept open, so that the destroyed loop, holding nothing, is the least
+  // loaded every time.
+  Client cs[4];
+  for (Client & c : cs) {
+    ASSERT_TRUE(c.connect_to(a));
+    expect_echo(c, "still served");
+  }
+  ASSERT_EQ(f.accepted(), 4u);
+  for (size_t i = 0; i < 4; i++) {
+    EXPECT_EQ(f.peer(i)->info.loop, f.loops[0]->loop);
+  }
+  // Detaching it after its destroy frees it at once.
+  EXPECT_EQ(gnio_server_detach_loop(gone->loop), GNIO_OK);
+  gone->loop = nullptr;
+}
+
+// The same for a loop detached on its own thread while it goes on running.
+TEST(ServerLoops, ALoopDetachedOnItsThreadIsNeverChosen) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  TestLoop * other = f.add_loop();
+  GCU_Socket_Address a = f.listen();
+  GNIO_Result r = GNIO_ERR_INTERNAL;
+  other->on_thread([&] { r = gnio_server_detach_loop(other->loop); });
+  ASSERT_EQ(r, GNIO_OK);
+  other->loop = nullptr;
+  Client cs[4]; // kept open, as above
+  for (Client & c : cs) {
+    ASSERT_TRUE(c.connect_to(a));
+    expect_echo(c, "served");
+  }
+  for (size_t i = 0; i < 4; i++) {
+    EXPECT_EQ(f.peer(i)->info.loop, f.loops[0]->loop);
+  }
+}
+
+// Detached before its loop has let go of the server's timer, a loop is
+// still counted by destroy; the loop's destroy lets it go.
+TEST(ServerLoops, ADetachedLoopIsHeldUntilItsLoopLetsGo) {
+  GNIO_Server * s = nullptr;
+  ASSERT_EQ(gnio_server_create(nullptr, &s), GNIO_OK);
+  GCU_Loop * g = nullptr;
+  ASSERT_EQ(gcu_loop_create(&g, nullptr), GCU_LOOP_OK);
+  GNIO_Loop * l = nullptr;
+  ASSERT_EQ(gnio_server_attach_loop(s, g, &l), GNIO_OK);
+  ASSERT_EQ(gnio_server_detach_loop(l), GNIO_OK);
+  size_t outstanding = 0;
+  EXPECT_EQ(gnio_server_destroy(s, &outstanding), GNIO_ERR_REFUSED);
+  EXPECT_EQ(outstanding, 1u);
+  ASSERT_EQ(gcu_loop_destroy(g), GCU_LOOP_OK);
+  EXPECT_EQ(gnio_server_destroy(s, &outstanding), GNIO_OK);
+}
+
+TEST(ServerLoops, AttachingFromAnotherThreadIsRefused) {
+  GNIO_Server * s = nullptr;
+  ASSERT_EQ(gnio_server_create(nullptr, &s), GNIO_OK);
+  GCU_Loop * g = nullptr;
+  ASSERT_EQ(gcu_loop_create(&g, nullptr), GCU_LOOP_OK);
+  GNIO_Result r = GNIO_OK;
+  GNIO_Loop * l = nullptr;
+  std::thread([&] { r = gnio_server_attach_loop(s, g, &l); }).join();
+  EXPECT_EQ(r, GNIO_ERR_INVALID);
+  EXPECT_EQ(l, nullptr);
+  ASSERT_EQ(gcu_loop_destroy(g), GCU_LOOP_OK);
+  EXPECT_EQ(gnio_server_destroy(s, nullptr), GNIO_OK);
+}
+
+// Two calls at once each get their threads; none is lost or overwritten.
+TEST(ServerLoops, ConcurrentRunThreadsCallsAreTakenInTurn) {
+  GNIO_Server * s = nullptr;
+  ASSERT_EQ(gnio_server_create(nullptr, &s), GNIO_OK);
+  GNIO_Result r1 = GNIO_ERR_INTERNAL;
+  GNIO_Result r2 = GNIO_ERR_INTERNAL;
+  std::thread t1([&] { r1 = gnio_server_run_threads(s, 3); });
+  std::thread t2([&] { r2 = gnio_server_run_threads(s, 3); });
+  t1.join();
+  t2.join();
+  EXPECT_EQ(r1, GNIO_OK);
+  EXPECT_EQ(r2, GNIO_OK);
+  size_t outstanding = 0;
+  EXPECT_EQ(gnio_server_destroy(s, &outstanding), GNIO_ERR_REFUSED);
+  EXPECT_EQ(outstanding, 12u); // six loops, six threads
+  ASSERT_EQ(gnio_server_stop(s, 0), GNIO_OK);
+  ASSERT_EQ(gnio_server_join(s), GNIO_OK);
+  EXPECT_EQ(gnio_server_destroy(s, &outstanding), GNIO_OK);
+}
+
+/* ---- Stop when its timer cannot start ------------------------------------------- */
+
+namespace {
+
+GCU_Loop_Result failing_timer(GCU_Loop *, GCU_Loop_Op *, uint64_t) {
+  return GCU_LOOP_ERR_OOM;
+}
+
+} // namespace
+
+// A drain timer that cannot start would leave nothing to end the open
+// connections: they are ended at once instead, and the stop finishes.
+TEST(ServerStop, StopFinishesWhenItsDrainTimerCannotStart) {
+  Fixture f;
+  f.make();
+  f.s->timer_start = failing_timer; // before any loop thread reads it
+  f.add_loop();
+  GCU_Socket_Address a = f.listen();
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  expect_echo(c, "x");
+  ASSERT_EQ(gnio_server_stop(f.s, 3600 * 1000), GNIO_OK);
+  ASSERT_TRUE(f.wait_ended(0, 3000ms));
+  EXPECT_EQ(f.peer(0)->end, GNIO_END_STOPPED);
+  EXPECT_TRUE(f.wait([&] { return f.stopped; }, 3000ms));
+  EXPECT_EQ(stats_of(f.s).stopped_at_deadline, 1u);
 }
 
 TEST(ServerDestroy, IsRefusedWhileTheServerHoldsAnything) {

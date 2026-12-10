@@ -226,7 +226,9 @@ GNIO_Result gnio_server_create(const GNIO_ServerConfig * config,
   s->timeouts = config->timeouts;
   gnio_cap_table_init(&s->by_address, s->alloc);
   gnio_cap_table_init(&s->by_proxy, s->alloc);
+  s->timer_start = gcu_loop_timer_start;
   GCU_MUTEX_CREATE(s->lock);
+  GCU_MUTEX_CREATE(s->thread_lock);
   *out_server = s;
   return GNIO_OK;
 }
@@ -241,7 +243,7 @@ GNIO_Result gnio_server_destroy(GNIO_Server * s, size_t * out_outstanding) {
   }
   lock(s);
   size_t outstanding = (size_t)s->stats.connections + s->loop_count
-      + s->threads_unjoined;
+      + s->loops_releasing + s->threads_unjoined;
   for (GNIO_Listener * l = s->listeners; l; l = l->next) {
     if (listener_open(l)) {
       outstanding++;
@@ -273,6 +275,7 @@ GNIO_Result gnio_server_destroy(GNIO_Server * s, size_t * out_outstanding) {
     return GNIO_ERR_INTERNAL;
   }
   GCU_MUTEX_DESTROY(s->lock);
+  GCU_MUTEX_DESTROY(s->thread_lock);
   const GNIO_Allocator * base = s->base;
   base->free_fn(base->ctx, s);
   return GNIO_OK;
@@ -312,6 +315,12 @@ const GNIO_ConnInfo * gnio_conn_info(const GNIO_Conn * conn) {
 
 static void stop_done(GCU_Loop_Op * op, void * ud);
 static void drain_done(GCU_Loop_Op * op, void * ud);
+static void watch_done(GCU_Loop_Op * op, void * ud);
+
+// The watch timer's delay: longer than cutil keeps (it shortens it to about
+// 73 years), so that it never fires in practice and only its cancellation,
+// by the loop's destroy or by a detach, completes it.
+#define WATCH_MS UINT64_MAX
 
 GNIO_Result gnio_server_attach_loop(GNIO_Server * s, GCU_Loop * gcu,
     GNIO_Loop ** out_loop) {
@@ -327,10 +336,22 @@ GNIO_Result gnio_server_attach_loop(GNIO_Server * s, GCU_Loop * gcu,
   loop->gcu = gcu;
   gcu_loop_op_init(&loop->stop_op, stop_done, loop);
   gcu_loop_op_init(&loop->drain_op, drain_done, loop);
+  gcu_loop_op_init(&loop->watch_op, watch_done, loop);
+  // Started here, on the loop's thread, so that a loop the server cannot
+  // watch is never attached: refused from another thread, and for want of
+  // memory.
+  GCU_Loop_Result w = gcu_loop_timer_start(gcu, &loop->watch_op, WATCH_MS);
+  if (w != GCU_LOOP_OK) {
+    s_free(s, loop);
+    return w == GCU_LOOP_ERR_OOM ? GNIO_ERR_OOM : GNIO_ERR_INVALID;
+  }
   lock(s);
   if (s->stopping) {
+    // The watch is in flight: its completion frees the loop.
+    loop->detached = true;
+    s->loops_releasing++;
     unlock(s);
-    s_free(s, loop);
+    (void)gcu_loop_timer_cancel(gcu, &loop->watch_op);
     return GNIO_ERR_INVALID;
   }
   loop->index = s->next_index++;
@@ -376,18 +397,61 @@ GNIO_Result gnio_server_detach_loop(GNIO_Loop * loop) {
   s->loop_count--;
   bool report = false;
   if (!loop->drained) {
+    loop->drained = true;
     s->loops_running--;
     if (s->stopping && s->loops_running == 0 && !s->stopped_reported) {
       s->stopped_reported = true;
       report = true;
     }
   }
+  // After the cutil loop's destroy the watch has completed and the loop can
+  // go now. Before it the watch is the loop's still: cancel it (on the
+  // loop's thread; from another, refused and harmless) and let its
+  // completion free the loop.
+  bool free_now = loop->gone;
+  if (!free_now) {
+    loop->detached = true;
+    s->loops_releasing++;
+  }
   unlock(s);
-  s_free(s, loop);
+  if (free_now) {
+    s_free(s, loop);
+  } else {
+    (void)gcu_loop_timer_cancel(loop->gcu, &loop->watch_op);
+  }
   if (report && s->config.on_stopped) {
     s->config.on_stopped(s->config.ctx);
   }
   return GNIO_OK;
+}
+
+/*
+ * The watch completed. Cancelled by the loop's destroy: the loop is gone,
+ * nothing more is posted to it, and once what was on it is delivered (which
+ * the destroy does before it returns) it is drained. Cancelled by a detach:
+ * free the loop. Fired (after decades): start it again.
+ */
+static void watch_done(GCU_Loop_Op * op, void * ud) {
+  GNIO_Loop * loop = ud;
+  GNIO_Server * s = loop->server;
+  lock(s);
+  if (loop->detached) {
+    s->loops_releasing--;
+    unlock(s);
+    s_free(s, loop);
+    return;
+  }
+  unlock(s);
+  if (op->result.status == GCU_LOOP_OK
+      && gcu_loop_timer_start(loop->gcu, &loop->watch_op, WATCH_MS)
+          == GCU_LOOP_OK) {
+    return;
+  }
+  lock(s);
+  loop->gone = true;
+  unlock(s);
+  loop->stopping = true; // drains as soon as nothing is left on it
+  gnio_loop_check_drained(loop);
 }
 
 void gnio_server_link_taken(GNIO_Loop * loop) {
@@ -548,12 +612,16 @@ static GNIO_Result listener_start(GNIO_Server * s, GNIO_Listener * l,
   l->sock = sock;
   (void)gcu_socket_local_address(sock, &l->address);
   lock(s);
-  if (s->stopping || !s->loops) {
+  GNIO_Loop * first = s->loops; // the first attached, not gone, accepts
+  while (first && first->gone) {
+    first = first->next;
+  }
+  if (s->stopping || !first) {
     unlock(s);
     free_listener(s, l);
     return GNIO_ERR_INVALID;
   }
-  l->loop = s->loops; // the first attached accepts
+  l->loop = first;
   // Posted under the lock, so that a stop, which also takes it, either sees
   // this listener in the list or finds the server already stopping here.
   if (gcu_loop_post(l->loop->gcu, &l->start_op) != GCU_LOOP_OK) {
@@ -748,7 +816,7 @@ static void backoff(GNIO_Listener * l, int os_error) {
   COUNT_FIELD(s, backoffs);
   unlock(s);
   event(s, GNIO_SERVER_EVENT_ACCEPT_BACKOFF, l, os_error, l->backoff_ms);
-  if (gcu_loop_timer_start(l->loop->gcu, &l->backoff_op, l->backoff_ms)
+  if (s->timer_start(l->loop->gcu, &l->backoff_op, l->backoff_ms)
       != GCU_LOOP_OK) {
     listener_close(l); // the loop is going away
   }
@@ -873,10 +941,14 @@ static AcceptError classify(GCU_Loop_Result status, int e) {
 #endif
 }
 
-/* The least-loaded loop, the lowest index on a tie. (lock) */
+/* The least-loaded loop not gone, the lowest index on a tie; NULL when
+ * every loop is gone. (lock) */
 static GNIO_Loop * pick_loop(GNIO_Server * s) {
   GNIO_Loop * best = NULL;
   for (GNIO_Loop * loop = s->loops; loop; loop = loop->next) {
+    if (loop->gone) {
+      continue;
+    }
     if (!best || loop->load < best->load) {
       best = loop;
     }
@@ -901,7 +973,10 @@ static bool accept_one(GNIO_Listener * l, GCU_Socket * sock,
 
   lock(s);
   bool refused = true;
-  if (s->stopping) {
+  st.loop = pick_loop(s);
+  if (s->stopping || !st.loop) {
+    // No loop left to take it (every one is being destroyed) is a server
+    // that is going away, as far as this connection is concerned.
     COUNT_FIELD(s, refused_stopping);
   } else if (l->proxy && !gnio_prefix_match(l->sources, l->source_count, peer)) {
     COUNT_FIELD(s, refused_source);
@@ -936,28 +1011,33 @@ static bool accept_one(GNIO_Listener * l, GCU_Socket * sock,
     gnio_server_reset_socket(sock);
     return false;
   }
-  st.loop = pick_loop(s);
   st.hold_bytes = (size_t)s->limits.hold_bytes;
   st.max_output_bytes = (size_t)s->limits.max_output_bytes;
   st.proxy_header_ms = s->timeouts.proxy_header_ms;
-  s->stats.connections++;
-  s->stats.handoffs++;
-  st.loop->incoming++;
-  st.loop->load++;
-  unlock(s);
-
+  // Made and posted under the lock: a loop's destroy marks it gone under the
+  // same lock before the loop is freed, so the loop chosen here is still
+  // there to post to.
   GNIO_Link * link = gnio_link_create(s, &st);
   if (link && gnio_link_post(link) == GCU_LOOP_OK) {
-    lock(s);
+    s->stats.connections++;
+    s->stats.handoffs++;
+    st.loop->incoming++;
+    st.loop->load++;
     COUNT_FIELD(s, accepted);
     unlock(s);
     return true;
   }
-  // Not handed off: undo the counts, and close the socket.
+  // Not handed off: give back the cap, and close the socket.
+  if (st.table) {
+    gnio_cap_table_give(st.table, &st.key);
+  }
+  if (link) {
+    COUNT_FIELD(s, refused_stopping); // the loop is being destroyed
+  } else {
+    COUNT_FIELD(s, refused_memory);
+  }
+  unlock(s);
   gnio_link_discard(link);
-  gnio_server_link_gone(s, st.loop, st.table, &st.key, false);
-  gnio_server_count(s, link ? offsetof(GNIO_ServerStats, refused_stopping)
-                            : offsetof(GNIO_ServerStats, refused_memory));
   gnio_server_reset_socket(sock);
   return false;
 }
@@ -1013,6 +1093,9 @@ GNIO_Result gnio_server_stop(GNIO_Server * s, uint64_t drain_ms) {
   s->stopping = true;
   s->drain_until = sat_add(now_ms(), drain_ms);
   for (GNIO_Loop * loop = s->loops; loop; loop = loop->next) {
+    if (loop->gone) {
+      continue; // its destroy drains it
+    }
     loop->own_ops++;
     if (gcu_loop_post(loop->gcu, &loop->stop_op) != GCU_LOOP_OK) {
       // The loop is being destroyed, which cancels everything on it.
@@ -1041,7 +1124,7 @@ static void loop_drained(GNIO_Loop * loop) {
   if (!loop->drained) {
     loop->drained = true;
     s->loops_running--;
-    if (s->loops_running == 0 && !s->stopped_reported) {
+    if (s->stopping && s->loops_running == 0 && !s->stopped_reported) {
       s->stopped_reported = true;
       report = true;
     }
@@ -1059,16 +1142,26 @@ static void loop_drained(GNIO_Loop * loop) {
 }
 
 void gnio_loop_check_drained(GNIO_Loop * loop) {
-  if (!loop->stopping || loop->drained) {
+  if (!loop->stopping) {
     return;
   }
   GNIO_Server * s = loop->server;
   lock(s);
-  bool busy = loop->links > 0 || loop->incoming > 0
+  bool busy = loop->drained || loop->links > 0 || loop->incoming > 0
       || loop_has_open_listener(s, loop);
   unlock(s);
   if (!busy) {
     loop_drained(loop);
+  }
+}
+
+/* End every connection on the loop now, as the drain time's end does. */
+static void end_links(GNIO_Loop * loop) {
+  GNIO_Link * link = loop->link_list;
+  while (link) {
+    GNIO_Link * next = gnio_link_next(link);
+    gnio_link_end(link);
+    link = next;
   }
 }
 
@@ -1098,11 +1191,14 @@ static void stop_done(GCU_Loop_Op * op, void * ud) {
     gnio_link_stop(link);
     link = next;
   }
-  if (!loop->drained) {
-    lock(s);
+  lock(s);
+  bool drained = loop->drained;
+  if (!drained) {
     loop->own_ops++;
-    unlock(s);
-    if (gcu_loop_timer_start(loop->gcu, &loop->drain_op,
+  }
+  unlock(s);
+  if (!drained) {
+    if (s->timer_start(loop->gcu, &loop->drain_op,
             gcu_clock_ms_until((int64_t)(until > INT64_MAX ? INT64_MAX : until)))
         == GCU_LOOP_OK) {
       loop->drain_armed = true;
@@ -1110,6 +1206,9 @@ static void stop_done(GCU_Loop_Op * op, void * ud) {
       lock(s);
       loop->own_ops--;
       unlock(s);
+      // Without the timer nothing would end what is still open, and a stop
+      // must finish: end it now, as the drain time's end would.
+      end_links(loop);
     }
   }
   gnio_loop_check_drained(loop);
@@ -1123,12 +1222,7 @@ static void drain_done(GCU_Loop_Op * op, void * ud) {
   unlock(s);
   loop->drain_armed = false;
   if (op->result.status == GCU_LOOP_OK) {
-    GNIO_Link * link = loop->link_list;
-    while (link) {
-      GNIO_Link * next = gnio_link_next(link);
-      gnio_link_end(link);
-      link = next;
-    }
+    end_links(loop);
   }
   gnio_loop_check_drained(loop);
 }
@@ -1168,10 +1262,20 @@ thread_main(GCU_THREAD_FUNC_ARG_T arg) {
   return 0;
 }
 
+static GNIO_Result run_threads_locked(GNIO_Server * s, size_t count);
+
 GNIO_Result gnio_server_run_threads(GNIO_Server * s, size_t count) {
   if (!s || count == 0) {
     return GNIO_ERR_INVALID;
   }
+  GCU_MUTEX_LOCK(s->thread_lock);
+  GNIO_Result r = run_threads_locked(s, count);
+  GCU_MUTEX_UNLOCK(s->thread_lock);
+  return r;
+}
+
+/* gnio_server_run_threads(), one call at a time. */
+static GNIO_Result run_threads_locked(GNIO_Server * s, size_t count) {
   lock(s);
   size_t have = s->thread_count;
   unlock(s);

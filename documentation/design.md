@@ -585,6 +585,26 @@ the lowest in order of attaching on a tie, by posting a record to that loop
 uses the socket: a cutil socket is bound to the first loop that starts an
 operation on it, so the loop it is handed to must be the first.
 
+**A loop's life.** A loop is attached on its own thread, and the server
+starts one timer of its own there that never fires in practice (its delay is
+past what cutil keeps, about 73 years). cutil gives no notice that a loop is
+being destroyed, and a post to a loop already freed is a use after free; but
+a destroy cancels every operation and delivers each completion before it
+frees the loop, and it refuses posts from the moment it starts. So the
+timer's cancellation is the notice: its completion marks the loop gone under
+the server's lock, and every post to a loop (a hand-off, a listener's start,
+a stop) is made under that lock and skips a loop that is gone. A loop
+destroyed while attached is therefore never chosen again, what was queued to
+it is cancelled with it, and the other loops go on; the gone loop counts as
+drained once its destroy has delivered everything. A loop is detached on its
+thread or after its destroy: after, it is freed at once; before, the timer is
+cancelled and the loop freed when that completion arrives (its next
+iteration, or its destroy), and until then `gnio_server_destroy` counts it.
+Attach starts the timer itself, so a loop the server could not watch (a call
+from another thread, no memory for the timer) is refused rather than
+attached unwatched. `gnio_server_run_threads` holds a lock of its own for the
+whole call, so two calls at once each start their threads in turn.
+
 **Ownership of a hand-off.** From the accept to the posted record's callback
 the socket belongs to that record, and every path out of it closes the socket
 and returns what it was counted against: the record runs and the loop takes
@@ -592,8 +612,12 @@ the socket (it is a connection of that loop's from then on); the record runs
 but the server is stopping (the socket is closed, counted as refused while
 stopping); the loop is destroyed first, which completes the record as
 cancelled (the socket is closed on the destroying thread); or the post itself
-fails (closed on the accepting loop). In each case the total count, the
-per-client count and the loop's load are given back under the server's lock.
+fails (closed on the accepting loop, counted as refused while stopping, since
+only a loop being destroyed refuses a post). In each case the total count,
+the per-client count and the loop's load are given back under the server's
+lock. The link is made and posted under that lock, and the counts taken only
+once the post is in; with every loop gone there is nothing to hand it to, and
+the connection is closed and counted as refused while stopping.
 
 **Caps at accept.** Under the server's lock, in order: a server that is
 stopping refuses; a PROXY listener refuses a source not on its list; the total
@@ -717,8 +741,10 @@ still open is ended with `GNIO_END_STOPPED`, a reset, since whatever it was
 doing was cut short. A loop is drained once it holds no connection, hand-off
 or listener; when the last is, `on_stopped` is called and the server's own
 threads finish. So a stop always finishes: within the drain time, plus the
-time a loop takes to deliver what it has already started. A second call does
-nothing.
+time a loop takes to deliver what it has already started. A drain timer that
+cannot start (no memory for it) would leave nothing to end what is open, so
+then every connection on that loop is ended at once, as at the drain time's
+end. A second call does nothing.
 
 **Windows.** The same code runs over cutil's completion-port loop. The
 library and its tests have been cross-compiled for 64-bit Windows and the
@@ -729,12 +755,14 @@ Windows accept-error classes above are read from the documentation only; and
 nothing has run on a Windows machine.
 
 **Destroy** frees a server that holds nothing, and otherwise refuses,
-reporting how many things it still holds (connections, listeners, attached
-loops and threads not joined): freeing a server that a loop's callback can
-still reach would be a use after free. A loop is detached
-(`gnio_server_detach_loop`) once nothing runs on it; destroying a cutil loop
-cancels everything on it, which closes its connections and its hand-offs and
-returns their caps, after which it can be detached.
+reporting how many things it still holds (connections, each hand-off not yet
+taken among them; listeners not yet closed; attached loops; detached loops
+whose cutil loop has not yet let go of the server's timer; threads not
+joined): freeing a server that a loop's callback can still reach would be a
+use after free. A loop is detached (`gnio_server_detach_loop`) once nothing
+runs on it; destroying a cutil loop cancels everything on it, which closes
+its connections and its hand-offs and returns their caps, after which it can
+be detached.
 
 ## The test seam
 
@@ -896,7 +924,8 @@ rules out:
 | `ipv6-keyed-per-address` | IPv6 is keyed per address instead of per /64 | `ClientKey.IPv6IsKeyedPerSlash64` |
 | `cap-table-unbalanced` | the count tree's split does not raise a level, so its depth is unbounded | `CapTable.StaysBalancedAndExactUnderManyKeys` |
 | `socket-handed-over-after-use` | the accepting loop starts a read on the socket before handing it over, binding it there | `ServerHandOff.TheLeastLoadedLoopTakesTheNextConnection` |
-| `cancelled-handoff-leaks` | a hand-off cancelled by its loop's destroy neither closes its socket nor returns its counts | `ServerHandOff.ACancelledHandOffClosesItsSocketAndReturnsItsCap` |
+| `cancelled-handoff-socket-left-open` | a hand-off cancelled by its loop's destroy leaves its socket open | `ServerHandOff.ACancelledHandOffClosesItsSocketAndReturnsItsCap` |
+| `cancelled-handoff-cap-kept` | a hand-off cancelled by its loop's destroy keeps its client's cap | `ServerHandOff.ACancelledHandOffClosesItsSocketAndReturnsItsCap` |
 | `total-cap-unenforced` | the total cap lets one more connection in than it says | `ServerCaps.TheTotalCapRefusesAndTheListenerGoesOn` |
 | `listener-stops-on-cap` | a refused connection leaves the listener unarmed | `ServerCaps.TheTotalCapRefusesAndTheListenerGoesOn` |
 | `emfile-spins` | out of descriptors, the listener accepts again at once | `ServerBackoff.AnAcceptOutOfDescriptorsPausesAndDoubles` |
@@ -904,6 +933,7 @@ rules out:
 | `proxy-sniffed` | bytes that are not a PROXY header are taken for a client that sent none | `ServerProxy.ANoHeaderConnectionIsRefusedNotGuessed` |
 | `timer-leaked-per-connection` | a closed connection's timer is left running, and holds its state until it fires | `ServerTimers.AnEndedConnectionLeavesNoTimer` |
 | `stop-waits-on-connection` | the drain time passes and no connection is ended | `ServerStop.TheDrainTimeEndsEveryConnection` |
+| `drain-timer-failure-unbounded` | a drain timer that cannot start leaves the open connections to run, and the stop never finishes | `ServerStop.StopFinishesWhenItsDrainTimerCannotStart` |
 | `inherited-pid-unchecked` | variables a parent left set are taken as this process's | `Inherited.MeantForAnotherProcessIsNone` |
 | `inherited-left-inheritable` | inherited descriptors are not set close-on-exec | `Inherited.DescriptorsAreFoundNamedAndCloseOnExec` |
 | `fuzz-output-bound` | as `write-past-output-bound` | `fuzz_net_stream`: output bound |

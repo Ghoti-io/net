@@ -455,14 +455,20 @@ static bool accept_one(GNIO_Listener * l, GCU_Socket * sock,
     }
   }'
 
-# A hand-off cancelled by its loop's destroy forgets its socket and its
-# counts.
-plant cancelled-handoff-leaks src/server/link.c testServer \
+# A hand-off cancelled by its loop's destroy leaves its socket open: the
+# client is never told.
+plant cancelled-handoff-socket-left-open src/server/link.c testServer \
   'ServerHandOff.ACancelledHandOffClosesItsSocketAndReturnsItsCap' \
   '    gnio_server_reset_socket(link->sock);
-    gnio_server_link_gone(s, link->loop, link->table, &link->key, false);
-    l_free(s, link);' \
-  '    l_free(s, link);'
+    gnio_server_link_gone(s, loop, link->table, &link->key, false);' \
+  '    gnio_server_link_gone(s, loop, link->table, &link->key, false);'
+
+# A hand-off cancelled by its loop's destroy keeps its client's cap: that
+# client is refused from then on.
+plant cancelled-handoff-cap-kept src/server/link.c testServer \
+  'ServerHandOff.ACancelledHandOffClosesItsSocketAndReturnsItsCap' \
+  '    gnio_server_link_gone(s, loop, link->table, &link->key, false);' \
+  '    gnio_server_link_gone(s, loop, NULL, &link->key, false);'
 
 # The total cap lets one more in than it says.
 plant total-cap-unenforced src/server/server.c testServer \
@@ -520,8 +526,18 @@ plant timer-leaked-per-connection src/server/link.c testServer \
 # connection.
 plant stop-waits-on-connection src/server/server.c testServer \
   'ServerStop.TheDrainTimeEndsEveryConnection' \
-  '      gnio_link_end(link);
-' \
+  '  if (op->result.status == GCU_LOOP_OK) {
+    end_links(loop);
+  }' \
+  '  (void)op;'
+
+# The drain timer cannot start, and nothing else ends what is open: the stop
+# never finishes.
+plant drain-timer-failure-unbounded src/server/server.c testServer \
+  'ServerStop.StopFinishesWhenItsDrainTimerCannotStart' \
+  '      // Without the timer nothing would end what is still open, and a stop
+      // must finish: end it now, as the drain time'"'"'s end would.
+      end_links(loop);' \
   ''
 
 # Inherited descriptors.

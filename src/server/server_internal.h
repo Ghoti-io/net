@@ -58,15 +58,24 @@ struct GNIO_Loop {
   size_t incoming;       // (lock) hand-offs posted to it, not yet taken
   size_t links;          // (lock) links it has taken, not yet freed
   size_t own_ops;        // (lock) its stop record or drain timer in flight
+  bool drained;          // (lock) a stop has nothing more to wait for here
+  bool gone;             // (lock) the cutil loop is being destroyed: nothing
+                         // more is posted to it, and no hand-off chooses it
+  bool detached;         // (lock) detached while its watch was in flight;
+                         // freed when the watch completes
   bool helper;           // run by one of the server's threads
   // (loop)
   GNIO_Link * link_list; // links it has taken
   size_t handshakes;     // TLS handshakes in progress
   bool stopping;
-  bool drained;
   bool drain_armed;
   GCU_Loop_Op stop_op;
   GCU_Loop_Op drain_op;
+  // A timer that never fires in practice, in flight for as long as the loop
+  // is attached: destroying the cutil loop cancels it, and its completion,
+  // delivered before the loop is freed, is how the server learns the loop
+  // is going (cutil has no other notice of it).
+  GCU_Loop_Op watch_op;
 };
 
 struct GNIO_Listener {
@@ -115,9 +124,17 @@ struct GNIO_Server {
   size_t loops_running;  // attached and not drained
   bool stopped_reported;
   GNIO_ServerStats stats;
+  size_t loops_releasing; // detached, their watch not yet completed
   GCU_Thread * threads;
   size_t thread_count;
   size_t threads_unjoined;
+  // Held for the whole of gnio_server_run_threads(), so that two calls at
+  // once do not both grow the thread array.
+  GCU_MUTEX_T thread_lock;
+  // How the server starts its own timers (the drain, the accept backoff).
+  // gcu_loop_timer_start(); a test replaces it to make a timer fail.
+  GCU_Loop_Result (*timer_start)(GCU_Loop * loop, GCU_Loop_Op * op,
+      uint64_t delay_ms);
 };
 
 /* ---- The link (link.c) -------------------------------------------------- */
@@ -145,7 +162,8 @@ GNIO_INTERNAL_API GNIO_Link * gnio_link_create(GNIO_Server * server,
  *  nothing. */
 GNIO_INTERNAL_API void gnio_link_discard(GNIO_Link * link);
 
-/** Post the link to its loop; on failure it is still the caller's. */
+/** Post the link to its loop; on failure it is still the caller's. Under
+ *  the server's lock, to a loop not gone. */
 GNIO_INTERNAL_API GCU_Loop_Result gnio_link_post(GNIO_Link * link);
 
 /** The loop is stopping: tell the link's protocol, or close a link that has

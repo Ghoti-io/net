@@ -45,7 +45,7 @@
  *
  * Stopping always finishes: listeners close, every connection is told
  * (`on_stop`), and when the drain time passes every one still open is ended
- * (::GNIO_END_STOPPED).
+ * (::GNIO_END_STOPPED); should the drain timer not start, at once.
  */
 
 #ifndef GHOTI_IO_GNIO_SERVER_H
@@ -242,33 +242,46 @@ GNIO_API GNIO_Result gnio_server_create(const GNIO_ServerConfig * config,
 
 /**
  * @brief Attach a loop: the server will hand it connections. The first
- *        loop attached also accepts, for every listener.
+ *        loop attached also accepts, for every listener. On the loop's
+ *        thread.
  *
  * The loop's thread must go on running it (gcu_loop_run()) until the
  * server has stopped. If accepted sockets reach this loop from another,
  * the loop's allocator frees them; the accepting loop's allocator, which
  * allocated them, must therefore be safe to use from every loop's thread.
  *
+ * The server keeps one timer of its own in flight on the loop for as long as
+ * it is attached, which never fires in practice: destroying the loop
+ * cancels it, and from its completion on the server posts nothing more to
+ * the loop and hands it no connection. So a loop may be destroyed while
+ * attached; what was queued to it is cancelled with it (hand-offs closed,
+ * their caps returned), and the other loops go on.
+ *
  * @param server The server.
  * @param loop The loop.
  * @param out_loop Receives the server's handle for it.
- * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL, or a server stopping;
- *         ::GNIO_ERR_OOM.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL, a call from another
+ *         thread than the loop's, or a server stopping; ::GNIO_ERR_OOM.
  */
 GNIO_API GNIO_Result gnio_server_attach_loop(GNIO_Server * server,
     GCU_Loop * loop, GNIO_Loop ** out_loop);
 
 /**
- * @brief Detach a loop. Uses nothing of the cutil loop, so it may be called
- *        before or after the loop is destroyed (destroying the loop first
- *        cancels the hand-offs still queued to it, which closes their
- *        sockets and returns their caps).
+ * @brief Detach a loop: the server hands it nothing more. On the loop's
+ *        thread, or after the cutil loop is destroyed (which cancels the
+ *        hand-offs still queued to it, closing their sockets and returning
+ *        their caps).
+ *
+ * Detached after the destroy, the handle is freed at once. Detached on the
+ * loop's thread before it, the server's timer there is cancelled and the
+ * handle is freed when that completes: on the loop's next iteration, or in
+ * its destroy. Until then gnio_server_destroy() counts it as outstanding.
  *
  * @param loop The loop; NULL does nothing.
- * @return ::GNIO_OK, @p loop freed; ::GNIO_ERR_REFUSED while connections
- *         run on it, hand-offs are queued to it, listeners accept on it, or
- *         a stop's work posted to it has not run (destroy the cutil loop,
- *         or let it finish).
+ * @return ::GNIO_OK, @p loop no longer usable; ::GNIO_ERR_REFUSED while
+ *         connections run on it, hand-offs are queued to it, listeners
+ *         accept on it, or a stop's work posted to it has not run (destroy
+ *         the cutil loop, or let it finish).
  */
 GNIO_API GNIO_Result gnio_server_detach_loop(GNIO_Loop * loop);
 
@@ -277,6 +290,8 @@ GNIO_API GNIO_Result gnio_server_detach_loop(GNIO_Loop * loop);
  *        with the budget's allocator, attached, and run until the server's
  *        stop has drained it; then each is destroyed and detached.
  *        gnio_server_join() waits for them.
+ *
+ * Two calls at once are taken one after the other.
  *
  * @param server The server.
  * @param count How many; at least 1.
@@ -385,8 +400,10 @@ GNIO_API GNIO_Result gnio_server_stop(GNIO_Server * server, uint64_t drain_ms);
  *
  * @param server The server; NULL does nothing.
  * @param out_outstanding Receives, when refused, how many things it still
- *        holds: connections, hand-offs, listeners, attached loops and
- *        threads not joined. May be NULL.
+ *        holds: connections (a hand-off not yet taken is one), listeners
+ *        not yet closed, attached loops, detached loops whose cutil loop
+ *        has not yet let go of the server's timer, and threads not joined.
+ *        May be NULL.
  * @return ::GNIO_OK, freed; ::GNIO_ERR_REFUSED while it holds anything
  *         (stop it, let its loops drain, detach them and join its threads).
  */
