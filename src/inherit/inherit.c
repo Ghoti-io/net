@@ -27,6 +27,9 @@
 #if defined(__linux__) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE // syscall(), for pidfd_open
 #endif
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64 // a 64-bit st_ino on 32-bit systems too
+#endif
 
 #include <ghoti.io/net/macros.h>
 
@@ -38,7 +41,9 @@
 #include <string.h>
 
 #ifndef _WIN32
+#include <errno.h>
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -127,25 +132,148 @@ static bool parse_number(const char * text, uint64_t max, uint64_t * out) {
   return true;
 }
 
+typedef enum {
+  PIDFD_THIS,        // the inode of this process's pidfd
+  PIDFD_OTHER,       // some other inode: another process's
+  PIDFD_UNSUPPORTED, // the system gives no pidfd: the PID is the whole check
+  PIDFD_ERROR,       // a pidfd could not be made for a reason of its own
+} PidfdMatch;
+
+#ifdef __linux__
+// A pidfd's inode is 64 bits, as LISTEN_PIDFDID is: compared in full.
+_Static_assert(sizeof(((struct stat *)0)->st_ino) >= 8,
+    "st_ino must hold a 64-bit inode");
+#endif
+
 /*
  * Whether LISTEN_PIDFDID names this process: the inode of a pidfd for it.
- * Where the system has no pidfd, the variable cannot be checked and the
- * process ID, already checked, is what there is.
+ * Only a system without pidfds (pidfd_open unknown, ENOSYS, or refusing its
+ * arguments, EINVAL) falls back on the process ID; any other failure (out of
+ * descriptors or memory, a policy refusing the call) is an error, never a
+ * match.
  */
-static bool pidfd_matches(uint64_t want) {
+static PidfdMatch pidfd_matches(uint64_t want) {
 #if defined(__linux__) && defined(SYS_pidfd_open)
   long fd = syscall(SYS_pidfd_open, (long)getpid(), 0L);
   if (fd < 0) {
-    return true; // a kernel without pidfds: the PID check stands alone
+    return errno == ENOSYS || errno == EINVAL ? PIDFD_UNSUPPORTED
+                                              : PIDFD_ERROR;
   }
   struct stat st;
-  bool ok = fstat((int)fd, &st) == 0 && (uint64_t)st.st_ino == want;
+  int r = fstat((int)fd, &st);
   close((int)fd);
-  return ok;
+  if (r != 0) {
+    return PIDFD_ERROR;
+  }
+  return (uint64_t)st.st_ino == want ? PIDFD_THIS : PIDFD_OTHER;
 #else
   (void)want;
-  return true;
+  return PIDFD_UNSUPPORTED;
 #endif
+}
+
+/* The largest descriptor this process may hold, plus one: RLIMIT_NOFILE's
+ * hard limit (or the most a descriptor can be, when that is unlimited). */
+static uint64_t descriptor_bound(void) {
+  struct rlimit rl;
+  if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_max != RLIM_INFINITY
+      && (uint64_t)rl.rlim_max < (uint64_t)INT_MAX) {
+    return (uint64_t)rl.rlim_max;
+  }
+  return (uint64_t)INT_MAX;
+}
+
+/*
+ * Whether the variables are this process's, before anything else in them is
+ * read: GNIO_OK with *mine set or cleared, ::GNIO_ERR_FORMAT for a
+ * LISTEN_PID (or, when it is this process's, a LISTEN_PIDFDID) that is not
+ * a number, ::GNIO_ERR_IO when the pidfd could not be checked.
+ */
+static GNIO_Result for_this_process(const char * pid_text,
+    const char * pidfd_text, bool * mine) {
+  uint64_t pid = 0;
+  uint64_t pidfd = 0;
+  *mine = false;
+  if (!parse_number(pid_text, UINT64_MAX, &pid)) {
+    return GNIO_ERR_FORMAT; // whose they are cannot be told
+  }
+  if (pid != (uint64_t)getpid()) {
+    return GNIO_OK; // meant for another process: nothing else is read
+  }
+  if (pidfd_text) {
+    if (!parse_number(pidfd_text, UINT64_MAX, &pidfd)) {
+      return GNIO_ERR_FORMAT;
+    }
+    switch (pidfd_matches(pidfd)) {
+    case PIDFD_OTHER:
+      return GNIO_OK;
+    case PIDFD_ERROR:
+      return GNIO_ERR_IO;
+    case PIDFD_THIS:
+    case PIDFD_UNSUPPORTED:
+      break;
+    }
+  }
+  *mine = true;
+  return GNIO_OK;
+}
+
+/*
+ * Every descriptor is checked open before any is changed, and if setting
+ * close-on-exec fails part way, those already set are put back: a failure
+ * leaves the descriptors as they were.
+ */
+static GNIO_Result take_descriptors(const GNIO_Allocator * a, uint64_t count,
+    char * names, GNIO_InheritedSockets * out) {
+  for (uint64_t i = 0; i < count; i++) {
+    if (fcntl((int)(FDS_START + i), F_GETFD) < 0) {
+      return GNIO_ERR_IO; // not open
+    }
+  }
+  out->sockets = a->malloc_fn(a->ctx, (size_t)count * sizeof *out->sockets);
+  int * before = a->malloc_fn(a->ctx, (size_t)count * sizeof *before);
+  if (!out->sockets || !before) {
+    if (before) {
+      a->free_fn(a->ctx, before);
+    }
+    return GNIO_ERR_OOM; // freed by the caller's gnio_inherited_free
+  }
+  out->priv_alloc = a;
+  GNIO_Result r = GNIO_OK;
+  uint64_t set = 0;
+  for (; set < count; set++) {
+    int fd = (int)(FDS_START + set);
+    before[set] = fcntl(fd, F_GETFD);
+    if (before[set] < 0
+        || fcntl(fd, F_SETFD, before[set] | FD_CLOEXEC) != 0) {
+      r = GNIO_ERR_IO;
+      break;
+    }
+  }
+  if (r != GNIO_OK) {
+    for (uint64_t i = 0; i < set; i++) {
+      (void)fcntl((int)(FDS_START + i), F_SETFD, before[i]);
+    }
+    a->free_fn(a->ctx, before);
+    return r;
+  }
+  a->free_fn(a->ctx, before);
+  char * next = names;
+  for (uint64_t i = 0; i < count; i++) {
+    out->sockets[i].native = (int)(FDS_START + i);
+    if (next) {
+      out->sockets[i].name = next;
+      char * colon = strchr(next, ':');
+      if (colon) {
+        *colon = '\0';
+        next = colon + 1;
+      }
+    } else {
+      out->sockets[i].name = "unknown";
+    }
+  }
+  out->count = (size_t)count;
+  return GNIO_OK;
 }
 
 static GNIO_Result read_environment(const GNIO_Allocator * a,
@@ -156,24 +284,23 @@ static GNIO_Result read_environment(const GNIO_Allocator * a,
   char * pidfd_text = oom ? NULL : env_copy(a, "LISTEN_PIDFDID", &oom);
   char * names = oom ? NULL : env_copy(a, "LISTEN_FDNAMES", &oom);
   GNIO_Result r = GNIO_OK;
-  uint64_t pid = 0;
+  bool mine = false;
   uint64_t count = 0;
-  uint64_t pidfd = 0;
   if (oom) {
     r = GNIO_ERR_OOM;
-  } else if (!pid_text || !fds_text) {
-    r = GNIO_OK; // nothing passed
-  } else if (!parse_number(pid_text, UINT64_MAX, &pid)
-      || !parse_number(fds_text, (uint64_t)INT_MAX - FDS_START + 1, &count)
-      || (pidfd_text && !parse_number(pidfd_text, UINT64_MAX, &pidfd))) {
-    r = GNIO_ERR_FORMAT;
-  } else if (pid != (uint64_t)getpid()
-      || (pidfd_text && !pidfd_matches(pidfd))) {
-    count = 0; // meant for another process
-  } else if (count > SIZE_MAX / sizeof(GNIO_InheritedSocket)) {
-    r = GNIO_ERR_FORMAT;
+  } else if (pid_text && fds_text) {
+    r = for_this_process(pid_text, pidfd_text, &mine);
   }
-  if (r == GNIO_OK && pid_text && fds_text && count > 0) {
+  if (r == GNIO_OK && mine) {
+    uint64_t bound = descriptor_bound();
+    if (!parse_number(fds_text, (uint64_t)INT_MAX, &count)
+        || count > bound - FDS_START) {
+      r = GNIO_ERR_FORMAT; // runs past the largest descriptor
+    } else if (count > SIZE_MAX / sizeof(GNIO_InheritedSocket)) {
+      r = GNIO_ERR_FORMAT;
+    }
+  }
+  if (r == GNIO_OK && mine && count > 0) {
     // One name per descriptor, colon-separated; "unknown" for each when
     // none were given.
     size_t fields = 1;
@@ -184,38 +311,12 @@ static GNIO_Result read_environment(const GNIO_Allocator * a,
     }
     if (names && fields != count) {
       r = GNIO_ERR_FORMAT;
-    }
-    if (r == GNIO_OK) {
-      out->sockets = a->malloc_fn(a->ctx, (size_t)count * sizeof *out->sockets);
-      if (!out->sockets) {
-        r = GNIO_ERR_OOM;
+    } else {
+      r = take_descriptors(a, count, names, out);
+      if (r == GNIO_OK) {
+        out->priv_names = names;
+        names = NULL;
       }
-    }
-    if (r == GNIO_OK) {
-      out->priv_alloc = a;
-      char * next = names;
-      for (uint64_t i = 0; i < count; i++) {
-        int fd = (int)(FDS_START + i);
-        int flags = fcntl(fd, F_GETFD);
-        if (flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) != 0) {
-          r = GNIO_ERR_IO;
-          break;
-        }
-        out->sockets[i].native = fd;
-        if (next) {
-          out->sockets[i].name = next;
-          char * colon = strchr(next, ':');
-          if (colon) {
-            *colon = '\0';
-            next = colon + 1;
-          }
-        } else {
-          out->sockets[i].name = "unknown";
-        }
-      }
-      out->count = (size_t)count;
-      out->priv_names = names;
-      names = NULL;
     }
   }
   if (pid_text) {
@@ -231,6 +332,10 @@ static GNIO_Result read_environment(const GNIO_Allocator * a,
     a->free_fn(a->ctx, names);
   }
   if (r != GNIO_OK) {
+    if (!out->priv_alloc && out->sockets) {
+      a->free_fn(a->ctx, out->sockets); // allocated before the allocator
+      out->sockets = NULL;              // was recorded
+    }
     gnio_inherited_free(out);
   }
   return r;

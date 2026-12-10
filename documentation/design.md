@@ -690,13 +690,30 @@ descriptor; "unknown" for each when it is not set). The variables are this
 process's only when `LISTEN_PID` is its process ID and, where the system gives
 a process a pidfd (Linux), `LISTEN_PIDFDID`, if set, is the inode of its
 pidfd; otherwise they were left for another process (a parent that did not
-unset them), and nothing is taken or changed. Each descriptor taken is set
-close-on-exec, so it is not passed on again; with `unset_environment` the four
-variables are removed whatever the result. A variable that is not a decimal
-number, a count running past the largest descriptor, or names that are not
-one per descriptor are `GNIO_ERR_FORMAT`: a broken environment is reported,
-not read as no sockets. Nothing is checked here beyond that: each descriptor
-goes to `gnio_server_adopt_listener`, whose checks are cutil's. On Windows a
+unset them), and nothing is taken or changed. Whose they are is settled
+first, from `LISTEN_PID` and then `LISTEN_PIDFDID`, before anything else is
+read: variables meant for another process are none of this process's
+business, however malformed, and are no sockets and no error, as
+sd_listen_fds(3) returns 0 for them. A `LISTEN_PID` that is not a number is
+`GNIO_ERR_FORMAT`, since whose it is cannot be told. The pidfd's inode is
+compared in all its 64 bits (the file is built with a 64-bit `st_ino`). Only
+a system without pidfds (`pidfd_open` unknown, `ENOSYS`, or refusing its
+arguments, `EINVAL`) falls back on the process ID alone; any other failure to
+make one (out of descriptors, a policy refusing the call) is `GNIO_ERR_IO`,
+never a match. Then `LISTEN_FDS` is read and bounded by the largest
+descriptor the process may hold (`RLIMIT_NOFILE`'s hard limit), and every
+descriptor is checked open before anything is allocated or any descriptor
+changed; each is then set close-on-exec, so it is not passed on again, and
+should that fail part way the ones already set are put back. With
+`unset_environment` the four variables are removed whatever the result. In
+this process's variables, one that is not a decimal number, a count running
+past the largest descriptor, or names that are not one per descriptor are
+`GNIO_ERR_FORMAT`: a broken environment is reported, not read as no sockets.
+Nothing is checked here beyond that: each descriptor goes to
+`gnio_server_adopt_listener`, whose checks are cutil's. A test runs the whole
+path across `exec`: the parent places a listening socket at 3 with the
+variables set, the program it starts takes it, adopts it and serves a
+connection. On Windows a
 service is not passed sockets this way, and the call is
 `GNIO_ERR_UNSUPPORTED`; a parent there passes a socket with cutil's
 `gcu_socket_share`.
@@ -942,6 +959,10 @@ rules out:
 | `stop-waits-on-connection` | the drain time passes and no connection is ended | `ServerStop.TheDrainTimeEndsEveryConnection` |
 | `drain-timer-failure-unbounded` | a drain timer that cannot start leaves the open connections to run, and the stop never finishes | `ServerStop.StopFinishesWhenItsDrainTimerCannotStart` |
 | `inherited-pid-unchecked` | variables a parent left set are taken as this process's | `Inherited.MeantForAnotherProcessIsNone` |
+| `inherited-read-before-pid` | the count is read before the process ID, so another process's malformed variables are reported as this one's | `Inherited.MeantForAnotherProcessIsNoneEvenWhenMalformed` |
+| `inherited-pidfd-error-passes` | any failure to make a pidfd is taken for a system without them, and the check passes on the PID alone | `Inherited.APidfdThatCannotBeMadeIsAnError` |
+| `inherited-count-unbounded` | the count is not bounded by the descriptors the process may hold | `Inherited.ACountPastTheDescriptorLimitIsRefused` |
+| `inherited-changed-before-checked` | descriptors are changed as they are checked, and a later one not open leaves the earlier ones changed | `Inherited.ADescriptorNotOpenChangesNone` |
 | `inherited-left-inheritable` | inherited descriptors are not set close-on-exec | `Inherited.DescriptorsAreFoundNamedAndCloseOnExec` |
 | `fuzz-output-bound` | as `write-past-output-bound` | `fuzz_net_stream`: output bound |
 | `fuzz-write-after-end` | a write after the end is accepted | `fuzz_net_stream`: use after close |

@@ -14,12 +14,18 @@
 #include <ghoti.io/cutil/env.h>
 #include <ghoti.io/net/net.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <string>
+#include <thread>
 
 #ifndef _WIN32
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -286,6 +292,137 @@ TEST(Inherited, MalformedVariablesAreRefusedAndStillUnset) {
   }), 0);
 }
 
+// Variables meant for another process are not read past the process ID:
+// however malformed the rest, nothing is taken, nothing changed, no error.
+TEST(Inherited, MeantForAnotherProcessIsNoneEvenWhenMalformed) {
+  EXPECT_EQ(in_child([]() -> int {
+    if (!place_descriptors()) {
+      return 1;
+    }
+    gcu_env_set("LISTEN_PID",
+        std::to_string(static_cast<long>(getppid())).c_str());
+    gcu_env_set("LISTEN_FDS", "2x");
+    gcu_env_set("LISTEN_FDNAMES", "one");
+    gcu_env_set("LISTEN_PIDFDID", "not a number");
+    GNIO_InheritedSockets s;
+    if (gnio_inherited_from_environment(nullptr, true, &s) != GNIO_OK) {
+      return 2;
+    }
+    return s.count == 0 && !cloexec(3) && environment_clear() ? 0 : 3;
+  }), 0);
+}
+
+// A LISTEN_PID that is not a number cannot be told to be another's: it is
+// a broken environment, reported. So is this process's own LISTEN_PIDFDID
+// when it is not a number.
+TEST(Inherited, AMalformedPidOrPidfdIdIsRefused) {
+  EXPECT_EQ(in_child([]() -> int {
+    if (!place_descriptors()) {
+      return 1;
+    }
+    GNIO_InheritedSockets s;
+    gcu_env_set("LISTEN_PID", "12x");
+    gcu_env_set("LISTEN_FDS", "2");
+    if (gnio_inherited_from_environment(nullptr, true, &s) != GNIO_ERR_FORMAT
+        || s.count != 0 || cloexec(3)) {
+      return 2;
+    }
+    gcu_env_set("LISTEN_PID", own_pid().c_str());
+    gcu_env_set("LISTEN_FDS", "2");
+    gcu_env_set("LISTEN_PIDFDID", "-5");
+    if (gnio_inherited_from_environment(nullptr, true, &s) != GNIO_ERR_FORMAT
+        || s.count != 0 || cloexec(3)) {
+      return 3;
+    }
+    return 0;
+  }), 0);
+}
+
+// A count running past the largest descriptor the process may hold
+// (RLIMIT_NOFILE's hard limit) is refused before anything is allocated.
+TEST(Inherited, ACountPastTheDescriptorLimitIsRefused) {
+  EXPECT_EQ(in_child([]() -> int {
+    if (!place_descriptors()) {
+      return 1;
+    }
+    struct rlimit rl;
+    rl.rlim_cur = 64;
+    rl.rlim_max = 64;
+    if (setrlimit(RLIMIT_NOFILE, &rl) != 0) {
+      return 2;
+    }
+    gcu_env_set("LISTEN_PID", own_pid().c_str());
+    gcu_env_set("LISTEN_FDS", "62"); // 3 to 64: one past
+    GNIO_InheritedSockets s;
+    if (gnio_inherited_from_environment(nullptr, true, &s) != GNIO_ERR_FORMAT
+        || s.count != 0) {
+      return 3;
+    }
+    gcu_env_set("LISTEN_PID", own_pid().c_str());
+    gcu_env_set("LISTEN_FDS", "61"); // 3 to 63: within, but not open
+    if (gnio_inherited_from_environment(nullptr, true, &s) != GNIO_ERR_IO
+        || s.count != 0) {
+      return 4;
+    }
+    return 0;
+  }), 0);
+}
+
+// Every descriptor is checked before any is changed: one not open, after
+// two that are, leaves those two as they were.
+TEST(Inherited, ADescriptorNotOpenChangesNone) {
+  EXPECT_EQ(in_child([]() -> int {
+    if (!place_descriptors()) {
+      return 1;
+    }
+    close(5);
+    gcu_env_set("LISTEN_PID", own_pid().c_str());
+    gcu_env_set("LISTEN_FDS", "3");
+    GNIO_InheritedSockets s;
+    if (gnio_inherited_from_environment(nullptr, true, &s) != GNIO_ERR_IO
+        || s.count != 0) {
+      return 2;
+    }
+    return !cloexec(3) && !cloexec(4) ? 0 : 3;
+  }), 0);
+}
+
+// A pidfd that cannot be made for a reason of its own (here, no descriptor
+// left for it) is an error, not a match: only a system without pidfds falls
+// back on the process ID.
+TEST(Inherited, APidfdThatCannotBeMadeIsAnError) {
+  uint64_t inode = 0;
+  if (!have_pidfd(&inode)) {
+    GTEST_SKIP() << "no pidfd here: the process ID is the whole check";
+  }
+  EXPECT_EQ(in_child([]() -> int {
+    if (!place_descriptors()) {
+      return 1;
+    }
+    uint64_t own = 0;
+    if (!have_pidfd(&own)) {
+      return 2;
+    }
+    gcu_env_set("LISTEN_PID", own_pid().c_str());
+    gcu_env_set("LISTEN_PIDFDID", std::to_string(own).c_str());
+    gcu_env_set("LISTEN_FDS", "2");
+    struct rlimit rl;
+    rl.rlim_cur = 32;
+    rl.rlim_max = 32;
+    if (setrlimit(RLIMIT_NOFILE, &rl) != 0) {
+      return 3;
+    }
+    while (dup(0) >= 0) {
+    }
+    GNIO_InheritedSockets s;
+    GNIO_Result r = gnio_inherited_from_environment(nullptr, true, &s);
+    if (r != GNIO_ERR_IO || s.count != 0) {
+      return 4;
+    }
+    return !cloexec(3) ? 0 : 5;
+  }), 0);
+}
+
 TEST(Inherited, ADescriptorNotOpenIsAnError) {
   EXPECT_EQ(in_child([]() -> int {
     close(3);
@@ -346,9 +483,134 @@ TEST(Inherited, TheAdoptionChecksWhatWasFound) {
   }), 0);
 }
 
+/* ---- Across exec, as a service manager starts a service -------------------------- */
+
+namespace {
+
+const char * self_path = nullptr;
+const char * const CHILD_FLAG = "--inherit-exec-child";
+
+// The program run by exec: take what the environment names, adopt it, and
+// echo one connection. Exit 0 when that worked.
+int exec_child_main() {
+  GNIO_InheritedSockets s;
+  if (gnio_inherited_from_environment(nullptr, true, &s) != GNIO_OK
+      || s.count != 1 || s.sockets[0].native != 3
+      || std::strcmp(s.sockets[0].name, "web") != 0) {
+    return 10;
+  }
+  if (!cloexec(3) || !environment_clear()) {
+    return 11;
+  }
+  static std::atomic<bool> served{false};
+  GNIO_Server * server = nullptr;
+  if (gnio_server_create(nullptr, &server) != GNIO_OK
+      || gnio_server_run_threads(server, 1) != GNIO_OK) {
+    return 12;
+  }
+  GNIO_ListenerConfig lc;
+  std::memset(&lc, 0, sizeof lc);
+  lc.name = s.sockets[0].name;
+  lc.on_accept = [](void *, const GNIO_ConnInfo *, GNIO_ConnHandler * h,
+                     void **) -> GNIO_Result {
+    std::memset(h, 0, sizeof *h);
+    h->on_data = [](GNIO_Conn * c, void *, const uint8_t * d, size_t n) {
+      (void)gnio_conn_write(c, d, n);
+      (void)gnio_conn_close_staged(c, 1000, 1024);
+      served = true;
+    };
+    return GNIO_OK;
+  };
+  int rc = 0;
+  if (gnio_server_adopt_listener(server, s.sockets[0].native, GCU_SOCKET_IPV4,
+          &lc, nullptr)
+      != GNIO_OK) {
+    rc = 13;
+  }
+  auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (rc == 0 && !served && std::chrono::steady_clock::now() < until) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  if (rc == 0 && !served) {
+    rc = 14;
+  }
+  gnio_server_stop(server, 2000);
+  gnio_server_join(server);
+  if (gnio_server_destroy(server, nullptr) != GNIO_OK && rc == 0) {
+    rc = 15;
+  }
+  gnio_inherited_free(&s);
+  return rc;
+}
+
+} // namespace
+
+// The whole path: a parent binds and listens, places the socket at 3 with
+// the variables set, and execs; the new program finds it, adopts it and
+// serves a connection the parent makes.
+TEST(Inherited, AProgramStartedByExecServesWhatItInherits) {
+  ASSERT_NE(self_path, nullptr);
+  int lfd = tcp_socket(true);
+  ASSERT_GE(lfd, 0);
+  struct sockaddr_in sin;
+  socklen_t len = sizeof sin;
+  ASSERT_EQ(getsockname(lfd, reinterpret_cast<struct sockaddr *>(&sin), &len),
+      0);
+  fflush(nullptr);
+  pid_t pid = fork();
+  ASSERT_GE(pid, 0);
+  if (pid == 0) {
+    if (dup2(lfd, 3) != 3) {
+      _exit(2);
+    }
+    if (lfd != 3) {
+      close(lfd);
+    }
+    (void)fcntl(3, F_SETFD, 0); // passed on across exec
+    gcu_env_set("LISTEN_PID", own_pid().c_str()); // exec keeps the PID
+    gcu_env_set("LISTEN_FDS", "1");
+    gcu_env_set("LISTEN_FDNAMES", "web");
+    gcu_env_unset("LISTEN_PIDFDID");
+    char * argv[] = {const_cast<char *>(self_path),
+        const_cast<char *>(CHILD_FLAG), nullptr};
+    execv(self_path, argv);
+    _exit(3);
+  }
+  close(lfd);
+  int c = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(c, 0);
+  ASSERT_EQ(connect(c, reinterpret_cast<struct sockaddr *>(&sin), sizeof sin),
+      0);
+  ASSERT_EQ(send(c, "inherited", 9, 0), 9);
+  std::string got;
+  char buf[64];
+  struct pollfd p;
+  p.fd = c;
+  p.events = POLLIN;
+  while (got.size() < 9 && poll(&p, 1, 5000) > 0) {
+    ssize_t n = recv(c, buf, sizeof buf, 0);
+    if (n <= 0) {
+      break;
+    }
+    got.append(buf, static_cast<size_t>(n));
+  }
+  close(c);
+  EXPECT_EQ(got, "inherited");
+  int status = 0;
+  ASSERT_EQ(waitpid(pid, &status, 0), pid);
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
 #endif
 
 int main(int argc, char ** argv) {
+#ifndef _WIN32
+  self_path = argv[0];
+  if (argc > 1 && std::strcmp(argv[1], CHILD_FLAG) == 0) {
+    return exec_child_main();
+  }
+#endif
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }

@@ -555,15 +555,56 @@ plant adopt-closes-callers-socket src/server/server.c testServer \
 # Variables a parent left set are taken as this process's.
 plant inherited-pid-unchecked src/inherit/inherit.c testInherit \
   'Inherited.MeantForAnotherProcessIsNone' \
-  '  } else if (pid != (uint64_t)getpid()
-      || (pidfd_text && !pidfd_matches(pidfd))) {' \
-  '  } else if (pidfd_text && !pidfd_matches(pidfd)) {'
+  '  if (pid != (uint64_t)getpid()) {' \
+  '  if (pid == 0) {'
+
+# The count is read before the process ID: variables meant for another
+# process, malformed, are reported as this process's broken environment.
+plant inherited-read-before-pid src/inherit/inherit.c testInherit \
+  'Inherited.MeantForAnotherProcessIsNoneEvenWhenMalformed' \
+  '  } else if (pid_text && fds_text) {
+    r = for_this_process(pid_text, pidfd_text, &mine);' \
+  '  } else if (pid_text && fds_text
+      && !parse_number(fds_text, (uint64_t)INT_MAX, &count)) {
+    r = GNIO_ERR_FORMAT;
+  } else if (pid_text && fds_text) {
+    r = for_this_process(pid_text, pidfd_text, &mine);'
+
+# Any failure to make a pidfd is taken for a system without pidfds, so the
+# check passes on the process ID alone.
+plant inherited-pidfd-error-passes src/inherit/inherit.c testInherit \
+  'Inherited.APidfdThatCannotBeMadeIsAnError' \
+  '    return errno == ENOSYS || errno == EINVAL ? PIDFD_UNSUPPORTED
+                                              : PIDFD_ERROR;' \
+  '    return PIDFD_UNSUPPORTED;'
+
+# The count is not bounded by the descriptors the process may hold.
+plant inherited-count-unbounded src/inherit/inherit.c testInherit \
+  'Inherited.ACountPastTheDescriptorLimitIsRefused' \
+  '        || count > bound - FDS_START) {' \
+  '        || bound == 0) {'
+
+# Descriptors are changed one by one as they are checked, and a later one
+# not open leaves the earlier ones changed.
+plant inherited-changed-before-checked src/inherit/inherit.c testInherit \
+  'Inherited.ADescriptorNotOpenChangesNone' \
+  '  for (uint64_t i = 0; i < count; i++) {
+    if (fcntl((int)(FDS_START + i), F_GETFD) < 0) {
+      return GNIO_ERR_IO; // not open
+    }
+  }' \
+  '' \
+  '    for (uint64_t i = 0; i < set; i++) {
+      (void)fcntl((int)(FDS_START + i), F_SETFD, before[i]);
+    }' \
+  ''
 
 # The descriptors are left inheritable, and pass on to every child.
 plant inherited-left-inheritable src/inherit/inherit.c testInherit \
   'Inherited.DescriptorsAreFoundNamedAndCloseOnExec' \
-  '        if (flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) != 0) {' \
-  '        if (flags < 0) {'
+  '    if (before[set] < 0
+        || fcntl(fd, F_SETFD, before[set] | FD_CLOEXEC) != 0) {' \
+  '    if (before[set] < 0) {'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2

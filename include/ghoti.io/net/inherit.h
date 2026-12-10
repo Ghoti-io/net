@@ -69,8 +69,11 @@ typedef struct GNIO_InheritedSockets {
  * where the system gives a process a pidfd, when `LISTEN_PIDFDID` is set and
  * is not the inode of this process's pidfd: the variables were meant for
  * another process (a parent that did not unset them before starting this
- * one). Otherwise the descriptors are 3 onward, each is set close-on-exec
- * so that it is not passed on again, and each is given its name.
+ * one), and nothing else in them is read, however malformed. Otherwise the
+ * descriptors are 3 onward; every one is checked open before any is
+ * changed, each is then set close-on-exec so that it is not passed on
+ * again, and each is given its name. A failure leaves every descriptor as it
+ * was.
  *
  * The descriptors are only found here, not checked: pass each to
  * gnio_server_adopt_listener(), which refuses one that is not a listening
@@ -85,10 +88,15 @@ typedef struct GNIO_InheritedSockets {
  *        whatever the result, so that a child process does not see them.
  * @param out Receives the descriptors; set to none on any failure.
  * @return ::GNIO_OK; ::GNIO_ERR_INVALID for a NULL @p out;
- *         ::GNIO_ERR_FORMAT for a variable that is not a number, a count
- *         that runs past the largest descriptor, or a `LISTEN_FDNAMES` whose
- *         names are not one per descriptor; ::GNIO_ERR_IO when a descriptor
- *         could not be set close-on-exec (it is not open, say);
+ *         ::GNIO_ERR_FORMAT for a `LISTEN_PID` that is not a number (whose
+ *         the variables are cannot be told), or, in variables that are this
+ *         process's, a `LISTEN_PIDFDID` or `LISTEN_FDS` that is not a
+ *         number, a count that runs past the largest descriptor the process
+ *         may hold (`RLIMIT_NOFILE`'s hard limit), or a `LISTEN_FDNAMES`
+ *         whose names are not one per descriptor; ::GNIO_ERR_IO when a
+ *         descriptor is not open or could not be set close-on-exec, or when
+ *         a pidfd could not be made to check `LISTEN_PIDFDID` for a reason
+ *         other than the system having none (out of descriptors, say);
  *         ::GNIO_ERR_OOM; ::GNIO_ERR_UNSUPPORTED on Windows, where a service
  *         is not passed sockets this way.
  */
