@@ -350,6 +350,142 @@ TEST(Wakeup, AnEndedConnectionWantsNone) {
   EXPECT_EQ(gnio_conn_set_deadline(n.conn, 5), GNIO_ERR_INVALID);
 }
 
+// A protocol that re-arms its deadline for "now" from on_timeout is told
+// again at the next call, not again within this one: one call that re-fired
+// it forever would never return. The handler stops re-arming after a bound,
+// so a connection that does spin fails this test instead of hanging it.
+TEST(Deadline, ReArmedForNowFiresOncePerCall) {
+  struct Rearm : Recorder {
+    int fired = 0;
+  } t;
+  Net n;
+  GNIO_ConnHandler h = Recorder::handler();
+  h.on_timeout = [](GNIO_Conn * conn, void * ctx, GNIO_Timeout) {
+    Rearm * self = static_cast<Rearm *>(static_cast<Recorder *>(ctx));
+    if (++self->fired < 100) {
+      gnio_conn_set_deadline(conn, gnio_conn_now_ms(conn));
+    }
+  };
+  ASSERT_EQ(n.open(h, static_cast<Recorder *>(&t)), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_set_deadline(n.conn, n.now()), GNIO_OK);
+  ASSERT_EQ(gnio_conn_tick(n.conn), GNIO_OK);
+  EXPECT_EQ(t.fired, 1);
+  ASSERT_EQ(gnio_conn_tick(n.conn), GNIO_OK);
+  EXPECT_EQ(t.fired, 2);
+  // The script gives each instant one tick, so it reaches its target.
+  ASSERT_EQ(gnio_script_advance(n.script, 10), GNIO_OK);
+  n.run();
+  EXPECT_EQ(t.fired, 2 + 11);
+}
+
+TEST(ReadProgress, AWindowWithNoMinimumIsRefused) {
+  Recorder r; // outlives the connection
+  Net n;
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  GNIO_Progress p = rule(0, 1000, 0, 0);
+  EXPECT_EQ(gnio_conn_set_read_progress(n.conn, &p), GNIO_ERR_INVALID);
+  EXPECT_EQ(gnio_conn_set_write_progress(n.conn, &p), GNIO_ERR_INVALID);
+  GNIO_Progress stall_only = rule(0, 0, 0, 1000);
+  EXPECT_EQ(gnio_conn_set_read_progress(n.conn, &stall_only), GNIO_OK);
+}
+
+// Bytes moved in the very call that makes a rule run are counted in its
+// first window. Three ways a call does that: bytes already waiting when the
+// connection starts, held and fresh bytes on resume, and output the
+// transport takes in part during the write that queued it.
+TEST(ReadProgress, BytesWaitingAtStartCountInTheFirstWindow) {
+  Timed t;
+  Net n;
+  ASSERT_EQ(n.open(t.handler(), static_cast<Recorder *>(&t)), GNIO_OK);
+  uint64_t t0 = n.now();
+  GNIO_Progress p = rule(0, 1000, 5, 0);
+  ASSERT_EQ(gnio_conn_set_read_progress(n.conn, &p), GNIO_OK);
+  n.send("0123456789");
+  n.run(); // nothing happens before start
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  ASSERT_EQ(t.data, "0123456789");
+  ASSERT_EQ(gnio_script_advance(n.script, 5000), GNIO_OK);
+  n.run();
+  ASSERT_EQ(t.fired.size(), 1u);
+  EXPECT_EQ(t.fired[0].first, GNIO_TIMEOUT_READ_RATE);
+  EXPECT_EQ(t.fired[0].second, t0 + 2000) << "the first window had 10 bytes";
+}
+
+TEST(ReadProgress, FreshBytesReadOnResumeCountInTheNewWindow) {
+  Timed t;
+  Net n;
+  n.limits.hold_bytes = 4;
+  ASSERT_EQ(n.open(t.handler(), static_cast<Recorder *>(&t)), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  GNIO_Progress p = rule(0, 1000, 10, 0);
+  ASSERT_EQ(gnio_conn_set_read_progress(n.conn, &p), GNIO_OK);
+  ASSERT_EQ(gnio_conn_pause_read(n.conn), GNIO_OK);
+  n.send("abcd");       // held
+  n.send("0123456789"); // waiting behind the full holding buffer
+  n.run();
+  ASSERT_EQ(gnio_conn_held(n.conn), 4u);
+  uint64_t resumed = n.now();
+  ASSERT_EQ(gnio_conn_resume_read(n.conn), GNIO_OK);
+  ASSERT_EQ(t.data, "abcd0123456789");
+  ASSERT_EQ(gnio_script_advance(n.script, 5000), GNIO_OK);
+  n.run();
+  ASSERT_EQ(t.fired.size(), 1u);
+  EXPECT_EQ(t.fired[0].second, resumed + 2000)
+      << "the 10 fresh bytes fill the first window after resuming";
+}
+
+TEST(WriteProgress, BytesTakenByTheWriteThatQueuedThemCount) {
+  Timed t;
+  Net n(10);
+  ASSERT_EQ(n.open(t.handler(), static_cast<Recorder *>(&t)), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  GNIO_Progress p = rule(0, 1000, 5, 0);
+  ASSERT_EQ(gnio_conn_set_write_progress(n.conn, &p), GNIO_OK);
+  uint64_t t0 = n.now();
+  std::string out(100, 'w');
+  ASSERT_EQ(gnio_conn_write(n.conn,
+      reinterpret_cast<const uint8_t *>(out.data()), out.size()), GNIO_OK);
+  ASSERT_EQ(n.received().size(), 10u);
+  ASSERT_EQ(gnio_script_advance(n.script, 5000), GNIO_OK);
+  n.run();
+  ASSERT_EQ(t.fired.size(), 1u);
+  EXPECT_EQ(t.fired[0].first, GNIO_TIMEOUT_WRITE_RATE);
+  EXPECT_EQ(t.fired[0].second, t0 + 2000) << "the first window had 10 bytes";
+}
+
+// Once every byte is taken the write rule is suspended, and output written
+// after that - here by on_drain, in the same call - starts a new window,
+// rather than continuing the one the drained bytes were counted in.
+TEST(WriteProgress, OutputWrittenFromOnDrainStartsANewWindow) {
+  struct Refill : Timed {
+    bool refilled = false;
+  } t;
+  Net n(10);
+  GNIO_ConnHandler h = t.handler();
+  h.on_drain = [](GNIO_Conn * conn, void * ctx) {
+    Refill * self = static_cast<Refill *>(static_cast<Recorder *>(ctx));
+    if (!self->refilled) {
+      self->refilled = true;
+      gnio_conn_write(conn, reinterpret_cast<const uint8_t *>("later"), 5);
+    }
+  };
+  ASSERT_EQ(n.open(h, static_cast<Recorder *>(&t)), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  GNIO_Progress p = rule(0, 1000, 10, 0);
+  ASSERT_EQ(gnio_conn_set_write_progress(n.conn, &p), GNIO_OK);
+  uint64_t t0 = n.now();
+  ASSERT_EQ(gnio_conn_write(n.conn,
+      reinterpret_cast<const uint8_t *>("0123456789"), 10), GNIO_OK);
+  ASSERT_TRUE(t.refilled);
+  ASSERT_EQ(gnio_conn_output_buffered(n.conn), 5u);
+  ASSERT_EQ(gnio_script_advance(n.script, 5000), GNIO_OK);
+  n.run();
+  ASSERT_EQ(t.fired.size(), 1u);
+  EXPECT_EQ(t.fired[0].second, t0 + 1000)
+      << "the window the refill started took nothing";
+}
+
 TEST(Timeout, EveryKindHasItsOwnName) {
   std::set<std::string> seen;
   for (int i = 0; i < GNIO_TIMEOUT_COUNT; i++) {

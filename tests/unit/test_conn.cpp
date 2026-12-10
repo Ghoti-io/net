@@ -466,6 +466,136 @@ TEST(EndReason, EveryReasonHasItsOwnName) {
   EXPECT_STREQ(gnio_end_reason_string(GNIO_END_COUNT), "unknown");
 }
 
+// A protocol that destroys its connection from a callback: the outermost
+// call frees it and says so, and the driver - here the script, over several
+// more actions - never touches it again.
+TEST(Conn, ACallThatFreedTheConnectionSaysSo) {
+  Recorder r; // outlives the connection
+  Net n;
+  r.on_data_hook = [](Recorder * self) {
+    gnio_conn_destroy(self->conn);
+  };
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  r.conn = n.conn;
+  n.send("x");
+  n.run(); // the byte is waiting; nothing is read before start
+  EXPECT_EQ(gnio_conn_start(n.conn), GNIO_ERR_CANCELLED);
+  n.conn = nullptr;
+  EXPECT_EQ(r.end_reason, GNIO_END_LOCAL);
+  EXPECT_EQ(gnio_budget_in_use(n.budget), 0u);
+}
+
+TEST(Conn, DestroyFromOnEndMidScriptIsNeverTouchedAgain) {
+  Recorder r; // outlives the connection
+  Net n;
+  r.on_end_hook = [](Recorder * self) {
+    gnio_conn_destroy(self->conn);
+  };
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  r.conn = n.conn;
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  n.send("abc");
+  ASSERT_EQ(gnio_script_reset(n.script), GNIO_OK);
+  n.send("more");
+  ASSERT_EQ(gnio_script_advance(n.script, 1000), GNIO_OK);
+  ASSERT_EQ(gnio_script_peer_read(n.script, 10), GNIO_OK);
+  ASSERT_EQ(gnio_script_fin(n.script), GNIO_OK);
+  ASSERT_EQ(gnio_script_run(n.script, n.conn), GNIO_OK);
+  n.conn = nullptr;
+  EXPECT_EQ(r.data, "abc");
+  EXPECT_EQ(r.end_reason, GNIO_END_RESET);
+  EXPECT_EQ(gnio_budget_in_use(n.budget), 0u);
+}
+
+TEST(Conn, DestroyFromACallActionMidScriptIsNeverTouchedAgain) {
+  Recorder r; // outlives the connection
+  Net n;
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  r.conn = n.conn;
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_set_deadline(n.conn, n.now() + 10), GNIO_OK);
+  n.send("abc");
+  ASSERT_EQ(gnio_script_call(n.script, [](void * ctx) {
+    Recorder * self = static_cast<Recorder *>(ctx);
+    gnio_conn_destroy(self->conn);
+    self->conn = nullptr;
+  }, &r), GNIO_OK);
+  n.send("after");
+  ASSERT_EQ(gnio_script_advance(n.script, 1000), GNIO_OK);
+  ASSERT_EQ(gnio_script_peer_read(n.script, 10), GNIO_OK);
+  ASSERT_EQ(gnio_script_fin(n.script), GNIO_OK);
+  ASSERT_EQ(gnio_script_run(n.script, n.conn), GNIO_OK);
+  n.conn = nullptr;
+  EXPECT_EQ(r.data, "abc");
+  EXPECT_EQ(r.end_reason, GNIO_END_LOCAL);
+  EXPECT_TRUE(gnio_script_closed(n.script));
+}
+
+// A connection never started has told its protocol nothing, so closing or
+// destroying it only releases it: no on_end.
+TEST(Conn, ANeverStartedConnectionEndsWithoutOnEnd) {
+  Recorder r; // outlives the connection
+  Net n;
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  gnio_conn_destroy(n.conn);
+  n.conn = nullptr;
+  EXPECT_TRUE(r.events.empty());
+  EXPECT_TRUE(gnio_script_closed(n.script));
+
+  Recorder r2;
+  Net n2;
+  ASSERT_EQ(n2.open(Recorder::handler(), &r2), GNIO_OK);
+  EXPECT_EQ(gnio_conn_close(n2.conn, GNIO_END_LIMIT), GNIO_OK);
+  EXPECT_TRUE(r2.events.empty());
+  EXPECT_EQ(gnio_conn_end_reason(n2.conn), GNIO_END_LIMIT);
+  EXPECT_EQ(gnio_conn_start(n2.conn), GNIO_ERR_INVALID);
+}
+
+TEST(Conn, ANeverStartedConnectionWantsNoWakeup) {
+  Recorder r; // outlives the connection
+  Net n;
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  ASSERT_EQ(gnio_conn_set_deadline(n.conn, n.now() + 5), GNIO_OK);
+  EXPECT_EQ(gnio_conn_next_wakeup(n.conn), GNIO_NEVER);
+  EXPECT_EQ(gnio_conn_tick(n.conn), GNIO_ERR_INVALID);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  EXPECT_EQ(gnio_conn_next_wakeup(n.conn), n.now() + 5);
+}
+
+// A paused protocol told the peer has gone, that closes its own sending side,
+// ends the connection there: both sides are closed and nothing it could still
+// read could be answered. The held bytes are discarded, as on_hangup warned.
+TEST(Conn, AHangupWhilePausedThenAHalfCloseEndsTheConnection) {
+  Recorder r; // outlives the connection
+  Net n;
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_pause_read(n.conn), GNIO_OK);
+  n.send("abc");
+  ASSERT_EQ(gnio_script_fin(n.script), GNIO_OK);
+  n.run();
+  ASSERT_TRUE(has(r.events, "hangup:3"));
+  EXPECT_EQ(gnio_conn_shutdown_write(n.conn), GNIO_OK);
+  EXPECT_EQ(r.end_reason, GNIO_END_CLOSED);
+  EXPECT_EQ(r.data, "");
+  EXPECT_FALSE(has(r.events, "eof"));
+  EXPECT_TRUE(gnio_script_peer_saw_fin(n.script));
+}
+
+TEST(Conn, AHalfCloseThenAHangupWhilePausedEndsTheConnection) {
+  Recorder r; // outlives the connection
+  Net n;
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_shutdown_write(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_pause_read(n.conn), GNIO_OK);
+  n.send("abc");
+  ASSERT_EQ(gnio_script_fin(n.script), GNIO_OK);
+  n.run();
+  EXPECT_TRUE(has(r.events, "hangup:3"));
+  EXPECT_EQ(r.end_reason, GNIO_END_CLOSED);
+}
+
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

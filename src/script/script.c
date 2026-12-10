@@ -329,22 +329,30 @@ GNIO_Result gnio_script_call(GNIO_Script * s, GNIO_ScriptCall fn, void * ctx) {
   return GNIO_OK;
 }
 
-static bool conn_open(GNIO_Conn * conn) {
-  return gnio_conn_end_reason(conn) == GNIO_END_OPEN;
+/*
+ * Whether the connection may still be called. Once it has closed the
+ * transport it has ended, and may already have been freed (destroyed from one
+ * of its callbacks, or by the test in a call action), so the script never
+ * touches it again: the transport's own close record decides, never a query
+ * on the connection.
+ */
+static bool conn_open(const GNIO_Script * s) {
+  return !s->closed;
 }
 
 /*
  * Let time pass. Every wakeup the connection asks for on the way is honored
  * at its own time, in order, so that a deadline due at 3 s fires at 3 s and
- * not at the end of a 10 s step; a connection that keeps asking for "now"
- * gets one tick per instant, so a protocol that re-arms at once cannot stall
- * the script.
+ * not at the end of a 10 s step. Each tick fires each due timer at most once;
+ * a protocol that re-arms a timer for the same instant gets one more tick one
+ * millisecond later, so the script always reaches its target.
  */
 static void advance(GNIO_Script * s, GNIO_Conn * conn, uint64_t ms) {
   const GNIO_Clock * clock = gnio_virtual_clock_clock(s->clock);
   uint64_t now = gnio_clock_monotonic_ms(clock);
   uint64_t target = ms >= GNIO_NEVER - 1 - now ? GNIO_NEVER - 1 : now + ms;
-  while (conn_open(conn)) {
+  bool ticked_at_target = false;
+  while (conn_open(s)) {
     uint64_t wake = gnio_conn_next_wakeup(conn);
     if (wake > target) {
       break;
@@ -354,7 +362,8 @@ static void advance(GNIO_Script * s, GNIO_Conn * conn, uint64_t ms) {
       now = wake;
     }
     gnio_conn_tick(conn);
-    if (gnio_conn_next_wakeup(conn) <= now) {
+    ticked_at_target = now == target;
+    if (conn_open(s) && gnio_conn_next_wakeup(conn) <= now) {
       // Asked again for the same instant: move on rather than spin.
       if (now == target) {
         break;
@@ -364,7 +373,7 @@ static void advance(GNIO_Script * s, GNIO_Conn * conn, uint64_t ms) {
     }
   }
   gnio_virtual_clock_advance_to(s->clock, target);
-  if (conn_open(conn)) {
+  if (conn_open(s) && !ticked_at_target) {
     gnio_conn_tick(conn);
   }
 }
@@ -384,7 +393,7 @@ GNIO_Result gnio_script_run(GNIO_Script * s, GNIO_Conn * conn) {
       } else if (a->kind == ACT_RESET) {
         s->reset = true;
       }
-      if (conn_open(conn)) {
+      if (conn_open(s)) {
         gnio_conn_readable(conn);
       }
       break;
@@ -394,7 +403,7 @@ GNIO_Result gnio_script_run(GNIO_Script * s, GNIO_Conn * conn) {
             ? GNIO_SCRIPT_UNLIMITED - 1
             : s->window + a->len;
       }
-      if (conn_open(conn)) {
+      if (conn_open(s)) {
         gnio_conn_writable(conn);
       }
       break;

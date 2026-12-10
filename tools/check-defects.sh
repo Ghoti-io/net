@@ -252,9 +252,32 @@ plant deadline-on-wall-clock src/conn/conn.c testProgress \
   '  c->deadline = at_ms;
   c->deadline_wall = c->clock.unix_s(c->clock.ctx)
       + (int64_t)((at_ms - now_ms(c)) / 1000u) + 2;' \
-  '  if (c->deadline != GNIO_NEVER && deadline_now >= c->deadline) {' \
+  '  if (c->deadline != GNIO_NEVER && deadline_now >= c->deadline
+      && !fired_once(c, GNIO_TIMEOUT_DEADLINE)) {' \
   '  if (c->deadline != GNIO_NEVER && (deadline_now >= c->deadline
-      || c->clock.unix_s(c->clock.ctx) >= c->deadline_wall)) {'
+      || c->clock.unix_s(c->clock.ctx) >= c->deadline_wall)
+      && !fired_once(c, GNIO_TIMEOUT_DEADLINE)) {'
+
+# A timer fires again within the same call when the protocol re-arms it for
+# now from on_timeout: the call never returns. The test bounds the re-arming,
+# so the plant fails it rather than hanging it.
+plant timer-refires-in-one-call src/conn/conn.c testProgress \
+  'Deadline.ReArmedForNowFiresOncePerCall' \
+  '  if (c->deadline != GNIO_NEVER && deadline_now >= c->deadline
+      && !fired_once(c, GNIO_TIMEOUT_DEADLINE)) {' \
+  '  if (c->deadline != GNIO_NEVER && deadline_now >= c->deadline) {'
+
+# A rule starts only at the end of the call that made it active, so bytes
+# moved within that call (output taken by the write that queued it, bytes
+# waiting at start or on resume) are lost from its first window.
+plant bytes-before-tracker-start-lost src/conn/conn.c testProgress \
+  'WriteProgress.BytesTakenByTheWriteThatQueuedThemCount' \
+  '    tracker_start(t, now);
+  }
+  if (now > t->last_byte) {' \
+  '    return;
+  }
+  if (now > t->last_byte) {'
 
 # The fuzz harness's invariants, each seen to fail on the committed corpus.
 plant fuzz-output-bound src/conn/conn.c fuzz-replay 'output bound' \

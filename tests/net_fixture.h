@@ -29,6 +29,7 @@ struct Recorder {
   GNIO_EndReason end_reason = GNIO_END_OPEN;
   size_t callbacks_after_end = 0;
   void (*on_data_hook)(Recorder *) = nullptr;
+  void (*on_end_hook)(Recorder *) = nullptr;
 
   static Recorder * self(void * ctx) {
     return static_cast<Recorder *>(ctx);
@@ -61,6 +62,9 @@ struct Recorder {
       r->note(std::string("end:") + gnio_end_reason_string(reason));
       r->ended = true;
       r->end_reason = reason;
+      if (r->on_end_hook) {
+        r->on_end_hook(r);
+      }
     };
     return h;
   }

@@ -127,9 +127,12 @@ this list grows with it.
   (see *Deadlines and progress*).
 - The scripted transport, `GNIO_Script` (see *The test seam*), and the toy
   line protocol the tests drive through it.
-- Unit tests of all of the above, most of them through the scripted transport
-  and the toy line protocol; the fuzz harness `fuzz_net_stream` (see
-  *Fuzzing*); the gates `make test` runs, among them `check-defects` (see *Plants*) and
+- Unit tests of all of the above. The connection's mechanisms are tested
+  through the scripted transport with a protocol that records each callback,
+  so that a test can assert the exact order of events; the toy line protocol
+  then runs whole sessions over the same mechanisms, the way a real protocol
+  drives them. The fuzz harness `fuzz_net_stream` (see *Fuzzing*); the gates
+  `make test` runs, among them `check-defects` (see *Plants*) and
   `fuzz-replay`; and `tools/specs/fetch.sh`, which downloads the texts cited
   here and checks them against their pins (see *Sources*).
 
@@ -309,8 +312,18 @@ which is what lets every behavior below be tested byte for byte.
   returns. A close from inside a callback reports `on_end` after that callback
   returns, and the buffers are freed only then, because the callback may still
   be reading the bytes it was given. Destroying from inside a callback is
-  deferred the same way. After `on_end` nothing is called, and every call
-  returns `GNIO_ERR_INVALID`.
+  deferred the same way, and the outermost call, which freed the connection,
+  returns `GNIO_ERR_CANCELLED`, so that its caller (the driver) knows not to
+  touch the pointer again. That is the result vocabulary's meaning for the
+  code: the object the call acted on went away during it. An out-flag on every
+  driver call would say the same at the price of a parameter nobody else
+  needs. After `on_end` nothing is called, and every call returns
+  `GNIO_ERR_INVALID`.
+- **Never started.** A connection created and never started has told its
+  protocol nothing, so closing or destroying it only releases it: the
+  transport is closed, and `on_end` is not called. It holds no buffers until
+  it starts; started, it holds its read buffer (`hold_bytes`) until it ends,
+  because the start reads at once.
 - **Input.** Bytes are delivered in order, and the protocol takes all it is
   given. Its backpressure is `gnio_conn_pause_read`; it resumes with
   `gnio_conn_resume_read`, which delivers what was held first, then an end of
@@ -343,6 +356,12 @@ which is what lets every behavior below be tested byte for byte.
   `on_read_eof`, after which the protocol may go on writing, a half-closed
   connection (section 3.6.1). The connection ends cleanly (`GNIO_END_CLOSED`)
   when both sides have closed their sending side and every byte has gone.
+  While the protocol has paused reading, the peer's close counts once it has
+  been seen (`on_hangup`): a protocol that then closes its own sending side,
+  or has already, ends the connection there, and the bytes still held are
+  discarded. It could answer none of them, and the alternative - waiting for
+  it to resume reading bytes it cannot answer - leaves the connection open
+  until some deadline, holding its buffers.
 - **How it ended** is reported once, by `on_end`, with a reason
   (`GNIO_EndReason`): closed cleanly, closed locally, reset by the peer, a
   transport failure, a buffer the budget refused, or a limit the protocol
@@ -356,7 +375,12 @@ A connection has one deadline and two progress rules, all on the monotonic
 clock, and one wakeup time for its driver: `gnio_conn_next_wakeup` is the
 earliest of them, and `gnio_conn_tick` fires what is due. Timers are also
 checked at the end of every outermost call into the connection, so a driver
-that ticks late fires them late, never not at all.
+that ticks late fires them late, never not at all. Each timer fires at most
+once in one call: a protocol that re-arms one from `on_timeout` for a time
+already passed is told again at the next call, never again within the same
+one, where a protocol that always re-arms would keep the call from returning.
+A connection not yet started wants no wakeup (`GNIO_NEVER`), as `tick`
+refuses it.
 
 - **The deadline** (`gnio_conn_set_deadline`) is an absolute monotonic time.
   It is never compared with the wall clock: setting the system clock forward
@@ -372,17 +396,26 @@ that ticks late fires them late, never not at all.
   a window would let a peer that sends one byte just before each window closes
   hold the connection indefinitely at almost no rate, which is the slow-read
   and slow-send attack the rule exists to stop. A window that ends with fewer
-  than `min_bytes` fires the rate timeout at its end. The stall, separately,
+  than `min_bytes` fires the rate timeout at its end. A window must ask for at
+  least one byte: a rule with a window and no minimum is refused
+  (`GNIO_ERR_INVALID`) rather than accepted and left out of the wakeup, since
+  it can never fire and so is a mistake in the caller's settings, and
+  accepting it would wake the driver every window for nothing. The stall, separately,
   fires when `stall_ms` passes with no byte at all, measured from the last
   byte (or from the start of measuring).
 - **What each rule measures.** The read rule measures the peer, so it runs only
   while the connection reads: it is suspended while the protocol has paused
   reading (the protocol's own backpressure is not the peer's fault) and after
   the peer's end of stream, and a new window starts on resume. The write rule
-  measures bytes the transport takes, and runs only while output is waiting;
-  the next write after a drain starts a new window. Bytes arriving during the
-  grace are not counted toward the first window. The grace runs once, from
-  when the rule is set.
+  measures bytes the transport takes, and runs only while output is waiting:
+  it is suspended the moment the last byte is taken, so the next write starts
+  a new window even when `on_drain` writes it within the same call. Bytes
+  arriving during the grace are not counted toward the first window. The
+  grace runs once, from when the rule is set. Bytes moved within the call that
+  starts a rule running (waiting at start, read on resume, taken by the write
+  that queued them) count in its first window: the rule starts at the first
+  such byte. Bytes held while reading was paused are not counted when they are
+  delivered: they arrived while the rule was suspended.
 - **Firing.** A timer fires once and is disarmed; the protocol's `on_timeout`
   decides (close with a response of its own, set it again, or go on). With no
   `on_timeout` the connection ends at once with the matching reason
@@ -468,6 +501,8 @@ rules out:
 | `half-close-stops-reading` | nothing more is read once the half-close is asked for (no end of stream invented) | `Conn.HalfCloseSendsFinAfterTheQueuedBytesAndKeepsReading` |
 | `peer-close-not-reported-while-paused` | no read stays posted while paused, so a close goes unseen | `Conn.APeerCloseWhilePausedIsReportedBeforeReadingResumes` |
 | `rate-from-last-call` | the rate window restarts at every byte | `ReadProgress.TheRateIsMeasuredOverAWindowFromItsStart` |
+| `timer-refires-in-one-call` | a timer re-armed for now from `on_timeout` fires again within the same call, which never returns | `Deadline.ReArmedForNowFiresOncePerCall` |
+| `bytes-before-tracker-start-lost` | a rule starts only at the end of the call that made it run, losing that call's bytes | `WriteProgress.BytesTakenByTheWriteThatQueuedThemCount` |
 | `deadline-on-wall-clock` | a second, wall-clock copy of the deadline fires it too; without a clock being set it never fires early, so only the jump shows it | `Deadline.IsKeptOnTheMonotonicClockNotTheWallClock` |
 | `fuzz-output-bound` | as `write-past-output-bound` | `fuzz_net_stream`: output bound |
 | `fuzz-write-after-end` | a write after the end is accepted | `fuzz_net_stream`: use after close |

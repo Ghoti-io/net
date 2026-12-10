@@ -37,6 +37,13 @@
  * writable and when its next wakeup time has come, and the connection calls
  * the protocol back from inside those calls, on the driver's thread. A
  * connection is used from one thread at a time.
+ *
+ * **A call that freed the connection.** A protocol may destroy its connection
+ * from inside a callback; it is then freed when the outermost call into it
+ * returns, and that call returns ::GNIO_ERR_CANCELLED. Every function here
+ * that can call the protocol back says so; after ::GNIO_ERR_CANCELLED the
+ * caller must not use the pointer again. A driver that only ever destroys a
+ * connection itself never sees it.
  */
 
 #ifndef GHOTI_IO_GNIO_CONN_H
@@ -91,8 +98,8 @@ typedef struct GNIO_Transport {
 } GNIO_Transport;
 
 /**
- * @brief How a connection ended, reported once to the protocol and to
- *        whatever observes the connection.
+ * @brief How a connection ended, reported once to the protocol by `on_end`
+ *        and readable afterwards with gnio_conn_end_reason().
  */
 typedef enum {
   GNIO_END_OPEN = 0, ///< Not ended; only gnio_conn_end_reason() returns it.
@@ -101,7 +108,13 @@ typedef enum {
   GNIO_END_RESET,    ///< The peer reset the connection.
   GNIO_END_IO,       ///< The transport failed.
   GNIO_END_OOM,      ///< A buffer the connection needed was refused.
-  GNIO_END_LIMIT,    ///< Closed by the protocol because a limit was passed.
+  /**
+   * Closed by the protocol (gnio_conn_close()) because one of its own limits
+   * was passed: a line, a header or a body too long. The connection never
+   * chooses this reason itself; its own bound on output refuses a write
+   * instead (::GNIO_ERR_LIMIT), leaving the decision to the protocol.
+   */
+  GNIO_END_LIMIT,
   GNIO_END_DEADLINE, ///< The deadline passed.
   GNIO_END_READ_STALL,  ///< No byte arrived for the read rule's stall time.
   GNIO_END_READ_RATE,   ///< Too few bytes arrived in a read-rule window.
@@ -145,13 +158,14 @@ GNIO_API const char * gnio_timeout_string(GNIO_Timeout which);
  * grace ends, and each later one where the last ended - never at the last
  * byte, so a peer cannot keep a window open by sending one byte just before
  * it closes. A window in which fewer than `min_bytes` moved fires the rate
- * timeout at its end. Separately, `stall_ms` with no byte at all fires the
- * stall timeout. A rule fires once, and is set again to re-arm it.
+ * timeout at its end; a window must ask for at least one byte. Separately,
+ * `stall_ms` with no byte at all fires the stall timeout. A rule fires once,
+ * and is set again to re-arm it.
  */
 typedef struct GNIO_Progress {
   uint64_t grace_ms;  ///< From when the rule is set to the first window.
   uint64_t window_ms; ///< A window's length; 0 means no rate check.
-  uint64_t min_bytes; ///< Bytes required per window.
+  uint64_t min_bytes; ///< Bytes required per window; at least 1 with a window.
   uint64_t stall_ms;  ///< Longest gap between bytes; 0 means no stall check.
 } GNIO_Progress;
 
@@ -185,22 +199,29 @@ typedef struct GNIO_ConnHandler {
    * The peer has closed its sending side, after every byte already
    * delivered. The protocol may go on writing (a half-closed connection);
    * the connection ends cleanly once it calls gnio_conn_shutdown_write() and
-   * its output is sent. May be NULL.
+   * its output is sent. Not called if the connection ends while the protocol
+   * has paused reading (see `on_hangup`). May be NULL.
    */
   void (*on_read_eof)(GNIO_Conn * conn, void * ctx);
   /**
    * While the protocol has paused reading, the peer closed its sending side.
    * @p held bytes are still held, and will be delivered, followed by
    * `on_read_eof`, when the protocol resumes; this is the early notice, so a
-   * protocol waiting on its own work can learn that the peer has gone. A
-   * reset while paused ends the connection instead (`on_end`). May be NULL.
+   * protocol waiting on its own work can learn that the peer has gone. If
+   * the protocol has closed its own sending side (gnio_conn_shutdown_write()),
+   * or closes it before resuming, both sides are closed and the connection
+   * ends (::GNIO_END_CLOSED) with the held bytes discarded: nothing could be
+   * answered. A reset while paused ends the connection instead (`on_end`).
+   * May be NULL.
    */
   void (*on_hangup)(GNIO_Conn * conn, void * ctx, size_t held);
   /** Every byte written has been taken by the transport. May be NULL. */
   void (*on_drain)(GNIO_Conn * conn, void * ctx);
   /**
    * The connection has ended, for @p reason; its buffers are released and
-   * its transport closed. The last callback. May be NULL.
+   * its transport closed. The last callback. Not called for a connection
+   * that was never started: closing or destroying one only releases it.
+   * May be NULL.
    */
   void (*on_end)(GNIO_Conn * conn, void * ctx, GNIO_EndReason reason);
   /**
@@ -242,10 +263,11 @@ GNIO_API GNIO_Result gnio_conn_create(const GNIO_Allocator * allocator,
 
 /**
  * @brief Destroy a connection, ending it first (::GNIO_END_LOCAL, with its
- *        `on_end`) if it has not ended.
+ *        `on_end` if it was started) if it has not ended.
  *
  * May be called from inside a callback; the connection is then freed when
- * the outermost call into it returns. NULL does nothing.
+ * the outermost call into it returns, and that call returns
+ * ::GNIO_ERR_CANCELLED. NULL does nothing.
  *
  * @param conn The connection.
  */
@@ -256,8 +278,11 @@ GNIO_API void gnio_conn_destroy(GNIO_Conn * conn);
  *        already holds is read.
  *
  * @param conn The connection.
- * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL, or a connection already
- *         started or ended.
+ * @return ::GNIO_OK;
+ *         ::GNIO_ERR_CANCELLED if the protocol destroyed the connection
+ *         during the call (it is freed; do not use @p conn again);
+ *         ::GNIO_ERR_INVALID for NULL, or a connection already started or
+ *         ended.
  */
 GNIO_API GNIO_Result gnio_conn_start(GNIO_Conn * conn);
 
@@ -267,8 +292,11 @@ GNIO_API GNIO_Result gnio_conn_start(GNIO_Conn * conn);
  *        full), calling the protocol back.
  *
  * @param conn The connection.
- * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL or a connection not started
- *         or already ended.
+ * @return ::GNIO_OK;
+ *         ::GNIO_ERR_CANCELLED if the protocol destroyed the connection
+ *         during the call (it is freed; do not use @p conn again);
+ *         ::GNIO_ERR_INVALID for NULL or a connection not started or already
+ *         ended.
  */
 GNIO_API GNIO_Result gnio_conn_readable(GNIO_Conn * conn);
 
@@ -293,6 +321,8 @@ GNIO_API GNIO_Result gnio_conn_writable(GNIO_Conn * conn);
  * @param len How many.
  * @return ::GNIO_OK; ::GNIO_ERR_LIMIT past the output bound;
  *         ::GNIO_ERR_OOM if the budget refused the buffer;
+ *         ::GNIO_ERR_CANCELLED if the protocol destroyed the connection
+ *         during the call (it is freed; do not use @p conn again);
  *         ::GNIO_ERR_INVALID for a NULL @p conn, NULL @p data with a nonzero
  *         @p len, or a connection not started, ended, or shut for writing.
  */
@@ -303,11 +333,18 @@ GNIO_API GNIO_Result gnio_conn_write(GNIO_Conn * conn, const uint8_t * data,
  * @brief Close the sending side once every queued byte has been sent: the
  *        half-close. Reading goes on until the peer closes too.
  *
- * Calling it again changes nothing.
+ * The connection ends cleanly (::GNIO_END_CLOSED) once both sides have
+ * closed: when the peer's end of stream has been delivered, or, if the
+ * protocol has paused reading, as soon as the peer's close has been seen
+ * (`on_hangup`), with any bytes still held discarded. Calling it again
+ * changes nothing.
  *
  * @param conn The connection.
- * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL or a connection not started
- *         or already ended.
+ * @return ::GNIO_OK;
+ *         ::GNIO_ERR_CANCELLED if the protocol destroyed the connection
+ *         during the call (it is freed; do not use @p conn again);
+ *         ::GNIO_ERR_INVALID for NULL or a connection not started or already
+ *         ended.
  */
 GNIO_API GNIO_Result gnio_conn_shutdown_write(GNIO_Conn * conn);
 
@@ -331,19 +368,22 @@ GNIO_API GNIO_Result gnio_conn_pause_read(GNIO_Conn * conn);
  *        then whatever the transport has.
  *
  * @param conn The connection.
- * @return ::GNIO_OK (also if not paused); ::GNIO_ERR_INVALID for NULL or an
- *         ended connection.
+ * @return ::GNIO_OK (also if not paused);
+ *         ::GNIO_ERR_CANCELLED if the protocol destroyed the connection
+ *         during the call (it is freed; do not use @p conn again);
+ *         ::GNIO_ERR_INVALID for NULL or an ended connection.
  */
 GNIO_API GNIO_Result gnio_conn_resume_read(GNIO_Conn * conn);
 
 /**
  * @brief End the connection now: queued output is discarded, the transport
- *        closed, and `on_end` called with @p reason.
+ *        closed, and `on_end` called with @p reason (if it was started).
  *
  * @param conn The connection.
  * @param reason Why; one of ::GNIO_EndReason other than ::GNIO_END_OPEN.
- * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL, an ended connection, or a
- *         reason out of range.
+ * @return ::GNIO_OK; ::GNIO_ERR_CANCELLED if `on_end` destroyed the
+ *         connection (it is freed); ::GNIO_ERR_INVALID for NULL, an ended
+ *         connection, or a reason out of range.
  */
 GNIO_API GNIO_Result gnio_conn_close(GNIO_Conn * conn, GNIO_EndReason reason);
 
@@ -351,9 +391,12 @@ GNIO_API GNIO_Result gnio_conn_close(GNIO_Conn * conn, GNIO_EndReason reason);
  * @brief Set the connection's deadline, an absolute time on the monotonic
  *        clock; ::GNIO_NEVER clears it.
  *
- * It fires once, at the first gnio_conn_tick() at or after that time. It is
- * never compared with the wall clock, so setting the system clock neither
- * fires nor delays it.
+ * It fires once, at the end of the first outermost call into the connection
+ * (gnio_conn_tick(), or any other call that moves bytes) at or after that
+ * time; gnio_conn_next_wakeup() tells the driver when to tick. It is never
+ * compared with the wall clock, so setting the system clock neither fires
+ * nor delays it. Set from `on_timeout` to a time already passed, it fires at
+ * the next call, not again within the same one.
  *
  * @param conn The connection.
  * @param at_ms When, in the clock's monotonic milliseconds.
@@ -378,8 +421,10 @@ GNIO_API uint64_t gnio_conn_deadline(const GNIO_Conn * conn);
  *
  * @param conn The connection.
  * @param rule The rule, copied; NULL clears it.
- * @return ::GNIO_OK; ::GNIO_ERR_INVALID for a NULL or ended @p conn, or a
- *         rule with neither a `window_ms` nor a `stall_ms`.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for a NULL or ended @p conn, a
+ *         rule with neither a `window_ms` nor a `stall_ms`, or one with a
+ *         `window_ms` and a `min_bytes` of 0 (which would wake the driver
+ *         every window to check nothing).
  */
 GNIO_API GNIO_Result gnio_conn_set_read_progress(GNIO_Conn * conn,
     const GNIO_Progress * rule);
@@ -404,13 +449,15 @@ GNIO_API GNIO_Result gnio_conn_set_write_progress(GNIO_Conn * conn,
  *
  * @param conn The connection; NULL gives ::GNIO_NEVER.
  * @return The time, or ::GNIO_NEVER when nothing is armed or the connection
- *         has ended. A driver waits until then (or until I/O) and ticks.
+ *         is not started or has ended. A driver waits until then (or until
+ *         I/O) and ticks.
  */
 GNIO_API uint64_t gnio_conn_next_wakeup(const GNIO_Conn * conn);
 
 /**
  * @brief The driver: time has passed. Fires every timer that is due, in the
- *        order deadline, read stall, read rate, write stall, write rate.
+ *        order deadline, read stall, read rate, write stall, write rate, each
+ *        at most once per call.
  *
  * @param conn The connection.
  * @return As gnio_conn_readable().

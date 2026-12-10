@@ -62,7 +62,9 @@ struct GNIO_Conn {
 
   // The read buffer. Not paused, a read lands here and goes straight to the
   // protocol; paused, reads accumulate here (the holding read) up to
-  // hold_cap. Allocated at the first read, so an idle connection holds none.
+  // hold_cap. Allocated at the first read, which gnio_conn_start() makes, so
+  // a started connection holds hold_cap bytes until it ends; one created and
+  // never started holds none.
   uint8_t * hold;
   size_t held;
 
@@ -87,6 +89,7 @@ struct GNIO_Conn {
   bool drain_due;    // bytes were queued since the last on_drain
 
   uint64_t deadline; // monotonic ms, or GNIO_NEVER
+  unsigned fired;    // timers fired in this outermost call (1 << GNIO_Timeout)
   Tracker rd;
   Tracker wr;
 
@@ -190,8 +193,14 @@ static void sync_trackers(GNIO_Conn * c) {
  * not is left due, for run_timers to fire, and the bytes are not counted.
  */
 static void tracker_bytes(Tracker * t, uint64_t now, uint64_t n) {
-  if (!t->running) {
+  if (!t->armed) {
     return;
+  }
+  if (!t->running) {
+    // The bytes are the transition: output was written and taken, or reading
+    // resumed and bytes came, within the call that made the rule active,
+    // before the end of that call would have started it.
+    tracker_start(t, now);
   }
   if (now > t->last_byte) {
     t->last_byte = now;
@@ -298,13 +307,24 @@ static void finalize(GNIO_Conn * c) {
   conn_free(c, c->out);
   c->out = NULL;
   c->out_alloc = 0;
-  if (c->h.on_end) {
+  // A connection never started has told the protocol nothing, so it is not
+  // told of the end either: destroying or closing it only releases it.
+  if (c->started && c->h.on_end) {
     c->h.on_end(c, c->ctx, c->reason);
   }
 }
 
+/*
+ * Both sides have closed their sending side: the connection is done. The
+ * peer's side counts as closed once its end of stream has been delivered, or
+ * - while the protocol has paused reading - once it has been seen: a protocol
+ * that has closed its own sending side can answer nothing, so the bytes still
+ * held (which on_hangup reported) are discarded rather than leaving the
+ * connection open until a deadline.
+ */
 static void check_finish(GNIO_Conn * c) {
-  if (!c->ended && c->read_eof && c->write_shut) {
+  if (!c->ended && c->write_shut
+      && (c->read_eof || (c->eof_pending && c->paused))) {
     end_conn(c, GNIO_END_CLOSED);
   }
 }
@@ -319,9 +339,16 @@ static void fire(GNIO_Conn * c, GNIO_Timeout which) {
   }
 }
 
+static bool fired_once(GNIO_Conn * c, GNIO_Timeout which) {
+  return (c->fired & (1u << which)) != 0;
+}
+
 /*
  * Fire the first timer that is due, if any. True if one fired, so the caller
  * moves bytes again (the protocol may have written or closed) and looks again.
+ * Each timer fires at most once in one outermost call: a protocol that re-arms
+ * it from on_timeout at or before now is told again at the next call (the
+ * driver's next tick), not again here, where it would never return.
  * Deadlines are on the monotonic clock only: the wall clock being set must
  * neither fire nor delay one.
  */
@@ -331,18 +358,23 @@ static bool run_timers(GNIO_Conn * c) {
   }
   uint64_t now = now_ms(c);
   uint64_t deadline_now = now;
-  if (c->deadline != GNIO_NEVER && deadline_now >= c->deadline) {
+  if (c->deadline != GNIO_NEVER && deadline_now >= c->deadline
+      && !fired_once(c, GNIO_TIMEOUT_DEADLINE)) {
     c->deadline = GNIO_NEVER;
+    c->fired |= 1u << GNIO_TIMEOUT_DEADLINE;
     fire(c, GNIO_TIMEOUT_DEADLINE);
     return true;
   }
   Tracker * ts[2] = {&c->rd, &c->wr};
   for (int i = 0; i < 2; i++) {
     int due = tracker_due(ts[i], now);
-    if (due) {
+    GNIO_Timeout which =
+        (GNIO_Timeout)(GNIO_TIMEOUT_READ_STALL + 2 * i + (due - 1));
+    if (due && !fired_once(c, which)) {
       ts[i]->armed = false;
       ts[i]->running = false;
-      fire(c, (GNIO_Timeout)(GNIO_TIMEOUT_READ_STALL + 2 * i + (due - 1)));
+      c->fired |= 1u << which;
+      fire(c, which);
       return true;
     }
   }
@@ -373,6 +405,10 @@ static bool flush(GNIO_Conn * c) {
     c->out_len -= n;
     if (c->out_len == 0) {
       c->out_start = 0;
+      // All taken: the write rule is suspended here, so that output written
+      // after this (by on_drain, in this same call, or later) starts a new
+      // window rather than continuing this one.
+      c->wr.running = false;
     }
     progressed = true;
   }
@@ -444,6 +480,7 @@ static bool read_once(GNIO_Conn * c) {
     if (c->paused && c->h.on_hangup) {
       c->h.on_hangup(c, c->ctx, c->held);
     }
+    check_finish(c);
     return true;
   case GNIO_IO_OK:
     // A count of zero, or more than was asked for: the transport is broken.
@@ -498,6 +535,9 @@ static void free_conn(GNIO_Conn * c) {
 }
 
 static void enter(GNIO_Conn * c) {
+  if (c->depth == 0) {
+    c->fired = 0;
+  }
   c->depth++;
 }
 
@@ -581,8 +621,7 @@ GNIO_Result gnio_conn_start(GNIO_Conn * c) {
   if (c->h.on_open) {
     c->h.on_open(c, c->ctx);
   }
-  leave(c);
-  return GNIO_OK;
+  return leave(c) ? GNIO_ERR_CANCELLED : GNIO_OK;
 }
 
 GNIO_Result gnio_conn_readable(GNIO_Conn * c) {
@@ -591,8 +630,7 @@ GNIO_Result gnio_conn_readable(GNIO_Conn * c) {
   }
   c->may_read = true;
   enter(c);
-  leave(c);
-  return GNIO_OK;
+  return leave(c) ? GNIO_ERR_CANCELLED : GNIO_OK;
 }
 
 GNIO_Result gnio_conn_writable(GNIO_Conn * c) {
@@ -601,8 +639,7 @@ GNIO_Result gnio_conn_writable(GNIO_Conn * c) {
   }
   c->may_write = true;
   enter(c);
-  leave(c);
-  return GNIO_OK;
+  return leave(c) ? GNIO_ERR_CANCELLED : GNIO_OK;
 }
 
 GNIO_Result gnio_conn_write(GNIO_Conn * c, const uint8_t * data, size_t len) {
@@ -648,8 +685,7 @@ GNIO_Result gnio_conn_write(GNIO_Conn * c, const uint8_t * data, size_t len) {
   c->out_len += len;
   c->drain_due = true;
   enter(c);
-  leave(c);
-  return GNIO_OK;
+  return leave(c) ? GNIO_ERR_CANCELLED : GNIO_OK;
 }
 
 GNIO_Result gnio_conn_shutdown_write(GNIO_Conn * c) {
@@ -658,8 +694,7 @@ GNIO_Result gnio_conn_shutdown_write(GNIO_Conn * c) {
   }
   c->shut_requested = true;
   enter(c);
-  leave(c);
-  return GNIO_OK;
+  return leave(c) ? GNIO_ERR_CANCELLED : GNIO_OK;
 }
 
 GNIO_Result gnio_conn_pause_read(GNIO_Conn * c) {
@@ -677,8 +712,7 @@ GNIO_Result gnio_conn_resume_read(GNIO_Conn * c) {
   }
   c->paused = false;
   enter(c);
-  leave(c);
-  return GNIO_OK;
+  return leave(c) ? GNIO_ERR_CANCELLED : GNIO_OK;
 }
 
 GNIO_Result gnio_conn_close(GNIO_Conn * c, GNIO_EndReason reason) {
@@ -687,8 +721,7 @@ GNIO_Result gnio_conn_close(GNIO_Conn * c, GNIO_EndReason reason) {
   }
   enter(c);
   end_conn(c, reason);
-  leave(c);
-  return GNIO_OK;
+  return leave(c) ? GNIO_ERR_CANCELLED : GNIO_OK;
 }
 
 GNIO_Result gnio_conn_set_deadline(GNIO_Conn * c, uint64_t at_ms) {
@@ -709,7 +742,10 @@ static GNIO_Result set_progress(GNIO_Conn * c, Tracker * t,
     memset(t, 0, sizeof *t);
     return GNIO_OK;
   }
-  if (rule->window_ms == 0 && rule->stall_ms == 0) {
+  // A rule must ask for something: a window with no minimum would wake the
+  // driver at the end of every window to check nothing.
+  if ((rule->window_ms == 0 && rule->stall_ms == 0)
+      || (rule->window_ms != 0 && rule->min_bytes == 0)) {
     return GNIO_ERR_INVALID;
   }
   uint64_t now = now_ms(c);
@@ -738,7 +774,9 @@ GNIO_Result gnio_conn_set_write_progress(GNIO_Conn * c,
 }
 
 uint64_t gnio_conn_next_wakeup(const GNIO_Conn * c) {
-  if (!c || c->ended) {
+  // Nothing fires before gnio_conn_start(), and gnio_conn_tick() refuses a
+  // connection not started, so there is nothing to wake for.
+  if (!c || !c->started || c->ended) {
     return GNIO_NEVER;
   }
   uint64_t wake = c->deadline;
@@ -758,8 +796,7 @@ GNIO_Result gnio_conn_tick(GNIO_Conn * c) {
     return GNIO_ERR_INVALID;
   }
   enter(c);
-  leave(c);
-  return GNIO_OK;
+  return leave(c) ? GNIO_ERR_CANCELLED : GNIO_OK;
 }
 
 uint64_t gnio_conn_now_ms(const GNIO_Conn * c) {
