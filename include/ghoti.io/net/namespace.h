@@ -127,6 +127,18 @@
 #define gnio_virtual_clock_destroy GHOTIIO_NET(gnio_virtual_clock_destroy)
 #define gnio_virtual_clock_set_unix GHOTIIO_NET(gnio_virtual_clock_set_unix)
 
+/* Internal names: hidden from the shared library, renamed all the same. */
+#define GNIO_CapNode GHOTIIO_NET(GNIO_CapNode)
+#define GNIO_CapTable GHOTIIO_NET(GNIO_CapTable)
+#define GNIO_ClientKey GHOTIIO_NET(GNIO_ClientKey)
+#define gnio_cap_table_clear GHOTIIO_NET(gnio_cap_table_clear)
+#define gnio_cap_table_count GHOTIIO_NET(gnio_cap_table_count)
+#define gnio_cap_table_give GHOTIIO_NET(gnio_cap_table_give)
+#define gnio_cap_table_init GHOTIIO_NET(gnio_cap_table_init)
+#define gnio_cap_table_take GHOTIIO_NET(gnio_cap_table_take)
+#define gnio_cap_table_valid GHOTIIO_NET(gnio_cap_table_valid)
+#define gnio_client_key GHOTIIO_NET(gnio_client_key)
+
 /// @endcond
 
 #endif // GHOTI_IO_GNIO_NAMESPACE_H

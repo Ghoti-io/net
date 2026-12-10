@@ -349,6 +349,28 @@ plant fin-ahead-of-unsent src/conn/conn.c testStaged \
     return progressed;
   }'
 
+# An IPv4-mapped IPv6 address keyed apart from its IPv4 address: one client
+# reaching a dual-stack listener both ways gets the per-address cap twice.
+plant mapped-keyed-separately src/caps/caps.c testCaps \
+  'ClientKey.AnIPv4MappedAddressIsKeyedAsItsIPv4Address' \
+  '    if (ipv4_mapped(a->bytes)) {' \
+  '    if (false && ipv4_mapped(a->bytes)) {'
+
+# IPv6 keyed per address: one subscriber's /64 holds 2^64 addresses, each
+# its own client, and the per-address cap bounds nothing.
+plant ipv6-keyed-per-address src/caps/caps.c testCaps \
+  'ClientKey.IPv6IsKeyedPerSlash64' \
+  '      memcpy(out->b + 1, a->bytes, 8); // the /64' \
+  '      memcpy(out->b + 1, a->bytes, 16);'
+
+# The table's split forgets to raise a level: the tree still answers, but
+# its depth is no longer bounded, and chosen keys make every lookup linear.
+plant cap-table-unbalanced src/caps/caps.c testCaps \
+  'CapTable.StaysBalancedAndExactUnderManyKeys' \
+  '    r->left = n;
+    r->level++;' \
+  '    r->left = n;'
+
 # The fuzz harness's invariants, each seen to fail on the committed corpus.
 plant fuzz-output-bound src/conn/conn.c fuzz-replay 'output bound' \
   '  if (len > c->out_max - c->out_len) {' \

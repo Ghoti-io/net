@@ -526,6 +526,38 @@ length (the bytes after it are the connection's own), a refusal, or "not yet".
   that is what is checked. The headers it wrote, with and without a checksum
   and a unique ID, are unit tests and seeds of the fuzz corpus.
 
+## Caps on connections
+
+A listener counts every connection it accepts against a total
+(`max_connections`) and against its client: one client must not hold the
+server's connections. Who the client is takes a decision.
+
+- **An IPv4-mapped IPv6 address is its IPv4 address.** A dual-stack listener
+  sees an IPv4 client as `::ffff:a.b.c.d` (RFC 4291, section 2.5.5.2); keyed
+  apart, one client reaching the server both ways would get the cap twice.
+- **IPv6 is keyed per /64.** One subscriber is usually given a /64 or
+  more, and can choose any of its 2^64 addresses for each connection; keyed
+  per address, the cap would bound nothing. A zone is not part of a key.
+  A shorter prefix would lump unrelated subscribers of one provider
+  together, which is why the cap's default (256) leaves room for a
+  population behind one key.
+- **The key of a proxied connection** is the client the PROXY header names,
+  on a listener that takes the header; a listed proxy whose clients are named
+  only inside the protocol (a forwarding HTTP proxy) is keyed by its own
+  address, under `max_connections_per_proxy`. (Both are the listener's,
+  below.)
+
+The counts live in a balanced search tree (an AA tree) keyed by the 17-byte
+key (a family byte and the address, or the /64, in 16), with one node per
+key that has a connection, so it holds at most one node per open connection
+and frees a node when its count returns to zero. A tree rather than a hash
+table, because the keys are chosen by clients: a hash table stays fast only
+under a secret hash key, which needs an entropy source this library would
+have to reach the operating system for, while a tree's O(log n) holds for
+any keys. A cap of 0 refuses every connection; a cap lowered while
+connections are open refuses new ones until the count is below it and closes
+none (see the listener).
+
 ## The test seam
 
 `GNIO_Script` (`script.h`) is a transport whose far side is a script of the
@@ -682,6 +714,9 @@ rules out:
 | `script-joins-cuts` | the scripted peer's read joins two cuts | `Script.EachCutIsReadAlone` |
 | `script-ticks-only-at-the-end` | the scripted clock fires timers only at the end of an advance | `Deadline.FiresAtItsTimeAndNotBefore` |
 | `script-reads-past-a-reset` | the scripted peer delivers bytes sent before a reset | `Script.AResetLosesTheBytesNotYetRead` |
+| `mapped-keyed-separately` | an IPv4-mapped IPv6 address is keyed apart from its IPv4 address | `ClientKey.AnIPv4MappedAddressIsKeyedAsItsIPv4Address` |
+| `ipv6-keyed-per-address` | IPv6 is keyed per address instead of per /64 | `ClientKey.IPv6IsKeyedPerSlash64` |
+| `cap-table-unbalanced` | the count tree's split does not raise a level, so its depth is unbounded | `CapTable.StaysBalancedAndExactUnderManyKeys` |
 | `fuzz-output-bound` | as `write-past-output-bound` | `fuzz_net_stream`: output bound |
 | `fuzz-write-after-end` | a write after the end is accepted | `fuzz_net_stream`: use after close |
 | `fuzz-callback-after-end` | the end is reported again by a later call | `fuzz_net_stream`: use after close |
