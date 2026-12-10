@@ -381,6 +381,7 @@ struct Fixture {
   std::string staged_reply;      // on_data answers this and closes in stages
   std::string destroy_on;        // on_data destroys the connection on this
   std::atomic<int> stopped_calls{0}; // on_stopped calls
+  std::chrono::steady_clock::time_point stopped_at; // the last (m)
   uint64_t staged_linger_ms = 5000; // ...with this time bound
 
   Fixture() = default;
@@ -408,6 +409,7 @@ struct Fixture {
         std::lock_guard<std::mutex> lk(f->m);
         f->stopped = true;
         f->stopped_calls++;
+        f->stopped_at = std::chrono::steady_clock::now();
       }
       f->cv.notify_all();
     };
@@ -2317,6 +2319,13 @@ TEST(ServerStop, EveryLoopEndsItsConnectionsAndTheStopIsReportedOnce) {
   EXPECT_TRUE(f.wait([&] { return f.stopped; }, 3000ms));
   std::this_thread::sleep_for(100ms);
   EXPECT_EQ(f.stopped_calls.load(), 1);
+  {
+    // Reported after the last connection ended, not by the first loop done.
+    std::lock_guard<std::mutex> lk(f.m);
+    for (size_t i = 0; i < 3; i++) {
+      EXPECT_LE(f.peers[i]->ended_at, f.stopped_at) << i;
+    }
+  }
   EXPECT_EQ(stats_of(f.s).connections, 0u);
 }
 
