@@ -50,6 +50,11 @@
 #include <stddef.h>
 #include <string.h>
 
+#ifdef __linux__
+#include <linux/sockios.h>
+#include <sys/ioctl.h>
+#endif
+
 #define RX_MIN 128 // a whole version 1 PROXY header (107) fits
 
 typedef enum {
@@ -334,6 +339,23 @@ static size_t t_unsent(void * ctx) {
   return gcu_loop_op_is_pending(&link->write_op) ? link->tx_len : 0;
 }
 
+#ifdef __linux__
+/*
+ * What the peer has not acknowledged: on Linux a TCP socket's send queue
+ * holds every byte (and the FIN) until it is acknowledged, and SIOCOUTQ
+ * reports its length. Other platforms give the transport no `unacked`, and a
+ * staged close's time bound runs from the FIN there.
+ */
+static size_t t_unacked(void * ctx) {
+  GNIO_Link * link = ctx;
+  int n = 0;
+  if (ioctl((int)gcu_socket_native(link->sock), SIOCOUTQ, &n) != 0 || n < 0) {
+    return 0; // cannot tell: the bound starts now
+  }
+  return (size_t)n;
+}
+#endif
+
 static void t_close(void * ctx, bool abortive) {
   link_close(ctx, abortive);
 }
@@ -431,6 +453,9 @@ static void begin_protocol(GNIO_Link * link) {
   t.shutdown_write = t_shutdown_write;
   t.close = t_close;
   t.unsent = t_unsent;
+#ifdef __linux__
+  t.unacked = t_unacked;
+#endif
   GNIO_Limits limits;
   gnio_limits_default(&limits);
   limits.hold_bytes = link->hold_bytes;

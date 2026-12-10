@@ -169,6 +169,40 @@ GNIO_API GNIO_Result gnio_script_advance(GNIO_Script * script, uint64_t ms);
 GNIO_API GNIO_Result gnio_script_peer_read(GNIO_Script * script, size_t bytes);
 
 /**
+ * @brief Make the transport report what the peer has not acknowledged.
+ *
+ * Without this call the scripted transport cannot tell (its `unacked` is
+ * NULL), as a transport on a platform that does not report it. After it,
+ * every byte the connection writes, and its FIN, count as unacknowledged
+ * until a gnio_script_ack() takes them off. Call it before running.
+ *
+ * @param script The script.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL.
+ */
+GNIO_API GNIO_Result gnio_script_track_acks(GNIO_Script * script);
+
+/**
+ * @brief Append "the peer acknowledges up to @p bytes more of what it was
+ *        sent" (the FIN counting as one), for a script that tracks
+ *        acknowledgments (gnio_script_track_acks()).
+ *
+ * @param script The script.
+ * @param bytes How many; ::GNIO_SCRIPT_UNLIMITED for everything sent so far.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID; ::GNIO_ERR_OOM.
+ */
+GNIO_API GNIO_Result gnio_script_ack(GNIO_Script * script, size_t bytes);
+
+/**
+ * @brief How many bytes (the FIN counting as one) the connection has passed
+ *        to a script that tracks acknowledgments and the peer has not yet
+ *        acknowledged.
+ *
+ * @param script The script.
+ * @return The count; 0 for NULL.
+ */
+GNIO_API size_t gnio_script_unacked(const GNIO_Script * script);
+
+/**
  * @brief Append "the peer closes its sending side", after the bytes it has
  *        sent before.
  *

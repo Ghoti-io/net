@@ -38,12 +38,13 @@ typedef enum {
   ACT_READ_ERROR,
   ACT_WRITE_ERROR,
   ACT_CALL,
+  ACT_ACK,
 } ActKind;
 
 typedef struct {
   ActKind kind;
   uint8_t * data;   // ACT_SEND: the cut, owned
-  size_t len;       // ACT_SEND: its length; ACT_PEER_READ: the bytes
+  size_t len;       // ACT_SEND: its length; ACT_PEER_READ, ACT_ACK: the bytes
   uint64_t ms;      // ACT_ADVANCE
   GNIO_ScriptCall fn;
   void * ctx;
@@ -69,6 +70,7 @@ struct GNIO_Script {
   bool read_error;  // reading fails once the bytes sent before are read
   bool write_error; // writing fails from now on
   size_t window;    // bytes the peer will take before blocking
+  size_t unacked;   // bytes (and the FIN) passed on, not yet acknowledged
 
   // What has been built, so that a script that makes no sense is refused
   // when it is written rather than run: no byte follows the end of the
@@ -161,6 +163,7 @@ static GNIO_IoStatus script_write(void * ctx, const uint8_t * data, size_t len,
   }
   memcpy(s->received + s->received_len, data, n);
   s->received_len += n;
+  s->unacked += n;
   if (s->window != GNIO_SCRIPT_UNLIMITED) {
     s->window -= n;
   }
@@ -177,8 +180,15 @@ static GNIO_IoStatus script_shutdown_write(void * ctx) {
     return GNIO_IO_ERROR;
   }
   s->saw_fin = true;
+  s->unacked++; // the FIN takes a place in the stream, and is acknowledged
   return GNIO_IO_OK;
 }
+
+static size_t script_unacked(void * ctx) {
+  const GNIO_Script * s = ctx;
+  return s->unacked;
+}
+
 
 static void script_close(void * ctx, bool abortive) {
   GNIO_Script * s = ctx;
@@ -316,6 +326,31 @@ GNIO_Result gnio_script_peer_read(GNIO_Script * s, size_t bytes) {
   a->len = bytes;
   s->count++;
   return GNIO_OK;
+}
+
+GNIO_Result gnio_script_track_acks(GNIO_Script * s) {
+  if (!s) {
+    return GNIO_ERR_INVALID;
+  }
+  s->iface.unacked = script_unacked;
+  return GNIO_OK;
+}
+
+GNIO_Result gnio_script_ack(GNIO_Script * s, size_t bytes) {
+  if (!s) {
+    return GNIO_ERR_INVALID;
+  }
+  Action * a = append(s, ACT_ACK);
+  if (!a) {
+    return GNIO_ERR_OOM;
+  }
+  a->len = bytes;
+  s->count++;
+  return GNIO_OK;
+}
+
+size_t gnio_script_unacked(const GNIO_Script * s) {
+  return s ? s->unacked : 0;
 }
 
 GNIO_Result gnio_script_fin(GNIO_Script * s) {
@@ -481,6 +516,10 @@ static void run_due(GNIO_Script * s, GNIO_Conn * conn, uint64_t now) {
       break;
     case ACT_CALL:
       a->fn(a->ctx);
+      break;
+    case ACT_ACK:
+      // Nothing tells the connection: it asks the transport.
+      s->unacked = a->len >= s->unacked ? 0 : s->unacked - a->len;
       break;
     }
   }

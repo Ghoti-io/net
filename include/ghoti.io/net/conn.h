@@ -113,6 +113,15 @@ typedef struct GNIO_Transport {
    * does.
    */
   size_t (*unsent)(void * ctx);
+  /**
+   * Bytes (and the FIN) the transport has passed on that the peer has not
+   * yet acknowledged; 0 once it has acknowledged all of them, and 0 when
+   * the transport cannot tell. A staged close starts its time bound when
+   * this is 0 after the FIN (see gnio_conn_close_staged()); nothing reports
+   * the change, so the connection asks again every few milliseconds while
+   * it waits. NULL means the transport cannot tell.
+   */
+  size_t (*unacked)(void * ctx);
 } GNIO_Transport;
 
 /**
@@ -141,7 +150,7 @@ typedef enum {
   /**
    * A staged close (gnio_conn_close_staged()) reached its time bound before
    * the peer closed: the connection was closed as an orderly one, its FIN
-   * long sent.
+   * sent (and, where the transport can tell, acknowledged).
    */
   GNIO_END_LINGER_TIMEOUT,
   /**
@@ -412,19 +421,36 @@ GNIO_API GNIO_Result gnio_conn_shutdown_write(GNIO_Conn * conn);
  * output is sent, then the FIN. The connection then ends at the first of:
  *
  * - the peer closes its side: ::GNIO_END_CLOSED, an orderly close;
- * - @p linger_ms pass after the FIN went out: ::GNIO_END_LINGER_TIMEOUT, an
- *   orderly close (the stream the peer was given is complete);
+ * - @p linger_ms pass after the peer acknowledged everything sent, the FIN
+ *   included, or after the FIN went out without that acknowledgment:
+ *   ::GNIO_END_LINGER_TIMEOUT, an orderly close (the stream the peer was
+ *   given is complete);
  * - more than @p linger_bytes are discarded: ::GNIO_END_LINGER_LIMIT, an
  *   abortive close (bytes the peer sent are left unread).
+ *
+ * The time bound starts when the peer has the whole stream: what it sent is
+ * read on for @p linger_ms from the moment its acknowledgment of the last
+ * byte and the FIN arrives, so that a long answer still crossing a slow path
+ * does not use up the time the peer has to read it. The wait for that
+ * acknowledgment is bounded by @p linger_ms too, counted from the FIN, so a
+ * staged close never reads on for more than twice @p linger_ms after its
+ * FIN. Where the transport cannot tell what the peer has acknowledged
+ * (`unacked` NULL, or 0), the time bound runs from the FIN. The socket
+ * transport the server gives its connections tells on Linux (the socket's
+ * unacknowledged send queue, `SIOCOUTQ`); on every other platform it cannot
+ * tell, and the time bound runs from the FIN.
  *
  * The bounds are the protocol's own: how long and how much to wait depends
  * on what the protocol expects the peer to send, so this library has no
  * default for either. Until the FIN goes out the protocol's deadline and
- * write rule still apply, and bound the sending of what was queued.
+ * write rule still apply, and bound the sending of what was queued. From
+ * the FIN on, the protocol has closed: neither its deadline nor its read or
+ * write rule calls `on_timeout` again, and only these bounds apply.
  *
  * @param conn The connection.
- * @param linger_ms How long to read after the FIN went out; 0 closes as soon
- *        as it has.
+ * @param linger_ms How long to read after the peer acknowledged the FIN
+ *        (or after the FIN, where that cannot be told); 0 closes as soon as
+ *        it has.
  * @param linger_bytes How many bytes to discard, counted from this call,
  *        before giving up on the peer.
  * @return ::GNIO_OK;
@@ -433,7 +459,9 @@ GNIO_API GNIO_Result gnio_conn_shutdown_write(GNIO_Conn * conn);
  *         ::GNIO_ERR_INVALID for NULL, a connection not started or ended,
  *         or a second staged close. One already shut for writing
  *         (gnio_conn_shutdown_write()) may still be closed in stages: its
- *         time bound runs from its FIN.
+ *         FIN is already out, so its bounds run from the call (the time
+ *         bound from the call, or from the acknowledgment if the peer has
+ *         not yet acknowledged everything).
  */
 GNIO_API GNIO_Result gnio_conn_close_staged(GNIO_Conn * conn,
     uint64_t linger_ms, uint64_t linger_bytes);

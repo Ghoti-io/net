@@ -330,6 +330,10 @@ struct Peer {
   std::atomic<bool> ended{false};
   std::atomic<bool> told_stop{false};
   bool info_from_conn = false; // gnio_conn_info() gave what on_accept was told
+  // When the staged close was asked for and when the connection ended
+  // (Fixture::m).
+  std::chrono::steady_clock::time_point staged_at;
+  std::chrono::steady_clock::time_point ended_at;
 };
 
 struct Fixture {
@@ -345,6 +349,7 @@ struct Fixture {
   bool close_on_stop = false;    // on_stop closes the connection
   uint64_t deadline_ms = 0;      // on_open sets a deadline this far ahead
   std::string staged_reply;      // on_data answers this and closes in stages
+  uint64_t staged_linger_ms = 5000; // ...with this time bound
 
   Fixture() = default;
   Fixture(const Fixture &) = delete;
@@ -471,9 +476,14 @@ struct Fixture {
       Peer * p = static_cast<Peer *>(ctx);
       if (!p->f->staged_reply.empty()) {
         const std::string & r = p->f->staged_reply;
-        (void)gnio_conn_write(c, reinterpret_cast<const uint8_t *>(r.data()),
-            r.size());
-        (void)gnio_conn_close_staged(c, 5000, 1 << 20);
+        EXPECT_EQ(gnio_conn_write(c,
+                      reinterpret_cast<const uint8_t *>(r.data()), r.size()),
+            GNIO_OK);
+        {
+          std::lock_guard<std::mutex> lk(p->f->m);
+          p->staged_at = std::chrono::steady_clock::now();
+        }
+        (void)gnio_conn_close_staged(c, p->f->staged_linger_ms, 1 << 20);
         return;
       }
       (void)gnio_conn_write(c, d, n);
@@ -486,6 +496,7 @@ struct Fixture {
       {
         std::lock_guard<std::mutex> lk(p->f->m);
         p->end = why;
+        p->ended_at = std::chrono::steady_clock::now();
         p->ended = true;
       }
       p->f->cv.notify_all();
@@ -1150,6 +1161,86 @@ TEST(ServerStaged, TheAnswerAndTheEndArriveInOrder) {
   c.shut_write();
   ASSERT_TRUE(f.wait_ended(0));
   EXPECT_EQ(f.peer(0)->end, GNIO_END_CLOSED);
+}
+
+// The FIN follows every byte of an answer far larger than the socket's
+// buffers, the last part of it still being written by the loop (the socket
+// took only some of it) when the connection has nothing more queued.
+TEST(ServerStagedClose, TheFinFollowsALargeWriteStillInFlight) {
+  GNIO_ServerConfig cfg;
+  gnio_server_config_default(&cfg);
+  cfg.limits.max_output_bytes = 64u << 20;
+  // The socket transport hands the loop at most this much at a time: larger
+  // than any socket buffer, every write is left partly to the loop.
+  cfg.limits.hold_bytes = 8u << 20;
+  Fixture f;
+  f.make(&cfg);
+  f.add_loop();
+  const size_t size = 32u << 20; // past any default socket buffers
+  f.staged_reply.assign(size, 'a');
+  for (size_t i = 0; i < size; i += 4096) {
+    f.staged_reply[i] = static_cast<char>('a' + (i / 4096) % 26);
+  }
+  GCU_Socket_Address a = f.listen();
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  ASSERT_TRUE(c.send_text("go"));
+  std::this_thread::sleep_for(300ms); // the buffers fill, the loop waits
+  std::string got;
+  EXPECT_EQ(c.read_exactly(got, size, 20000), Got::DATA);
+  EXPECT_EQ(got.size(), size);
+  EXPECT_TRUE(got == f.staged_reply) << "the answer arrived changed";
+  std::string rest;
+  EXPECT_EQ(c.read_to_end(rest), Got::END);
+  EXPECT_EQ(rest, "");
+  c.shut_write();
+  ASSERT_TRUE(f.wait_ended(0));
+  EXPECT_EQ(f.peer(0)->end, GNIO_END_CLOSED);
+}
+
+// On Linux the socket transport tells what the peer has acknowledged, and
+// a staged close's time bound runs from the acknowledgment: a client that
+// reads its answer only after a second (its small receive window holding
+// the rest unacknowledged) still has the whole time bound after that.
+TEST(ServerStagedClose, TheTimeBoundWaitsForThePeersAcknowledgment) {
+#ifndef __linux__
+  // TODO(windows): the socket transport reports nothing acknowledged on
+  // this platform (as on every one but Linux), and the time bound runs from
+  // the FIN, which the scripted tests cover.
+  GTEST_SKIP() << "the socket transport tells what is acknowledged on Linux "
+                  "only";
+#else
+  Fixture f;
+  f.make();
+  f.add_loop();
+  f.staged_reply.assign(8192, 'z'); // fits the server's send buffer at once
+  f.staged_linger_ms = 1500;
+  GCU_Socket_Address a = f.listen();
+  Client c;
+  ASSERT_TRUE(c.open(AF_INET));
+  int small = 2048;
+  ASSERT_EQ(setsockopt(c.fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof small), 0);
+  ASSERT_TRUE(c.connect_to(a));
+  ASSERT_TRUE(c.send_text("go"));
+  std::this_thread::sleep_for(1000ms); // unread: the rest stays unacknowledged
+  std::string got;
+  EXPECT_EQ(c.read_exactly(got, 8192), Got::DATA);
+  std::string rest;
+  EXPECT_EQ(c.read_to_end(rest), Got::END);
+  ASSERT_TRUE(f.wait_ended(0, 6000ms));
+  Peer * p = f.peer(0);
+  std::chrono::milliseconds lasted;
+  {
+    std::lock_guard<std::mutex> lk(f.m);
+    lasted = std::chrono::duration_cast<std::chrono::milliseconds>(
+        p->ended_at - p->staged_at);
+  }
+  EXPECT_EQ(p->end, GNIO_END_LINGER_TIMEOUT);
+  // From the FIN it would end at 1500 ms; from the acknowledgment, near
+  // 2500 ms; never past twice the bound after the FIN.
+  EXPECT_GE(lasted.count(), 2000) << "the time bound ran from the FIN";
+  EXPECT_LE(lasted.count(), 4500);
+#endif
 }
 
 /* ---- Stop and destroy ------------------------------------------------------------ */

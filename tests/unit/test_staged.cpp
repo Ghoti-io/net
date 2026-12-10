@@ -60,9 +60,10 @@ TEST(StagedClose, SendsTheQueuedOutputThenTheFinAndDiscardsWhatFollows) {
   EXPECT_FALSE(gnio_script_closed_abortively(n.script));
 }
 
-// The time bound runs from the FIN, not from the call: a peer slow to take
-// the answer is not cut short by time it spent reading it (the protocol's own
-// write rule and deadline bound that).
+// The time bound runs from the FIN, not from the call, where the transport
+// cannot tell what the peer has acknowledged (the scripted one, by
+// default): a peer slow to take the answer is not cut short by time it spent
+// reading it (the protocol's own write rule and deadline bound that).
 TEST(StagedClose, TheTimeBoundRunsFromTheFin) {
   Recorder r;
   Net n(0); // the peer reads only when told
@@ -88,6 +89,103 @@ TEST(StagedClose, TheTimeBoundRunsFromTheFin) {
   EXPECT_TRUE(gnio_script_peer_saw_fin(n.script));
   // The peer was given a complete stream; nothing it sent was left unread.
   EXPECT_FALSE(gnio_script_closed_abortively(n.script));
+}
+
+// Where the transport can tell what the peer has acknowledged, the time
+// bound runs from the acknowledgment of the last byte and the FIN, not from
+// the FIN: an answer still crossing to the peer does not use up the time it
+// has to read it. The acknowledgment is noticed within one poll (10 ms).
+TEST(StagedClose, TheTimeBoundRunsFromThePeersAcknowledgment) {
+  Recorder r;
+  Net n;
+  ASSERT_EQ(gnio_script_track_acks(n.script), GNIO_OK);
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_write(n.conn, u8("answer"), 6), GNIO_OK);
+  ASSERT_EQ(gnio_conn_close_staged(n.conn, 1000, 65536), GNIO_OK);
+  EXPECT_TRUE(gnio_script_peer_saw_fin(n.script));
+  EXPECT_EQ(gnio_script_unacked(n.script), 7u) << "six bytes and the FIN";
+  ASSERT_EQ(gnio_script_advance(n.script, 600), GNIO_OK);
+  ASSERT_EQ(gnio_script_ack(n.script, GNIO_SCRIPT_UNLIMITED), GNIO_OK);
+  // Past the FIN's time bound, within the acknowledgment's.
+  ASSERT_EQ(gnio_script_advance(n.script, 999), GNIO_OK);
+  Probe from_ack{&n, &r};
+  ASSERT_EQ(gnio_script_call(n.script, Probe::check, &from_ack), GNIO_OK);
+  ASSERT_EQ(gnio_script_advance(n.script, 11), GNIO_OK);
+  Probe after{&n, &r};
+  ASSERT_EQ(gnio_script_call(n.script, Probe::check, &after), GNIO_OK);
+  n.run();
+  EXPECT_FALSE(from_ack.ended_then) << "ended 1599 ms after the FIN, within"
+                                       " the bound from the acknowledgment";
+  EXPECT_TRUE(after.ended_then) << "still open past the acknowledgment's bound";
+  EXPECT_EQ(r.end_reason, GNIO_END_LINGER_TIMEOUT);
+  EXPECT_FALSE(gnio_script_closed_abortively(n.script));
+}
+
+// The wait for an acknowledgment that never comes is bounded too, by the
+// same time from the FIN.
+TEST(StagedClose, TheWaitForTheAcknowledgmentIsBounded) {
+  Recorder r;
+  Net n;
+  ASSERT_EQ(gnio_script_track_acks(n.script), GNIO_OK);
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_write(n.conn, u8("answer"), 6), GNIO_OK);
+  ASSERT_EQ(gnio_conn_close_staged(n.conn, 1000, 65536), GNIO_OK);
+  ASSERT_EQ(gnio_script_advance(n.script, 999), GNIO_OK);
+  Probe almost{&n, &r};
+  ASSERT_EQ(gnio_script_call(n.script, Probe::check, &almost), GNIO_OK);
+  ASSERT_EQ(gnio_script_advance(n.script, 1), GNIO_OK);
+  Probe at{&n, &r};
+  ASSERT_EQ(gnio_script_call(n.script, Probe::check, &at), GNIO_OK);
+  n.run();
+  EXPECT_FALSE(almost.ended_then);
+  EXPECT_TRUE(at.ended_then) << "an acknowledgment never sent held it open";
+  EXPECT_EQ(r.end_reason, GNIO_END_LINGER_TIMEOUT);
+  EXPECT_EQ(gnio_script_unacked(n.script), 7u);
+}
+
+// An acknowledgment that arrives before the FIN leaves nothing to wait for.
+TEST(StagedClose, NothingLeftToAcknowledgeStartsTheTimeAtTheFin) {
+  Recorder r;
+  Net n;
+  ASSERT_EQ(gnio_script_track_acks(n.script), GNIO_OK);
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_shutdown_write(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_script_ack(n.script, GNIO_SCRIPT_UNLIMITED), GNIO_OK);
+  n.run();
+  uint64_t called = n.now();
+  ASSERT_EQ(gnio_conn_close_staged(n.conn, 500, 100), GNIO_OK);
+  EXPECT_EQ(gnio_conn_next_wakeup(n.conn), called + 500);
+}
+
+// From the FIN on the protocol has closed: its deadline passing calls no
+// on_timeout, and the staged close's own bound ends the connection.
+TEST(StagedClose, NoTimeoutReachesTheProtocolAfterTheFin) {
+  Recorder r;
+  Net n;
+  GNIO_ConnHandler h = Recorder::handler();
+  h.on_timeout = [](GNIO_Conn *, void * ctx, GNIO_Timeout which) {
+    Recorder::self(ctx)->note("timeout:" + std::to_string(int(which)));
+  };
+  ASSERT_EQ(n.open(h, &r), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_set_deadline(n.conn, n.now() + 300), GNIO_OK);
+  ASSERT_EQ(gnio_conn_close_staged(n.conn, 1000, 65536), GNIO_OK);
+  EXPECT_TRUE(gnio_script_peer_saw_fin(n.script));
+  EXPECT_EQ(gnio_conn_next_wakeup(n.conn), n.now() + 1000)
+      << "the closed protocol's deadline still wakes the connection";
+  // Bytes from the peer after the deadline wake the connection while the
+  // staged close still reads.
+  ASSERT_EQ(gnio_script_advance(n.script, 500), GNIO_OK);
+  n.send("late");
+  ASSERT_EQ(gnio_script_advance(n.script, 1500), GNIO_OK);
+  n.run();
+  for (const std::string & e : r.events) {
+    EXPECT_NE(e.rfind("timeout:", 0), 0u) << "told " << e << " after its FIN";
+  }
+  EXPECT_EQ(r.end_reason, GNIO_END_LINGER_TIMEOUT);
 }
 
 TEST(StagedClose, ATimeBoundOfZeroClosesOnceTheFinIsOut) {

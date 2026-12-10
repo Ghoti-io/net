@@ -442,7 +442,7 @@ struct Liar {
 TEST(Conn, ATransportThatOverstatesARead) {
   bool closed = false;
   GNIO_Transport t{&closed, Liar::read, Liar::write, Liar::shut, Liar::close,
-      nullptr};
+      nullptr, nullptr};
   GNIO_VirtualClock * vc = nullptr;
   ASSERT_EQ(gnio_virtual_clock_create(nullptr, 0, 0, &vc), GNIO_OK);
   Recorder r;

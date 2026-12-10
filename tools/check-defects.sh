@@ -351,9 +351,26 @@ plant script-reads-past-a-reset src/script/script.c testScript \
 plant staged-close-time-from-the-call src/conn/conn.c testStaged \
   'StagedClose.TheTimeBoundRunsFromTheFin' \
   '  c->linger_until = GNIO_NEVER;
-  c->shut_requested = true;' \
+  c->ack_waiting = false;' \
   '  c->linger_until = sat_add(now_ms(c), linger_ms);
-  c->shut_requested = true;'
+  c->ack_waiting = false;'
+
+# The staged close's time bound starts at the FIN even where the transport
+# tells that the peer has not acknowledged it: an answer still crossing to
+# the peer uses up the time it has to read it.
+plant staged-close-time-from-the-fin src/conn/conn.c testStaged \
+  'StagedClose.TheTimeBoundRunsFromThePeersAcknowledgment' \
+  '  c->ack_waiting = unacked(c) != 0;' \
+  '  c->ack_waiting = false && unacked(c) != 0;'
+
+# After a staged close's FIN, the protocol's deadline still calls its
+# on_timeout, though it has closed.
+plant staged-close-timeout-after-fin src/conn/conn.c testStaged \
+  'StagedClose.NoTimeoutReachesTheProtocolAfterTheFin' \
+  '  if (protocol_closed(c)) {
+    return false;
+  }' \
+  ''
 
 # Output the transport has taken but not passed on counted as sent: the FIN
 # can overtake the last bytes, and a peer reads a truncated stream as whole.
@@ -515,6 +532,25 @@ plant emfile-spins src/server/server.c testServer \
     backoff(l, e);' \
   '  case ACCEPT_BACKOFF:
     arm_accept(l);'
+
+# The socket transport counts a write the loop has not finished as passed
+# on: the FIN can overtake the last part of a large answer.
+plant socket-fin-ahead-of-write src/server/link.c testServer \
+  'ServerStagedClose.TheFinFollowsALargeWriteStillInFlight' \
+  '  return gcu_loop_op_is_pending(&link->write_op) ? link->tx_len : 0;' \
+  '  (void)link;
+  return 0;'
+
+# The socket transport reports everything acknowledged: a staged close's
+# time bound runs from the FIN while the client has not read its answer.
+plant socket-unacked-unreported src/server/link.c testServer \
+  'ServerStagedClose.TheTimeBoundWaitsForThePeersAcknowledgment' \
+  '  return (size_t)n;
+}
+#endif' \
+  '  return 0;
+}
+#endif'
 
 # A prefix's bits past its last whole byte are not compared, so a source
 # sharing a /9's first byte but not its ninth bit is taken as listed. Only

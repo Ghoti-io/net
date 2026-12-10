@@ -93,12 +93,16 @@ struct GNIO_Conn {
 
   // The staged close (gnio_conn_close_staged): every byte read from the
   // call on is discarded, counted in linger_seen; the time bound starts
-  // when the FIN goes out.
+  // once the FIN is out and the peer has acknowledged everything sent, as
+  // far as the transport can tell, and the wait for that acknowledgment is
+  // itself bounded by linger_ms from the FIN.
   bool lingering;
   uint64_t linger_ms;
   uint64_t linger_bytes;
   uint64_t linger_seen;
   uint64_t linger_until; // monotonic ms, or GNIO_NEVER before the FIN
+  bool ack_waiting;      // the FIN is out, the peer has not acknowledged all
+  uint64_t ack_poll_at;  // when to ask the transport again
 
   uint64_t deadline; // monotonic ms, or GNIO_NEVER
   unsigned fired;    // timers fired in this outermost call (1 << GNIO_Timeout)
@@ -181,6 +185,35 @@ static uint64_t now_ms(const GNIO_Conn * c) {
 /* Bytes the transport took and has not passed on yet. */
 static size_t unsent(const GNIO_Conn * c) {
   return c->transport.unsent ? c->transport.unsent(c->transport.ctx) : 0;
+}
+
+/* Bytes (and the FIN) the transport passed on that the peer has not yet
+ * acknowledged; 0 when it has acknowledged all, or the transport cannot
+ * tell. */
+static size_t unacked(const GNIO_Conn * c) {
+  return c->transport.unacked ? c->transport.unacked(c->transport.ctx) : 0;
+}
+
+/* How often a staged close asks the transport whether the peer has
+ * acknowledged everything: nothing reports it, so it is asked. A later
+ * answer only starts the time bound later, never ends it sooner. */
+#define ACK_POLL_MS 10
+
+/* The staged close's FIN is out (now, or before the call): start the time
+ * bound, at once if the peer has acknowledged everything sent (or the
+ * transport cannot tell), or once it has, the wait for that bounded by the
+ * time bound itself. */
+static void linger_from(GNIO_Conn * c, uint64_t now) {
+  c->linger_until = sat_add(now, c->linger_ms);
+  c->ack_waiting = unacked(c) != 0;
+  c->ack_poll_at = c->ack_waiting ? sat_add(now, ACK_POLL_MS) : GNIO_NEVER;
+}
+
+/* After a staged close's FIN the protocol has closed: no timer of its own
+ * (the deadline, the read and write rules) reaches it any more, and only the
+ * staged close's bounds apply. */
+static bool protocol_closed(const GNIO_Conn * c) {
+  return c->lingering && c->write_shut;
 }
 
 /* Output not yet passed on: queued here, or taken and held by the
@@ -402,9 +435,22 @@ static bool run_timers(GNIO_Conn * c) {
   uint64_t now = now_ms(c);
   // The staged close's time bound is the connection's own: it ends the
   // connection rather than asking the protocol, which has closed.
+  if (c->lingering && c->ack_waiting && now >= c->ack_poll_at) {
+    if (unacked(c) == 0) {
+      // Acknowledged: the time to read on starts now.
+      c->ack_waiting = false;
+      c->ack_poll_at = GNIO_NEVER;
+      c->linger_until = sat_add(now, c->linger_ms);
+    } else {
+      c->ack_poll_at = sat_add(now, ACK_POLL_MS);
+    }
+  }
   if (c->lingering && now >= c->linger_until) {
     end_conn(c, GNIO_END_LINGER_TIMEOUT);
     return true;
+  }
+  if (protocol_closed(c)) {
+    return false;
   }
   uint64_t deadline_now = now;
   if (c->deadline != GNIO_NEVER && deadline_now >= c->deadline
@@ -479,7 +525,7 @@ static bool flush(GNIO_Conn * c) {
       return true;
     }
     if (c->lingering) {
-      c->linger_until = sat_add(now_ms(c), c->linger_ms);
+      linger_from(c, now_ms(c));
     }
     check_finish(c);
     return true;
@@ -795,10 +841,12 @@ GNIO_Result gnio_conn_close_staged(GNIO_Conn * c, uint64_t linger_ms,
   c->linger_seen = c->held;
   c->held = 0;
   c->linger_until = GNIO_NEVER;
+  c->ack_waiting = false;
+  c->ack_poll_at = GNIO_NEVER;
   c->shut_requested = true;
   if (c->write_shut) {
-    // Already half-closed: the FIN has gone, so the wait starts now.
-    c->linger_until = sat_add(now_ms(c), linger_ms);
+    // Already half-closed: the FIN has gone, so the bounds run from now.
+    linger_from(c, now_ms(c));
   }
   enter(c);
   if (c->linger_seen > c->linger_bytes) {
@@ -898,9 +946,15 @@ uint64_t gnio_conn_next_wakeup(const GNIO_Conn * c) {
   if (!c || !c->started || c->ended) {
     return GNIO_NEVER;
   }
-  uint64_t wake = c->deadline;
+  uint64_t wake = protocol_closed(c) ? GNIO_NEVER : c->deadline;
   if (c->lingering && c->linger_until < wake) {
     wake = c->linger_until;
+  }
+  if (c->lingering && c->ack_waiting && c->ack_poll_at < wake) {
+    wake = c->ack_poll_at;
+  }
+  if (protocol_closed(c)) {
+    return wake;
   }
   uint64_t r = tracker_wakeup(&c->rd);
   uint64_t w = tracker_wakeup(&c->wr);

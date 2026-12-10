@@ -399,20 +399,45 @@ which is what lets every behavior below be tested byte for byte.
   section 3.6.1, has a close with data pending send a reset). The staged close
   sends what is queued, then the FIN, then reads and discards what the peer
   still sends, and ends at the first of three things: the peer's own close
-  (`GNIO_END_CLOSED`, orderly); its time bound, counted from the FIN
+  (`GNIO_END_CLOSED`, orderly); its time bound, counted from the moment the
+  peer has acknowledged everything sent, the FIN included
   (`GNIO_END_LINGER_TIMEOUT`, orderly, since the stream the peer was given is
   complete); its byte bound, counted from the call
   (`GNIO_END_LINGER_LIMIT`, abortive, since bytes the peer sent are left
   unread). From the call on the protocol is told of no more bytes and no end
   of stream, and the read rule stops; its deadline and write rule still bound
-  the sending of what was queued. The time is counted from the FIN, not the
-  call, because the wait is for what the peer sends after reading the answer,
-  and a peer slow to read the answer would otherwise lose it; the bytes are
-  counted from the call, because every byte read after it is discarded. The
-  bounds are the protocol's (see *Limits and timeouts*): there is no default
-  for either. A connection already half-closed may still be closed in stages;
-  its time bound then runs from the call. A second staged close is refused,
-  as its bounds would otherwise be ignored without a word.
+  the sending of what was queued, up to the FIN. From the FIN on the protocol
+  has closed, and nothing calls its `on_timeout` again: its deadline and
+  rules no longer wake the connection, and only the staged close's own
+  bounds end it.
+
+  The time is counted from the acknowledgment, not the call or the FIN,
+  because the wait is for what the peer sends after reading the answer: an
+  answer still crossing a slow path (the FIN goes out once the last byte is
+  in the socket, long before the peer has it) would otherwise use up the
+  time the peer has to read it, and the close that follows would reset a
+  connection whose peer had not finished. Nothing reports an
+  acknowledgment, so the connection asks the transport (`unacked`) every 10
+  ms while it waits; an answer seen late only starts the bound later. The
+  wait for the acknowledgment is itself bounded by the same time, counted
+  from the FIN, so a peer that never acknowledges (gone, or with a receive
+  window held at zero) cannot hold the connection: a staged close reads on
+  for at most twice its time bound after its FIN. Which transports can tell:
+  the socket transport on Linux, from the socket's send queue (`SIOCOUTQ`,
+  which holds every byte, and the FIN, until the peer acknowledges it); on
+  every other platform it cannot, and the time bound runs from the FIN. A
+  BSD or macOS socket's send queue (`FIONWRITE`, `SO_NWRITE`) could answer
+  the same question, and is not used until a host of that kind runs the
+  tests; Windows reports it only through its TCP statistics. The scripted
+  transport can tell when a test asks it to (`gnio_script_track_acks`).
+
+  The bytes are counted from the call, because every byte read after it is
+  discarded. The bounds are the protocol's (see *Limits and timeouts*): there
+  is no default for either. A connection already half-closed may still be
+  closed in stages; its FIN is out, so its bounds run from the call (the time
+  bound from the call, or from the acknowledgment if one is still awaited).
+  A second staged close is refused, as its bounds would otherwise be ignored
+  without a word.
 - **How it ended** is reported once, by `on_end`, with a reason
   (`GNIO_EndReason`): closed cleanly, closed locally, reset by the peer, a
   transport failure, a buffer the budget refused, or a limit the protocol
@@ -1007,6 +1032,10 @@ rules out:
 | `bytes-before-tracker-start-lost` | a rule starts only at the end of the call that made it run, losing that call's bytes | `WriteProgress.BytesTakenByTheWriteThatQueuedThemCount` |
 | `deadline-on-wall-clock` | a second, wall-clock copy of the deadline fires it too; without a clock being set it never fires early, so only the jump shows it | `Deadline.IsKeptOnTheMonotonicClockNotTheWallClock` |
 | `staged-close-time-from-the-call` | the staged close's time bound runs from the call, so a peer slow to read the answer loses the wait | `StagedClose.TheTimeBoundRunsFromTheFin` |
+| `staged-close-time-from-the-fin` | the time bound starts at the FIN even when the transport tells the peer has not acknowledged it | `StagedClose.TheTimeBoundRunsFromThePeersAcknowledgment` |
+| `staged-close-timeout-after-fin` | after the FIN, the protocol's deadline still calls `on_timeout` on a protocol that has closed | `StagedClose.NoTimeoutReachesTheProtocolAfterTheFin` |
+| `socket-fin-ahead-of-write` | the socket transport counts a write the loop has not finished as passed on, so the FIN overtakes the end of a large answer | `ServerStagedClose.TheFinFollowsALargeWriteStillInFlight` |
+| `socket-unacked-unreported` | the socket transport reports everything acknowledged, so the time bound runs from the FIN while the client has not read | `ServerStagedClose.TheTimeBoundWaitsForThePeersAcknowledgment` |
 | `fin-ahead-of-unsent` | bytes a transport still holds are counted as sent, so the FIN can overtake them | `Unsent.TheFinWaitsForTheBytesTheTransportStillHolds` |
 | `script-joins-cuts` | the scripted peer's read joins two cuts | `Script.EachCutIsReadAlone` |
 | `script-ticks-only-at-the-end` | the scripted clock fires timers only at the end of an advance | `Deadline.FiresAtItsTimeAndNotBefore` |
