@@ -25,6 +25,7 @@
 
 #include "../../src/server/server_internal.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -50,6 +51,10 @@ static bool client_reset_error() {
   int e = WSAGetLastError();
   return e == WSAECONNRESET || e == WSAECONNABORTED;
 }
+static bool client_connect_reset_error() {
+  int e = WSAGetLastError();
+  return e == WSAECONNRESET || e == WSAECONNREFUSED || e == WSAECONNABORTED;
+}
 #else
 #include <arpa/inet.h>
 #include <cerrno>
@@ -69,6 +74,9 @@ static int client_poll(struct pollfd * p, int ms) {
 }
 static bool client_reset_error() {
   return errno == ECONNRESET || errno == ECONNABORTED || errno == EPIPE;
+}
+static bool client_connect_reset_error() {
+  return errno == ECONNRESET || errno == ECONNREFUSED || errno == ECONNABORTED;
 }
 #endif
 
@@ -117,6 +125,10 @@ enum class Got { DATA, END, RESET, TIMEOUT };
 
 struct Client {
   ClientSocket fd = CLIENT_INVALID;
+  // The last connect failed because the server reset the connection (or
+  // refused it): a server that resets at accept can do so before a blocking
+  // connect has returned, and the client then sees the reset there.
+  bool connect_reset = false;
 
   Client() = default;
   Client(const Client &) = delete;
@@ -140,8 +152,13 @@ struct Client {
     sin.sin_family = AF_INET;
     sin.sin_port = htons(a.port);
     std::memcpy(&sin.sin_addr, a.bytes, 4);
-    return connect(fd, reinterpret_cast<struct sockaddr *>(&sin), sizeof sin)
-        == 0;
+    connect_reset = false;
+    if (connect(fd, reinterpret_cast<struct sockaddr *>(&sin), sizeof sin)
+        == 0) {
+      return true;
+    }
+    connect_reset = client_connect_reset_error();
+    return false;
   }
 
   bool send_text(const std::string & text) {
@@ -277,9 +294,10 @@ struct Peer {
   Fixture * f = nullptr;
   GNIO_Conn * conn = nullptr;
   GNIO_ConnInfo info;
-  GNIO_EndReason end = GNIO_END_OPEN;
-  bool ended = false;
-  bool told_stop = false;
+  GNIO_EndReason end = GNIO_END_OPEN; // (Fixture::m)
+  // Written on a loop's thread and read on the test's.
+  std::atomic<bool> ended{false};
+  std::atomic<bool> told_stop{false};
   bool info_from_conn = false; // gnio_conn_info() gave what on_accept was told
 };
 
@@ -457,6 +475,23 @@ struct Fixture {
   }
 };
 
+// Connect to a server that is to refuse the connection, send @p text if the
+// connect succeeds, and read what comes. RESET when the server reset it,
+// whether the connect itself saw the reset or a read did; anything else is
+// what was read instead.
+Got refused(Client & c, const GCU_Socket_Address & a,
+    const std::string & text = "") {
+  if (!c.connect_to(a)) {
+    return c.connect_reset ? Got::RESET : Got::TIMEOUT;
+  }
+  if (!text.empty()) {
+    (void)c.send_text(text); // may already be refused
+  }
+  std::string got;
+  Got g = c.read_to_end(got);
+  return got.empty() ? g : Got::DATA;
+}
+
 void expect_echo(Client & c, const std::string & text) {
   ASSERT_TRUE(c.send_text(text));
   std::string got;
@@ -514,9 +549,7 @@ TEST(Server, AProtocolThatDeclinesClosesTheConnection) {
   f.refuse = true;
   GCU_Socket_Address a = f.listen();
   Client c;
-  ASSERT_TRUE(c.connect_to(a));
-  std::string got;
-  EXPECT_EQ(c.read_to_end(got), Got::RESET);
+  EXPECT_EQ(refused(c, a), Got::RESET);
   EXPECT_TRUE(eventually([&] {
     GNIO_ServerStats st = stats_of(f.s);
     return st.refused_by_protocol == 1 && st.connections == 0;
@@ -593,12 +626,11 @@ TEST(ServerCaps, TheTotalCapRefusesAndTheListenerGoesOn) {
   ASSERT_TRUE(c1.connect_to(a));
   expect_echo(c1, "one");
   Client c2;
-  ASSERT_TRUE(c2.connect_to(a));
-  std::string got;
-  EXPECT_EQ(c2.read_to_end(got), Got::RESET);
+  EXPECT_EQ(refused(c2, a), Got::RESET);
   EXPECT_EQ(stats_of(f.s).refused_total, 1u);
   EXPECT_EQ(f.accepted(), 1u);
   // The first ends; the listener is still accepting.
+  std::string got;
   c1.shut_write();
   EXPECT_EQ(c1.read_to_end(got), Got::END);
   ASSERT_TRUE(eventually([&] { return stats_of(f.s).connections == 0; }));
@@ -628,9 +660,7 @@ TEST(ServerCaps, ALoweredCapAppliesToNewConnectionsOnly) {
   expect_echo(c1, "still one");
   expect_echo(c2, "still two");
   Client c3;
-  ASSERT_TRUE(c3.connect_to(a));
-  std::string got;
-  EXPECT_EQ(c3.read_to_end(got), Got::RESET);
+  EXPECT_EQ(refused(c3, a), Got::RESET);
   EXPECT_EQ(stats_of(f.s).refused_address, 1u);
   EXPECT_FALSE(f.peer(0)->ended);
   EXPECT_FALSE(f.peer(1)->ended);
@@ -660,9 +690,7 @@ TEST(ServerCaps, AMappedClientCountsAsItsIPv4Address) {
   expect_echo(c1, "one");
   GCU_Socket_Address mapped = addr("127.0.0.1", bound6.port);
   Client c2;
-  ASSERT_TRUE(c2.connect_to(mapped));
-  std::string got;
-  EXPECT_EQ(c2.read_to_end(got), Got::RESET);
+  EXPECT_EQ(refused(c2, mapped), Got::RESET);
   EXPECT_EQ(stats_of(f.s).refused_address, 1u);
 }
 
@@ -688,9 +716,7 @@ TEST(ServerCaps, AForwardingProxyHasItsOwnCap) {
   expect_echo(c1, "one");
   ASSERT_TRUE(c2.connect_to(a));
   expect_echo(c2, "two");
-  ASSERT_TRUE(c3.connect_to(a));
-  std::string got;
-  EXPECT_EQ(c3.read_to_end(got), Got::RESET);
+  EXPECT_EQ(refused(c3, a), Got::RESET);
   GNIO_ServerStats st = stats_of(f.s);
   EXPECT_EQ(st.refused_proxy, 1u);
   EXPECT_EQ(st.refused_address, 0u);
@@ -872,11 +898,8 @@ TEST(ServerProxy, AnUnlistedSourceIsRefused) {
   GNIO_ListenerConfig lc = proxy_config(f, &src);
   GCU_Socket_Address a = f.listen(&lc);
   Client c;
-  ASSERT_TRUE(c.connect_to(a));
-  (void)c.send_text("PROXY TCP4 192.0.2.1 198.51.100.2 5000 80\r\nhi");
-  std::string got;
-  EXPECT_EQ(c.read_to_end(got), Got::RESET);
-  EXPECT_EQ(got, "");
+  EXPECT_EQ(refused(c, a, "PROXY TCP4 192.0.2.1 198.51.100.2 5000 80\r\nhi"),
+      Got::RESET);
   EXPECT_EQ(stats_of(f.s).refused_source, 1u);
   EXPECT_EQ(f.accepted(), 0u);
 }
