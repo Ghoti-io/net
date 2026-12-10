@@ -30,6 +30,11 @@
  * Winsock's error codes and `AcceptEx` for the same on Windows.
  */
 
+#ifdef _WIN32
+// Before anything that includes windows.h (cutil's mutex and semaphore do).
+#include <winsock2.h>
+#endif
+
 #include <ghoti.io/net/macros.h>
 
 #include <ghoti.io/cutil/clock.h>
@@ -45,9 +50,7 @@
 #include <stddef.h>
 #include <string.h>
 
-#ifdef _WIN32
-#include <winsock2.h>
-#else
+#ifndef _WIN32
 #include <sys/socket.h>
 #endif
 
@@ -630,20 +633,25 @@ GNIO_Result gnio_server_listen(GNIO_Server * s,
 /* The family of a native socket, read before it is adopted, so that a
  * socket of the wrong family is refused while it is still the caller's. */
 static int native_family(GCU_Socket_Native native) {
-  struct sockaddr_storage ss;
-  memset(&ss, 0, sizeof ss);
+  // A union, not a cast, so that the storage is read as the sockaddr the
+  // call wrote without breaking the aliasing rules.
+  union {
+    struct sockaddr sa;
+    struct sockaddr_storage ss;
+  } u;
+  memset(&u, 0, sizeof u);
 #ifdef _WIN32
-  int len = (int)sizeof ss;
+  int len = (int)sizeof u;
 #else
-  socklen_t len = (socklen_t)sizeof ss;
+  socklen_t len = (socklen_t)sizeof u;
 #endif
-  if (getsockname(native, (struct sockaddr *)&ss, &len) != 0) {
+  if (getsockname(native, &u.sa, &len) != 0) {
     return -1;
   }
-  if (ss.ss_family == AF_INET) {
+  if (u.ss.ss_family == AF_INET) {
     return GCU_SOCKET_IPV4;
   }
-  if (ss.ss_family == AF_INET6) {
+  if (u.ss.ss_family == AF_INET6) {
     return GCU_SOCKET_IPV6;
   }
   return 0;

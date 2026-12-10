@@ -57,13 +57,16 @@ static uint64_t system_monotonic_ms(void * ctx) {
 
 static int64_t system_unix_s(void * ctx) {
   (void)ctx;
-  struct timespec ts;
-  if (timespec_get(&ts, TIME_UTC) != TIME_UTC) {
-    // C17 7.27.2.5: zero on failure. Nothing here can do better than the
-    // epoch; the Unix second is never used to time anything.
+  // time(), not timespec_get(): the second is all that is read, and the
+  // MinGW headers do not declare timespec_get under -std=c17. POSIX and the
+  // Windows C runtime both count it from the Unix epoch.
+  time_t t = time(NULL);
+  if (t == (time_t)-1) {
+    // Nothing here can do better than the epoch; the Unix second is never
+    // used to time anything.
     return 0;
   }
-  return (int64_t)ts.tv_sec;
+  return (int64_t)t;
 }
 
 static const GNIO_Clock system_clock = {

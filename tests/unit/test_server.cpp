@@ -12,6 +12,12 @@
  * Copyright 2026 by Corey Pennycuff
  */
 
+#ifdef _WIN32
+// Before anything that includes windows.h.
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
+
 #include <gtest/gtest.h>
 
 #include <ghoti.io/cutil/loop.h>
@@ -31,9 +37,7 @@
 
 #ifdef _WIN32
 // TODO(windows): the client side below is Winsock's spelling of the same
-// calls; these tests have not been run under wine.
-#include <winsock2.h>
-#include <ws2tcpip.h>
+// calls; run under wine, not on a Windows machine.
 typedef SOCKET ClientSocket;
 #define CLIENT_INVALID INVALID_SOCKET
 static void client_close(ClientSocket s) {
@@ -1093,13 +1097,14 @@ TEST(ServerDestroy, NullAndAnEmptyServer) {
 
 /* ---- Adopted listeners ----------------------------------------------------------- */
 
-#ifndef _WIN32
 namespace {
 
-int native_listener(int family, bool listening) {
-  int fd = socket(family, SOCK_STREAM, 0);
-  if (fd < 0) {
-    return -1;
+// A socket made outside cutil, as a parent process would make one. On
+// Windows socket() makes an overlapped socket, which the loop can drive.
+ClientSocket native_listener(int family, bool listening) {
+  ClientSocket fd = socket(family, SOCK_STREAM, 0);
+  if (fd == CLIENT_INVALID) {
+    return CLIENT_INVALID;
   }
   int rc;
   if (family == AF_INET) {
@@ -1116,72 +1121,76 @@ int native_listener(int family, bool listening) {
     rc = bind(fd, reinterpret_cast<struct sockaddr *>(&sin6), sizeof sin6);
   }
   if (rc != 0 || (listening && ::listen(fd, 16) != 0)) {
-    close(fd);
-    return -1;
+    client_close(fd);
+    return CLIENT_INVALID;
   }
   return fd;
 }
 
-bool still_open(int fd) {
-  return fcntl(fd, F_GETFD) != -1;
+// The handle is still an open socket: the caller's, not closed by a refusal.
+bool still_open(ClientSocket fd) {
+  int type = 0;
+#ifdef _WIN32
+  int len = static_cast<int>(sizeof type);
+  return getsockopt(fd, SOL_SOCKET, SO_TYPE, reinterpret_cast<char *>(&type),
+             &len)
+      == 0;
+#else
+  socklen_t len = sizeof type;
+  return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) == 0;
+#endif
 }
 
 } // namespace
-#endif
 
 TEST(ServerAdopt, AnInheritedListenerServes) {
-#ifdef _WIN32
-  GTEST_SKIP() << "TODO(windows): adoption is shown on POSIX descriptors";
-#else
   Fixture f;
   f.make();
   f.add_loop();
-  int fd = native_listener(AF_INET, true);
-  ASSERT_GE(fd, 0);
+  ClientSocket fd = native_listener(AF_INET, true);
+  ASSERT_NE(fd, CLIENT_INVALID);
   GNIO_ListenerConfig lc = f.listener_config();
   GNIO_Listener * l = nullptr;
-  ASSERT_EQ(gnio_server_adopt_listener(f.s, fd, GCU_SOCKET_IPV4, &lc, &l),
+  ASSERT_EQ(gnio_server_adopt_listener(f.s, static_cast<GCU_Socket_Native>(fd),
+                GCU_SOCKET_IPV4, &lc, &l),
       GNIO_OK);
   GCU_Socket_Address a;
   ASSERT_EQ(gnio_listener_address(l, &a), GNIO_OK);
   Client c;
   ASSERT_TRUE(c.connect_to(a));
   expect_echo(c, "adopted");
-#endif
 }
 
 TEST(ServerAdopt, AWrongFamilyOrANonListenerIsRefusedAndLeftOpen) {
-#ifdef _WIN32
-  GTEST_SKIP() << "TODO(windows): adoption is shown on POSIX descriptors";
-#else
   Fixture f;
   f.make();
   f.add_loop();
   GNIO_ListenerConfig lc = f.listener_config();
-  int v6 = native_listener(AF_INET6, true);
-  if (v6 >= 0) {
-    EXPECT_EQ(gnio_server_adopt_listener(f.s, v6, GCU_SOCKET_IPV4, &lc,
+  ClientSocket v6 = native_listener(AF_INET6, true);
+  if (v6 != CLIENT_INVALID) {
+    EXPECT_EQ(gnio_server_adopt_listener(f.s,
+                  static_cast<GCU_Socket_Native>(v6), GCU_SOCKET_IPV4, &lc,
                   nullptr),
         GNIO_ERR_INVALID);
     EXPECT_TRUE(still_open(v6));
-    close(v6);
+    client_close(v6);
   }
-  int idle = native_listener(AF_INET, false);
-  ASSERT_GE(idle, 0);
-  EXPECT_EQ(gnio_server_adopt_listener(f.s, idle, GCU_SOCKET_IPV4, &lc,
+  ClientSocket idle = native_listener(AF_INET, false);
+  ASSERT_NE(idle, CLIENT_INVALID);
+  EXPECT_EQ(gnio_server_adopt_listener(f.s,
+                static_cast<GCU_Socket_Native>(idle), GCU_SOCKET_IPV4, &lc,
                 nullptr),
       GNIO_ERR_INVALID);
   EXPECT_TRUE(still_open(idle));
-  close(idle);
-  int fd = native_listener(AF_INET, true);
-  ASSERT_GE(fd, 0);
+  client_close(idle);
+  ClientSocket fd = native_listener(AF_INET, true);
+  ASSERT_NE(fd, CLIENT_INVALID);
   lc.on_accept = nullptr; // a configuration refused before the socket is
-  EXPECT_EQ(gnio_server_adopt_listener(f.s, fd,
+  EXPECT_EQ(gnio_server_adopt_listener(f.s, static_cast<GCU_Socket_Native>(fd),
                 static_cast<GCU_Socket_Family>(0), &lc, nullptr),
       GNIO_ERR_INVALID);
   EXPECT_TRUE(still_open(fd));
-  close(fd);
-#endif
+  client_close(fd);
 }
 
 int main(int argc, char ** argv) {

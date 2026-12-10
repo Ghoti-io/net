@@ -720,6 +720,14 @@ threads finish. So a stop always finishes: within the drain time, plus the
 time a loop takes to deliver what it has already started. A second call does
 nothing.
 
+**Windows.** The same code runs over cutil's completion-port loop. The
+library and its tests have been cross-compiled for 64-bit Windows and the
+tests run under wine: the hand-off, the caps, PROXY listeners, adoption of a
+socket made outside cutil, stop and destroy pass there. Not shown there: the
+accept backoff (nothing in the test can run Winsock out of sockets), so the
+Windows accept-error classes above are read from the documentation only; and
+nothing has run on a Windows machine.
+
 **Destroy** frees a server that holds nothing, and otherwise refuses,
 reporting how many things it still holds (connections, listeners, attached
 loops and threads not joined): freeing a server that a loop's callback can
