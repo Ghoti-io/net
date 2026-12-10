@@ -119,6 +119,8 @@ int main(void) {
 - `budget.h`: `GNIO_Budget`, a memory budget whose counting allocator wraps
   the caller's, refuses an allocation that would pass its limit, and reports
   the bytes held and the peak; safe to allocate through from any thread.
+- `clock.h`: `GNIO_Clock`, the monotonic millisecond and the Unix second a
+  connection reads, and `GNIO_VirtualClock`, a clock a test moves by hand.
 - `net.h` includes everything.
 
 The design, and the conventions the code to come will follow, are in

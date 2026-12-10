@@ -31,6 +31,7 @@
 
 #include <ghoti.io/net/allocator.h>
 #include <ghoti.io/net/budget.h>
+#include <ghoti.io/net/clock.h>
 #include <ghoti.io/net/core.h>
 #include <ghoti.io/net/libver.h>
 

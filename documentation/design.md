@@ -119,6 +119,8 @@ this list grows with it.
 - `GNIO_Allocator`, cutil's `GCU_Allocator` under this library's name, and
   `gnio_allocator_default`.
 - The memory budget, `GNIO_Budget` (see *Memory*).
+- The clock interface, `GNIO_Clock`, and the virtual clock,
+  `GNIO_VirtualClock` (see *Clocks*).
 - Unit tests of all of the above; a fuzz harness, `tests/fuzz/fuzz_core.cpp`,
   that drives the same entry points until the stream harness replaces it; the
   gates `make test` runs, among them `check-defects` (see *Plants*) and
@@ -212,6 +214,30 @@ its connections counted.
   so the load gate compares the budget's peak with the operating system's
   account of the server process's memory, and both must stay under the budget
   plus a stated slack (run with the heavy gates, once the listener exists).
+
+## Clocks
+
+A connection reads time through a `GNIO_Clock`, never from the operating
+system, so that a test can drive it. A clock gives two times, because they
+answer different questions:
+
+- **The monotonic millisecond**, for every deadline, timeout and progress
+  window. It never goes backwards and never jumps, so an interval measured on
+  it is the interval that passed.
+- **The Unix second**, for what must name a calendar time: a TLS ticket's age,
+  the times a TLS library checks a certificate against, a protocol's date
+  header. It can jump either way when the system's time is set, so nothing is
+  ever timed by it; a deadline on it would fire an hour early, or an hour late,
+  when the clock is corrected.
+
+`GNIO_VirtualClock` moves only when the test tells it to:
+`gnio_virtual_clock_advance` and `_advance_to` move both clocks (the Unix
+second by every whole second of the accumulated milliseconds, so that many
+small steps move it as one large step does), and `gnio_virtual_clock_set_unix`
+moves only the wall time, as setting a system clock does. A test that jumps
+the wall time and sees no deadline fire is how a deadline on the wrong clock is
+caught. The operating system's clocks arrive with the event-loop driver, read
+through cutil.
 
 ## Plants
 
