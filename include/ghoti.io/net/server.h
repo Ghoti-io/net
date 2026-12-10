@@ -35,7 +35,9 @@
  * Every accepted connection is counted against the total
  * (`max_connections`) and against its client (`max_connections_per_address`,
  * an IPv4-mapped IPv6 address counted as its IPv4 address and IPv6 per /64;
- * or `max_connections_per_proxy` for a listed forwarding proxy). A
+ * or `max_connections_per_proxy` for a listed forwarding proxy, and for a
+ * PROXY header that names no client: `LOCAL`, `UNKNOWN`, or an address
+ * this library does not carry, which leave the proxy's own address). A
  * connection past a cap is closed at once, by a reset, and counted; the
  * listener goes on accepting. A lowered cap applies to new connections.
  *
@@ -157,7 +159,8 @@ typedef struct GNIO_ListenerConfig {
    * `max_connections_per_proxy` under the proxy's address, instead of
    * against `max_connections_per_address`. Copied. Not used on a PROXY
    * listener, whose connections are counted under the client the header
-   * names.
+   * names, or, for a header that names none, under the proxy's address
+   * against `max_connections_per_proxy`.
    */
   const GNIO_AddressPrefix * forwarding_proxies;
   /** How many. */

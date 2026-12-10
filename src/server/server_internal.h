@@ -189,11 +189,12 @@ GNIO_INTERNAL_API void gnio_server_link_gone(GNIO_Server * server,
 /** A loop took a hand-off: it is a link of the loop's now. */
 GNIO_INTERNAL_API void gnio_server_link_taken(GNIO_Loop * loop);
 
-/** Count against the per-address cap once a PROXY header names the client.
- *  Returns ::GNIO_ERR_LIMIT or ::GNIO_ERR_OOM (counted as refused) when it
- *  may not. */
+/** Count a connection once its PROXY header is read: against the
+ *  per-address cap for the client it names, or, when @p by_proxy (the header
+ *  names no client), against the per-proxy cap for the proxy. Returns
+ *  ::GNIO_ERR_LIMIT or ::GNIO_ERR_OOM (counted as refused) when it may not. */
 GNIO_INTERNAL_API GNIO_Result gnio_server_take_client(GNIO_Server * server,
-    const GNIO_ClientKey * key);
+    const GNIO_ClientKey * key, bool by_proxy);
 
 /** Count a refusal in the stats; which is the field's offset. */
 GNIO_INTERNAL_API void gnio_server_count(GNIO_Server * server, size_t offset);

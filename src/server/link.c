@@ -519,19 +519,26 @@ static void proxy_bytes(GNIO_Link * link) {
     }
     return;
   }
-  // The header is complete: the client it names is the connection's.
+  // The header is complete: the client it names is the connection's, and is
+  // counted against the per-address cap. A header that names no client
+  // (LOCAL, UNKNOWN, an UNSPEC, UDP or Unix-socket address) leaves the
+  // connection with the proxy's own address, which carries every such
+  // connection the proxy makes for any number of clients: it is counted
+  // against the proxy, under max_connections_per_proxy, as a forwarding
+  // proxy is.
   if (!hdr.local) {
     link->info.peer = hdr.source;
     link->info.local = hdr.destination;
     link->info.proxied = true;
   }
+  bool by_proxy = hdr.local;
   GNIO_ClientKey key;
   gnio_client_key(&link->info.peer, &key);
-  if (gnio_server_take_client(link->server, &key) != GNIO_OK) {
+  if (gnio_server_take_client(link->server, &key, by_proxy) != GNIO_OK) {
     link_close(link, true); // counted by the take
     return;
   }
-  link->table = &link->server->by_address;
+  link->table = by_proxy ? &link->server->by_proxy : &link->server->by_address;
   link->key = key;
   link->rx_pos = used; // what follows the header is the protocol's
   if (link->rx_pos == link->rx_len) {

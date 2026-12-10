@@ -486,12 +486,20 @@ void gnio_server_link_gone(GNIO_Server * s, GNIO_Loop * loop,
   unlock(s);
 }
 
-GNIO_Result gnio_server_take_client(GNIO_Server * s, const GNIO_ClientKey * key) {
+GNIO_Result gnio_server_take_client(GNIO_Server * s, const GNIO_ClientKey * key,
+    bool by_proxy) {
   lock(s);
-  GNIO_Result r = gnio_cap_table_take(&s->by_address, key,
-      s->limits.max_connections_per_address);
+  GNIO_Result r = by_proxy
+      ? gnio_cap_table_take(&s->by_proxy, key,
+            s->limits.max_connections_per_proxy)
+      : gnio_cap_table_take(&s->by_address, key,
+            s->limits.max_connections_per_address);
   if (r == GNIO_ERR_LIMIT) {
-    COUNT_FIELD(s, refused_address);
+    if (by_proxy) {
+      COUNT_FIELD(s, refused_proxy);
+    } else {
+      COUNT_FIELD(s, refused_address);
+    }
   } else if (r != GNIO_OK) {
     COUNT_FIELD(s, refused_memory);
   }

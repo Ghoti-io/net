@@ -580,6 +580,14 @@ server's connections. Who the client is takes a decision.
   only inside the protocol (a forwarding HTTP proxy) is keyed by its own
   address, under `max_connections_per_proxy`. (Both are the listener's,
   below.)
+- **A header that names no client is counted against the proxy.** `LOCAL`,
+  `UNKNOWN`, and the addresses this library does not carry (an `UNSPEC`
+  family or transport, UDP, Unix sockets) leave the connection with the
+  proxy's own address. One proxy sends every such connection, for any
+  number of its clients, from that address: keyed under the per-address cap,
+  a proxy fronting a Unix-socket service would be refused after 256. So they
+  are keyed by the proxy's address under `max_connections_per_proxy`, as a
+  forwarding proxy's are, and refused past it as `refused_proxy`.
 
 The counts live in a balanced search tree (an AA tree) keyed by the 17-byte
 key (a family byte and the address, or the /64, in 16), with one node per
@@ -591,6 +599,16 @@ have to reach the operating system for, while a tree's O(log n) holds for
 any keys. A cap of 0 refuses every connection; a cap lowered while
 connections are open refuses new ones until the count is below it and closes
 none (see *Listening*).
+
+What "refuses" means for a lowered cap was decided between two readings
+that conflict. One stops accepting until the count is back under the cap;
+the other goes on accepting and closes each connection over it at once. Net
+does the second, for every cap: a connection over a cap is accepted and
+reset at once, and counted, and the listener stays armed. Stopping instead
+would leave clients in the kernel's backlog with no answer until their own
+connect timeout, and would apply only to the total: the per-address and
+per-proxy caps cannot be checked without accepting, since the address is
+known only then, so one rule serves them all.
 
 ## Listening
 
@@ -996,13 +1014,14 @@ rules out:
 | `mapped-keyed-separately` | an IPv4-mapped IPv6 address is keyed apart from its IPv4 address | `ClientKey.AnIPv4MappedAddressIsKeyedAsItsIPv4Address` |
 | `ipv6-keyed-per-address` | IPv6 is keyed per address instead of per /64 | `ClientKey.IPv6IsKeyedPerSlash64` |
 | `cap-table-unbalanced` | the count tree's split does not raise a level, so its depth is unbounded | `CapTable.StaysBalancedAndExactUnderManyKeys` |
-| `socket-handed-over-after-use` | the accepting loop starts a read on the socket before handing it over, binding it there | `ServerHandOff.TheLeastLoadedLoopTakesTheNextConnection` |
+| `socket-handed-over-after-use` | the accepting loop starts a read on a socket it hands to another loop, binding it there; a socket it keeps is untouched | `ServerHandOff.TheLeastLoadedLoopTakesTheNextConnection` |
 | `cancelled-handoff-socket-left-open` | a hand-off cancelled by its loop's destroy leaves its socket open | `ServerHandOff.ACancelledHandOffClosesItsSocketAndReturnsItsCap` |
 | `cancelled-handoff-cap-kept` | a hand-off cancelled by its loop's destroy keeps its client's cap | `ServerHandOff.ACancelledHandOffClosesItsSocketAndReturnsItsCap` |
 | `total-cap-unenforced` | the total cap lets one more connection in than it says | `ServerCaps.TheTotalCapRefusesAndTheListenerGoesOn` |
 | `listener-stops-on-cap` | a refused connection leaves the listener unarmed | `ServerCaps.TheTotalCapRefusesAndTheListenerGoesOn` |
 | `emfile-spins` | out of descriptors, the listener accepts again at once | `ServerBackoff.AnAcceptOutOfDescriptorsPausesAndDoubles` |
-| `proxy-from-unlisted-source` | a PROXY listener takes a header from a source not on its list | `ServerProxy.AnUnlistedSourceIsRefused` |
+| `proxy-from-unlisted-source` | a source list's prefix is compared only to its last whole byte, so a source one bit outside a /9 is taken | `ServerProxy.ASourceOneBitOutsideItsPrefixIsRefused` |
+| `proxy-unnamed-client-per-address` | a header naming no client is counted against the proxy's address under the per-address cap | `ServerProxy.HeadersNamingNoClientAreCountedAgainstTheProxy` |
 | `proxy-sniffed` | bytes that are not a PROXY header are taken for a client that sent none | `ServerProxy.ANoHeaderConnectionIsRefusedNotGuessed` |
 | `timer-leaked-per-connection` | a closed connection's timer is left running, and holds its state until it fires | `ServerTimers.AnEndedConnectionLeavesNoTimer` |
 | `adopt-closes-callers-socket` | a listener that cannot start closes the handle the caller passed to adopt, which the caller still owns | `ServerAdopt.ARefusalLeavesTheSocketOpenAndTheCallers` |

@@ -921,6 +921,84 @@ TEST(ServerProxy, ALocalHeaderKeepsTheConnectionsOwnAddresses) {
   EXPECT_EQ(p->info.peer.port, p->info.socket_peer.port);
 }
 
+namespace {
+
+// A version 2 header whose family is Unix sockets (stream): 216 bytes of
+// addresses, which this library does not carry, so the header names no
+// client.
+std::string unix_header() {
+  static const unsigned char fixed[16] = {0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D,
+      0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A, 0x21, 0x31, 0x00, 216};
+  return std::string(reinterpret_cast<const char *>(fixed), sizeof fixed)
+      + std::string(216, '\0');
+}
+
+} // namespace
+
+// A header that names no client (UNKNOWN, a Unix-socket address, LOCAL)
+// leaves the connection with the proxy's own address. The proxy carries
+// many clients on it, so it is counted under max_connections_per_proxy, not
+// the per-address cap: 300 such connections from one proxy are all taken
+// though the per-address cap is 256.
+TEST(ServerProxy, HeadersNamingNoClientAreCountedAgainstTheProxy) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GNIO_AddressPrefix src = prefix("127.0.0.0", 8);
+  GNIO_ListenerConfig lc = proxy_config(f, &src);
+  GCU_Socket_Address a = f.listen(&lc);
+  const size_t n = 300;
+  std::vector<std::unique_ptr<Client>> cs;
+  for (size_t i = 0; i < n; i++) {
+    cs.push_back(std::make_unique<Client>());
+    ASSERT_TRUE(cs.back()->connect_to(a)) << i;
+    std::string header = i % 2 ? unix_header() : "PROXY UNKNOWN\r\n";
+    ASSERT_TRUE(cs.back()->send_text(header + "x")) << i;
+    std::string got;
+    ASSERT_EQ(cs.back()->read_exactly(got, 1), Got::DATA) << i;
+  }
+  GNIO_ServerStats st = stats_of(f.s);
+  EXPECT_EQ(st.refused_address, 0u);
+  EXPECT_EQ(st.refused_proxy, 0u);
+  EXPECT_EQ(st.connections, n);
+}
+
+TEST(ServerProxy, HeadersNamingNoClientStopAtTheProxyCap) {
+  GNIO_ServerConfig cfg;
+  gnio_server_config_default(&cfg);
+  cfg.limits.max_connections_per_proxy = 2;
+  Fixture f;
+  f.make(&cfg);
+  f.add_loop();
+  GNIO_AddressPrefix src = prefix("127.0.0.0", 8);
+  GNIO_ListenerConfig lc = proxy_config(f, &src);
+  GCU_Socket_Address a = f.listen(&lc);
+  Client c1;
+  Client c2;
+  Client c3;
+  Client c4;
+  std::string got;
+  ASSERT_TRUE(c1.connect_to(a));
+  ASSERT_TRUE(c1.send_text("PROXY UNKNOWN\r\n1"));
+  EXPECT_EQ(c1.read_exactly(got, 1), Got::DATA);
+  ASSERT_TRUE(c2.connect_to(a));
+  ASSERT_TRUE(c2.send_text(unix_header() + "2"));
+  got.clear();
+  EXPECT_EQ(c2.read_exactly(got, 1), Got::DATA);
+  // The proxy's third connection naming no client is over its cap...
+  ASSERT_TRUE(c3.connect_to(a));
+  ASSERT_TRUE(c3.send_text("PROXY UNKNOWN\r\n3"));
+  got.clear();
+  EXPECT_EQ(c3.read_to_end(got), Got::RESET);
+  EXPECT_EQ(stats_of(f.s).refused_proxy, 1u);
+  EXPECT_EQ(stats_of(f.s).refused_address, 0u);
+  // ...and a header naming a client is counted for that client, not it.
+  ASSERT_TRUE(c4.connect_to(a));
+  ASSERT_TRUE(c4.send_text("PROXY TCP4 192.0.2.1 198.51.100.2 5000 80\r\n4"));
+  got.clear();
+  EXPECT_EQ(c4.read_exactly(got, 1), Got::DATA);
+}
+
 TEST(ServerProxy, AnUnlistedSourceIsRefused) {
   Fixture f;
   f.make();
@@ -933,6 +1011,34 @@ TEST(ServerProxy, AnUnlistedSourceIsRefused) {
       Got::RESET);
   EXPECT_EQ(stats_of(f.s).refused_source, 1u);
   EXPECT_EQ(f.accepted(), 0u);
+}
+
+// The list is compared to the prefix's last bit: 127.0.0.1 shares
+// 127.128.0.0/9's first byte, and not its ninth bit.
+TEST(ServerProxy, ASourceOneBitOutsideItsPrefixIsRefused) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GNIO_AddressPrefix src = prefix("127.128.0.0", 9);
+  GNIO_ListenerConfig lc = proxy_config(f, &src);
+  GCU_Socket_Address a = f.listen(&lc);
+  Client c;
+  EXPECT_EQ(refused(c, a, "PROXY TCP4 192.0.2.1 198.51.100.2 5000 80\r\nhi"),
+      Got::RESET);
+  EXPECT_EQ(stats_of(f.s).refused_source, 1u);
+  EXPECT_EQ(f.accepted(), 0u);
+  // And 127.0.0.0/9, which holds it, takes it.
+  Fixture g;
+  g.make();
+  g.add_loop();
+  GNIO_AddressPrefix near = prefix("127.0.0.0", 9);
+  GNIO_ListenerConfig lc2 = proxy_config(g, &near);
+  GCU_Socket_Address b = g.listen(&lc2);
+  Client d;
+  ASSERT_TRUE(d.connect_to(b));
+  ASSERT_TRUE(d.send_text("PROXY TCP4 192.0.2.1 198.51.100.2 5000 80\r\nhi"));
+  std::string got;
+  EXPECT_EQ(d.read_exactly(got, 2), Got::DATA);
 }
 
 // From a listed source, bytes that are not a header close the connection:

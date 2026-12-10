@@ -451,14 +451,14 @@ plant fuzz-proxy-length-short src/proxy/proxy.c fuzz-replay 'not reparsed' \
 
 # The server, each over real sockets on the loopback interface.
 
-# The accepting loop uses the socket (a read, cancelled at once) before it
-# hands it over: the socket is then bound to that loop, and the loop it is
-# handed to cannot read it.
+# The accepting loop uses a socket it hands to another loop (a read,
+# cancelled at once) before the hand-off: the socket is then bound to the
+# accepting loop, and the loop it is handed to cannot read it. Only sockets
+# handed to another loop are touched; one the accepting loop keeps is not.
 plant socket-handed-over-after-use src/server/server.c testServer \
   'ServerHandOff.TheLeastLoadedLoopTakesTheNextConnection' \
   'static bool accept_one(GNIO_Listener * l, GCU_Socket * sock,
-    const GCU_Socket_Address * peer) {
-  GNIO_Server * s = l->server;' \
+    const GCU_Socket_Address * peer) {' \
   'static void probe_done(GCU_Loop_Op * op, void * ud) {
   (void)op;
   (void)ud;
@@ -466,9 +466,10 @@ plant socket-handed-over-after-use src/server/server.c testServer \
 static GCU_Loop_Op probe_op;
 static uint8_t probe_byte;
 static bool accept_one(GNIO_Listener * l, GCU_Socket * sock,
-    const GCU_Socket_Address * peer) {
-  GNIO_Server * s = l->server;
-  if (!gcu_loop_op_is_pending(&probe_op)) {
+    const GCU_Socket_Address * peer) {' \
+  '  st.loop = pick_loop(s);' \
+  '  st.loop = pick_loop(s);
+  if (st.loop && st.loop != l->loop && !gcu_loop_op_is_pending(&probe_op)) {
     gcu_loop_op_init(&probe_op, probe_done, NULL);
     if (gcu_loop_read(l->loop->gcu, &probe_op, sock, &probe_byte, 1)
         == GCU_LOOP_OK) {
@@ -515,12 +516,23 @@ plant emfile-spins src/server/server.c testServer \
   '  case ACCEPT_BACKOFF:
     arm_accept(l);'
 
-# A PROXY listener takes a header from any source.
+# A prefix's bits past its last whole byte are not compared, so a source
+# sharing a /9's first byte but not its ninth bit is taken as listed. Only
+# sources that close to a listed prefix get through; the rest stay refused.
 plant proxy-from-unlisted-source src/server/server.c testServer \
-  'ServerProxy.AnUnlistedSourceIsRefused' \
-  '  } else if (l->proxy && !gnio_prefix_match(l->sources, l->source_count, peer)) {' \
-  '  } else if (l->proxy && !gnio_prefix_match(l->sources, l->source_count, peer)
-      && l->source_count > 1) {'
+  'ServerProxy.ASourceOneBitOutsideItsPrefixIsRefused' \
+  '  unsigned rest = bits % 8;
+  if (rest == 0) {' \
+  '  unsigned rest = bits % 8;
+  if (rest < 8) {'
+
+# A header naming no client (UNKNOWN, LOCAL, a Unix-socket address) is
+# counted against the proxy's address under the per-address cap, so a proxy
+# sending more than 256 such connections is refused.
+plant proxy-unnamed-client-per-address src/server/link.c testServer \
+  'ServerProxy.HeadersNamingNoClientAreCountedAgainstTheProxy' \
+  '  bool by_proxy = hdr.local;' \
+  '  bool by_proxy = false;'
 
 # Bytes that are not a header are taken for a client that sent none.
 plant proxy-sniffed src/server/link.c testServer \
