@@ -121,7 +121,13 @@ this list grows with it.
 - The memory budget, `GNIO_Budget` (see *Memory*).
 - The clock interface, `GNIO_Clock`, and the virtual clock,
   `GNIO_VirtualClock` (see *Clocks*).
-- Unit tests of all of the above; a fuzz harness, `tests/fuzz/fuzz_core.cpp`,
+- Connections, `GNIO_Conn`, over the transport interface `GNIO_Transport`:
+  backpressure both ways, the half-close, the holding read, the output bound
+  and the end report (see *Streams*).
+- The scripted transport, `GNIO_Script` (see *The test seam*), and the toy
+  line protocol the tests drive through it.
+- Unit tests of all of the above, most of them through the scripted transport
+  and the toy line protocol; a fuzz harness, `tests/fuzz/fuzz_core.cpp`,
   that drives the same entry points until the stream harness replaces it; the
   gates `make test` runs, among them `check-defects` (see *Plants*) and
   `fuzz-replay`; and `tools/specs/fetch.sh`, which downloads the texts cited
@@ -239,6 +245,93 @@ the wall time and sees no deadline fire is how a deadline on the wrong clock is
 caught. The operating system's clocks arrive with the event-loop driver, read
 through cutil.
 
+## Streams
+
+A connection (`GNIO_Conn`, `conn.h`) joins a protocol to a transport. The
+protocol is a set of callbacks; the transport (`GNIO_Transport`) is four
+non-blocking functions - read, write, close the sending side, release - over a
+socket or, in a test, a scripted peer. A driver (the event loop, or a script)
+tells the connection when the transport is readable or writable and when its
+wakeup time has come; the connection does the rest and calls the protocol back
+from inside those calls. Nothing in it reads a clock or a socket by itself,
+which is what lets every behavior below be tested byte for byte.
+
+- **Callbacks are never nested.** Callbacks run only from the outermost call
+  into the connection; a protocol that writes, pauses, resumes or closes from
+  inside one changes state, and the connection acts on it after the callback
+  returns. A close from inside a callback reports `on_end` after that callback
+  returns, and the buffers are freed only then, because the callback may still
+  be reading the bytes it was given. Destroying from inside a callback is
+  deferred the same way. After `on_end` nothing is called, and every call
+  returns `GNIO_ERR_INVALID`.
+- **Input.** Bytes are delivered in order, and the protocol takes all it is
+  given. Its backpressure is `gnio_conn_pause_read`; it resumes with
+  `gnio_conn_resume_read`, which delivers what was held first, then an end of
+  stream held behind it, then whatever the transport has.
+- **The holding read** (`hold_bytes`, 16 KiB). While the protocol has paused
+  reading, one bounded read stays posted into a holding buffer, so that the
+  peer's close or reset is still seen: RFC 9293, section 3.6, has the peer's
+  close signaled "even if no RECEIVEs are outstanding", and a server computing
+  a response for a client that has gone away should be able to know it. A
+  close is reported at once by `on_hangup` (with the bytes still held), and in
+  order, as `on_read_eof` after the held bytes, when the protocol resumes; a
+  reset ends the connection at once. When the holding buffer is full, the peer
+  has sent that much more than was asked for, nothing more is read, and its
+  close is seen when reading resumes; the protocol's own write-progress and
+  request deadlines bound that wait. The buffer is allocated at the first
+  read, through the connection's allocator, so it is counted in the budget,
+  and it is the same buffer an unpaused read lands in.
+- **Output** is queued and sent as the transport takes it. The peer's
+  backpressure is the bound, `max_output_bytes` (64 KiB): a write that would
+  take the bytes held past it is refused whole with `GNIO_ERR_LIMIT`, nothing
+  queued and nothing truncated, and the protocol waits for `on_drain`, which
+  reports that every byte written has been taken. The buffer grows by doubling
+  from 1 KiB and never past the bound, so a connection that writes little holds
+  little; a growth the budget refuses is `GNIO_ERR_OOM` to the protocol, which
+  decides.
+- **The half-close.** `gnio_conn_shutdown_write` closes the sending side once
+  every queued byte is sent, and reading goes on (RFC 9293, section 3.6: "The
+  user who CLOSEs may continue to RECEIVE until the TCP receiver is told that
+  the remote peer has CLOSED also"). The other way, a peer's close is
+  `on_read_eof`, after which the protocol may go on writing, a half-closed
+  connection (section 3.6.1). The connection ends cleanly (`GNIO_END_CLOSED`)
+  when both sides have closed their sending side and every byte has gone.
+- **How it ended** is reported once, by `on_end`, with a reason
+  (`GNIO_EndReason`): closed cleanly, closed locally, reset by the peer, a
+  transport failure, a buffer the budget refused, or a limit the protocol
+  enforced. A transport that reports more bytes than it was asked for is
+  treated as failed. The reason is what the connection-end hook carries; never
+  a payload byte.
+
+## The test seam
+
+`GNIO_Script` (`script.h`) is a transport whose far side is a script of the
+peer's actions: bytes sent, in the cuts the test chooses (a read never joins
+two cuts); time passing on the virtual clock; the peer reading part of the
+output, opening its receive window; the peer closing its sending side;
+a reset; and a call into the test between actions. Running the script carries
+the actions out in order against a connection and tells it what a socket's
+readiness would have; the script records every byte the peer received,
+whether the connection closed its sending side, and whether it closed the
+transport. A reset loses the bytes not yet read, as a reset does.
+
+It is public interface, documented and versioned with the rest, not test
+code: a protocol library above this one (the HTTP server first) builds its own
+scripted-peer tests on it, against its real engine, without sockets and
+without real time. That is why it is installed and why its behavior is
+specified here rather than left to the tests that use it.
+
+**The toy line protocol** (`tests/toy_line.h`) is this library's own test
+subject: a few commands, replies shaped like SMTP's (RFC 5321, section 4.2) so
+that an SMTP-speaking client can drive it once TLS wrapping exists, a line
+limit enforced by ending the connection rather than truncating, and
+backpressure both ways (a reply the output bound refuses pauses reading until
+`on_drain`). Its `STARTTLS` answers 454 until TLS wrapping exists; it is
+reserved for exercising the mid-stream upgrade, including the refusal of
+plaintext sent after the command (RFC 3207, section 4.2). The tests run whole
+sessions through it under every cut size and every two-way split of the input,
+and require the same replies each time.
+
 ## Plants
 
 A test is a gate only once it has been seen to fail. `tools/check-defects.sh`
@@ -251,6 +344,9 @@ each plant stands for a defect the design above rules out:
 | --- | --- | --- |
 | `default-field-unset` | `gnio_limits_default` forgets a field | `LimitsDefault.SetsEveryFieldWhateverTheStructHeldBefore` |
 | `free-not-counted` | a free is not subtracted from the budget | `Budget.FreeingEveryBlockReturnsTheCountToZero` |
+| `write-past-output-bound` | the output bound checks each write alone, not with what is already held | `Conn.AWritePastTheOutputBoundIsRefusedWhole` |
+| `half-close-stops-reading` | closing the sending side stops reading too | `Conn.HalfCloseSendsFinAfterTheQueuedBytesAndKeepsReading` |
+| `peer-close-not-reported-while-paused` | no read stays posted while paused, so a close goes unseen | `Conn.APeerCloseWhilePausedIsReportedBeforeReadingResumes` |
 
 ## Sources
 

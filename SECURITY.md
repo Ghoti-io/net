@@ -19,8 +19,9 @@ Nothing in this file, or anywhere else in the documentation, changes them.
 
 ## What is worth reporting
 
-The library is a scaffold: it reads no input, opens no socket and starts no
-thread yet. Once it does, these are the shapes worth a report:
+The library opens no socket and starts no thread yet; its connections read
+bytes through a transport the caller supplies. These are the shapes worth a
+report:
 
 - A read or write outside a buffer, a use after free, or undefined behavior
   reached from bytes a peer sends, including one that only a sanitizer sees.

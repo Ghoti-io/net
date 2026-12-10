@@ -10,10 +10,10 @@ suite](https://github.com/Ghoti-io/suite).
 
 ## Status
 
-**Scaffold only.** Nothing under *Scope* is implemented yet. The library
-builds, installs, reports its version, and carries the suite's result
-vocabulary and allocator, and its gates and test harnesses are in place for the
-code to come. No interface is stable until the suite's first release.
+**In progress.** The first stage is being built: the limits, the memory
+budget, the clocks, connections with their streams, and the scripted transport
+a protocol is tested on. Listening, TLS wrapping, dialing and fibers are not
+implemented yet. No interface is stable until the suite's first release.
 
 ## Scope
 
@@ -121,6 +121,13 @@ int main(void) {
   the bytes held and the peak; safe to allocate through from any thread.
 - `clock.h`: `GNIO_Clock`, the monotonic millisecond and the Unix second a
   connection reads, and `GNIO_VirtualClock`, a clock a test moves by hand.
+- `conn.h`: `GNIO_Conn`, a connection between a protocol's callbacks and a
+  `GNIO_Transport`: bytes in order, pause and resume, a bounded holding read
+  that still sees the peer's close while paused, output refused whole past its
+  bound, the half-close in both directions, and one `on_end` with the reason.
+- `script.h`: `GNIO_Script`, the scripted transport: a peer that sends bytes
+  in chosen cuts, reads output, lets virtual time pass, closes and resets, so
+  that a protocol is tested without sockets or real time.
 - `net.h` includes everything.
 
 The design, and the conventions the code to come will follow, are in

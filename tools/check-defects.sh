@@ -159,6 +159,34 @@ plant free-not-counted src/memory/budget.c testBudget \
   '  size_t old = size_of(ptr);
   (void)old;'
 
+# The output bound checks each write alone, not what is already held, so a
+# peer that does not read can make the connection hold without limit.
+plant write-past-output-bound src/conn/conn.c testConn \
+  'Conn.AWritePastTheOutputBoundIsRefusedWhole' \
+  '  if (len > c->out_max - c->out_len) {' \
+  '  if (len > c->out_max) {'
+
+# Closing the sending side stops reading too: the half-close becomes a full
+# close, and what the peer sends afterwards is lost (RFC 9293, section 3.6).
+plant half-close-stops-reading src/conn/conn.c testConn \
+  'Conn.HalfCloseSendsFinAfterTheQueuedBytesAndKeepsReading' \
+  '  c->shut_requested = true;
+  enter(c);' \
+  '  c->shut_requested = true;
+  c->eof_pending = true;
+  enter(c);'
+
+# B5: no read stays posted while the protocol has paused reading, so a peer's
+# close goes unseen until the protocol resumes.
+plant peer-close-not-reported-while-paused src/conn/conn.c testConn \
+  'Conn.APeerCloseWhilePausedIsReportedBeforeReadingResumes' \
+  '    if (space == 0) {
+      return false;
+    }' \
+  '    if (space == 0 || c->paused) {
+      return false;
+    }'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

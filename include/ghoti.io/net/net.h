@@ -32,7 +32,9 @@
 #include <ghoti.io/net/allocator.h>
 #include <ghoti.io/net/budget.h>
 #include <ghoti.io/net/clock.h>
+#include <ghoti.io/net/conn.h>
 #include <ghoti.io/net/core.h>
 #include <ghoti.io/net/libver.h>
+#include <ghoti.io/net/script.h>
 
 #endif // GHOTI_IO_GNIO_NET_H
