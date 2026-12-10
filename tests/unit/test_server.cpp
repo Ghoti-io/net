@@ -358,6 +358,10 @@ struct Peer {
   std::atomic<bool> told_stop{false};
   bool info_from_conn = false; // gnio_conn_info() gave what on_accept was told
   size_t room_at_open = 0;     // gnio_conn_output_room() in on_open
+  // gnio_loop_cutil() of the connection's loop, and the thread on_open ran
+  // on.
+  GCU_Loop * cutil_at_open = nullptr;
+  std::thread::id open_thread;
   // When the staged close was asked for and when the connection ended
   // (Fixture::m).
   std::chrono::steady_clock::time_point staged_at;
@@ -509,6 +513,8 @@ struct Fixture {
       p->info_from_conn = i && i->loop == p->info.loop
           && i->peer.port == p->info.peer.port;
       p->room_at_open = gnio_conn_output_room(c);
+      p->cutil_at_open = i ? gnio_loop_cutil(i->loop) : nullptr;
+      p->open_thread = std::this_thread::get_id();
       if (p->f->deadline_ms) {
         (void)gnio_conn_set_deadline(c,
             gnio_conn_now_ms(c) + p->f->deadline_ms);
@@ -1730,6 +1736,82 @@ TEST(ServerLoops, ConcurrentRunThreadsCallsAreTakenInTurn) {
   EXPECT_EQ(gnio_server_destroy(s, &outstanding), GNIO_OK);
 }
 
+// The cutil loop of an attached loop is the one attached.
+TEST(ServerLoops, TheCutilLoopOfAnAttachedLoopIsTheOneAttached) {
+  EXPECT_EQ(gnio_loop_cutil(nullptr), nullptr);
+  Fixture f;
+  f.make();
+  TestLoop * t1 = f.add_loop();
+  TestLoop * t2 = f.add_loop();
+  EXPECT_EQ(gnio_loop_cutil(t1->loop), t1->gcu);
+  EXPECT_EQ(gnio_loop_cutil(t2->loop), t2->gcu);
+}
+
+namespace {
+
+struct Posted {
+  std::mutex m;
+  std::condition_variable cv;
+  bool ran = false;
+  std::thread::id thread;
+};
+
+void posted_cb(GCU_Loop_Op *, void * ud) {
+  Posted * p = static_cast<Posted *>(ud);
+  {
+    std::lock_guard<std::mutex> lk(p->m);
+    p->ran = true;
+    p->thread = std::this_thread::get_id();
+  }
+  p->cv.notify_all();
+}
+
+} // namespace
+
+// The loops run_threads makes are reached through a connection's loop: work
+// posted to each one's cutil loop runs on the thread its connection's
+// on_open ran on, and two loops are two cutil loops.
+TEST(ServerLoops, TheCutilLoopOfARunThreadsLoopRunsWorkOnItsThread) {
+  GNIO_Server * s = nullptr;
+  ASSERT_EQ(gnio_server_create(nullptr, &s), GNIO_OK);
+  ASSERT_EQ(gnio_server_run_threads(s, 2), GNIO_OK);
+  Fixture f; // only its protocol
+  GNIO_ListenerConfig lc = f.listener_config();
+  GCU_Socket_Address a = addr("127.0.0.1");
+  GNIO_Listener * l = nullptr;
+  ASSERT_EQ(gnio_server_listen(s, &a, &lc, &l), GNIO_OK);
+  GCU_Socket_Address bound;
+  ASSERT_EQ(gnio_listener_address(l, &bound), GNIO_OK);
+  {
+    Client c1;
+    Client c2;
+    ASSERT_TRUE(c1.connect_to(bound));
+    expect_echo(c1, "one");
+    ASSERT_TRUE(c2.connect_to(bound));
+    expect_echo(c2, "two");
+    ASSERT_EQ(f.accepted(), 2u);
+    Peer * p[2] = {f.peer(0), f.peer(1)};
+    ASSERT_NE(p[0]->info.loop, p[1]->info.loop) << "both on one loop";
+    ASSERT_NE(p[0]->cutil_at_open, nullptr);
+    ASSERT_NE(p[1]->cutil_at_open, nullptr);
+    EXPECT_NE(p[0]->cutil_at_open, p[1]->cutil_at_open);
+    for (Peer * peer : p) {
+      Posted posted;
+      GCU_Loop_Op op;
+      gcu_loop_op_init(&op, posted_cb, &posted);
+      ASSERT_EQ(gcu_loop_post(gnio_loop_cutil(peer->info.loop), &op),
+          GCU_LOOP_OK);
+      std::unique_lock<std::mutex> lk(posted.m);
+      ASSERT_TRUE(posted.cv.wait_for(lk, 5000ms, [&] { return posted.ran; }));
+      EXPECT_EQ(posted.thread, peer->open_thread);
+    }
+  }
+  ASSERT_TRUE(eventually([&] { return stats_of(s).connections == 0; }));
+  ASSERT_EQ(gnio_server_stop(s, 1000), GNIO_OK);
+  ASSERT_EQ(gnio_server_join(s), GNIO_OK);
+  EXPECT_EQ(gnio_server_destroy(s, nullptr), GNIO_OK);
+}
+
 /* ---- Stop when its timer cannot start ------------------------------------------- */
 
 namespace {
@@ -1789,6 +1871,43 @@ TEST(ServerDestroy, IsRefusedWhileTheServerHoldsAnything) {
   size_t outstanding = 1;
   EXPECT_EQ(gnio_server_destroy(s, &outstanding), GNIO_OK);
   EXPECT_EQ(outstanding, 0u);
+}
+
+// The outstanding count is what destroy refuses with, at every stage: loops,
+// a listener, a connection served, and a hand-off its loop has not taken.
+TEST(ServerDestroy, OutstandingIsTheCountDestroyRefusesWith) {
+  EXPECT_EQ(gnio_server_outstanding(nullptr), 0u);
+  Fixture f;
+  f.make();
+  auto same = [&](size_t want) {
+    size_t refused_with = 0;
+    size_t now = gnio_server_outstanding(f.s);
+    if (now == 0) {
+      ADD_FAILURE() << "nothing outstanding; destroy would free the server";
+      return;
+    }
+    EXPECT_EQ(gnio_server_destroy(f.s, &refused_with), GNIO_ERR_REFUSED);
+    EXPECT_EQ(now, refused_with);
+    EXPECT_EQ(now, want);
+  };
+  EXPECT_EQ(gnio_server_outstanding(f.s), 0u);
+  f.add_loop();                              // accepts, takes the first
+  same(1);
+  TestLoop * gated = f.add_loop(true, true); // runs once let
+  same(2);
+  GCU_Socket_Address a = f.listen();
+  same(3);
+  Client c1;
+  ASSERT_TRUE(c1.connect_to(a));
+  expect_echo(c1, "one");
+  same(4);
+  Client c2;
+  ASSERT_TRUE(c2.connect_to(a));
+  ASSERT_TRUE(eventually([&] { return stats_of(f.s).handoffs == 1; }));
+  same(5);
+  gated->open_gate();
+  expect_echo(c2, "two");
+  same(5);
 }
 
 TEST(ServerDestroy, NullAndAnEmptyServer) {
@@ -2153,15 +2272,21 @@ TEST(ServerLimits, ABudgetLoweredAtOnceRefusesAndRaisedServes) {
   f.make();
   f.add_loop();
   GCU_Socket_Address a = f.listen();
+  // Room for less than a connection, and pressed only when full, so that
+  // the refusal is the allocation's and not the pressure's.
   GNIO_Limits low;
   gnio_limits_default(&low);
-  low.budget_bytes = 1;
+  size_t held = gnio_budget_in_use(gnio_server_budget(f.s));
+  low.budget_bytes = held + 64;
+  low.budget_pressure_permille = 1000;
   ASSERT_EQ(gnio_server_set_limits(f.s, &low), GNIO_OK);
-  EXPECT_EQ(gnio_budget_limit(gnio_server_budget(f.s)), 1u);
+  EXPECT_EQ(gnio_budget_limit(gnio_server_budget(f.s)), held + 64);
+  EXPECT_FALSE(gnio_budget_pressed(gnio_server_budget(f.s)));
   Client c1;
   EXPECT_EQ(refused(c1, a, "x"), Got::RESET);
   EXPECT_TRUE(eventually([&] { return stats_of(f.s).refused_memory == 1; }));
   EXPECT_EQ(f.accepted(), 0u);
+  EXPECT_EQ(stats_of(f.s).refused_pressure, 0u);
   GNIO_Limits back;
   gnio_limits_default(&back);
   ASSERT_EQ(gnio_server_set_limits(f.s, &back), GNIO_OK);
@@ -2169,6 +2294,84 @@ TEST(ServerLimits, ABudgetLoweredAtOnceRefusesAndRaisedServes) {
   ASSERT_TRUE(c2.connect_to(a));
   expect_echo(c2, "served");
   EXPECT_EQ(stats_of(f.s).refused_memory, 1u);
+}
+
+// While the budget is pressed a new connection is reset and counted as a
+// pressure refusal, not a memory one (the budget still has room for it), and
+// a connection already open goes on being served; once the bytes held fall
+// below the share, new connections are served again.
+TEST(ServerLimits, APressedBudgetRefusesNewConnectionsAndServesOpenOnes) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GCU_Socket_Address a = f.listen();
+  Client c1;
+  ASSERT_TRUE(c1.connect_to(a));
+  expect_echo(c1, "before");
+  GNIO_Budget * b = gnio_server_budget(f.s);
+  const GNIO_Allocator * al = gnio_budget_allocator(b);
+  // Half of a budget with a MiB to spare, so that a pressed budget is not
+  // a full one: a connection would fit.
+  GNIO_Limits lim;
+  gnio_limits_default(&lim);
+  lim.budget_bytes = gnio_budget_in_use(b) + 1024u * 1024u;
+  lim.budget_pressure_permille = 500;
+  ASSERT_EQ(gnio_server_set_limits(f.s, &lim), GNIO_OK);
+  EXPECT_FALSE(gnio_budget_pressed(b));
+  void * ballast = al->malloc_fn(al->ctx, 600u * 1024u);
+  ASSERT_NE(ballast, nullptr);
+  ASSERT_TRUE(gnio_budget_pressed(b));
+  Client c2;
+  EXPECT_EQ(refused(c2, a, "x"), Got::RESET);
+  EXPECT_TRUE(eventually([&] { return stats_of(f.s).refused_pressure == 1; }));
+  EXPECT_EQ(stats_of(f.s).refused_memory, 0u);
+  EXPECT_EQ(f.accepted(), 1u);
+  expect_echo(c1, "while pressed");
+  al->free_fn(al->ctx, ballast);
+  EXPECT_FALSE(gnio_budget_pressed(b));
+  Client c3;
+  ASSERT_TRUE(c3.connect_to(a));
+  expect_echo(c3, "after");
+  EXPECT_EQ(stats_of(f.s).refused_pressure, 1u);
+}
+
+// The share is the budget's from creation, and changes with the limits.
+TEST(ServerLimits, ThePressureShareIsTheBudgets) {
+  GNIO_ServerConfig cfg;
+  gnio_server_config_default(&cfg);
+  EXPECT_EQ(cfg.limits.budget_pressure_permille, 875u);
+  cfg.limits.budget_pressure_permille = 640;
+  Fixture f;
+  f.make(&cfg);
+  EXPECT_EQ(gnio_budget_pressure(gnio_server_budget(f.s)), 640u);
+  GNIO_Limits lim = cfg.limits;
+  lim.budget_pressure_permille = 320;
+  ASSERT_EQ(gnio_server_set_limits(f.s, &lim), GNIO_OK);
+  EXPECT_EQ(gnio_budget_pressure(gnio_server_budget(f.s)), 320u);
+}
+
+TEST(ServerLimits, APressureShareOutsideOneToAThousandIsRefused) {
+  for (uint64_t bad : {uint64_t{0}, uint64_t{1001}, UINT64_MAX}) {
+    GNIO_ServerConfig cfg;
+    gnio_server_config_default(&cfg);
+    cfg.limits.budget_pressure_permille = bad;
+    GNIO_Server * s = nullptr;
+    EXPECT_EQ(gnio_server_create(&cfg, &s), GNIO_ERR_INVALID) << bad;
+    EXPECT_EQ(s, nullptr);
+  }
+  Fixture f;
+  f.make();
+  GNIO_Limits lim;
+  gnio_limits_default(&lim);
+  lim.budget_pressure_permille = 0;
+  EXPECT_EQ(gnio_server_set_limits(f.s, &lim), GNIO_ERR_INVALID);
+  lim.budget_pressure_permille = 1001;
+  EXPECT_EQ(gnio_server_set_limits(f.s, &lim), GNIO_ERR_INVALID);
+  EXPECT_EQ(gnio_budget_pressure(gnio_server_budget(f.s)), 875u);
+  lim.budget_pressure_permille = 1000;
+  EXPECT_EQ(gnio_server_set_limits(f.s, &lim), GNIO_OK);
+  lim.budget_pressure_permille = 1;
+  EXPECT_EQ(gnio_server_set_limits(f.s, &lim), GNIO_OK);
 }
 
 // New buffer sizes apply to connections accepted after the change, and not

@@ -61,8 +61,8 @@ typedef enum {
    * Well-formed work the library declines to start: an accept or a dial
    * while draining, over a connection cap, or with the memory budget nearly
    * spent. Nothing was attempted, and the same call may succeed later or
-   * elsewhere. Nothing built so far returns it; `documentation/design.md`,
-   * under *Results*, says which calls will.
+   * elsewhere. `documentation/design.md`, under *Results*, says which calls
+   * return it.
    */
   GNIO_ERR_REFUSED,
   /**
@@ -130,6 +130,12 @@ typedef struct {
   /** The memory budget shared by everything a server holds, in bytes; see
    *  gnio_budget_create(). 512 MiB. */
   uint64_t budget_bytes;
+  /**
+   * The share of `budget_bytes`, in thousandths, at which the budget is
+   * pressed and listeners refuse new connections (gnio_budget_pressed();
+   * read by the listener). 1 to 1000. 875.
+   */
+  uint64_t budget_pressure_permille;
 } GNIO_Limits;
 
 /**

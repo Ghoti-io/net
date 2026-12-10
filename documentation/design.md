@@ -165,7 +165,8 @@ the same number in every Ghoti.io library that uses it:
   into `GNIO_ERR_LIMIT` would lose that distinction (a limit is something the
   input passed; a refusal is the library's own state), and into `GNIO_ERR_IO`
   would report a fault where none happened. A connection the server refuses
-  is reset and counted (see *Listening*), since nobody called anything that
+  is reset and counted (see *Listening*; with the budget pressed, as
+  `refused_pressure`), since nobody called anything that
   could return a code; the code itself is returned by
   `gnio_server_destroy` while the server holds anything,
   `gnio_server_detach_loop` while the loop is in use, and
@@ -217,6 +218,7 @@ does not change shape when the mechanism arrives.
 | `hold_bytes` | 16 KiB | connections | The holding read (see *Streams*): 2^14 bytes is the largest TLS record's plaintext (RFC 8446, section 5.1), so a paused protocol never holds less than a whole record, and 10,000 paused connections hold 160 MiB |
 | `max_output_bytes` | 64 KiB | connections | The output a connection holds for a peer that has not taken it: a hard bound, since a write past it is refused whole. The protocols above write in units far smaller than a flow-control window: a TLS 1.3 record is at most 2^14 + 256 bytes after its 5-byte header (RFC 8446, section 5.2), and an HTTP/2 frame at most 16,384 bytes of payload by default (RFC 9113, section 4.2, `SETTINGS_MAX_FRAME_SIZE`) after its 9-byte header; an HTTP/2 sender writes its window as a series of frames, never at once. The bound must take one whole unit after a drain, about 16.3 KiB; 64 KiB takes three whole TLS records (3 x 16,645 bytes) with room to spare, so a protocol can queue the next record while the last is still being taken, without waiting on `on_drain` for each. Beyond that a larger buffer adds no throughput (the operating system's send buffer is behind it) and only lets a peer that does not read pin more memory. `gnio_conn_output_room` tells a protocol how much the next write may hold |
 | `budget_bytes` | 512 MiB | the budget | Bounds everything a server holds (see *Memory*): room for 10,000 connections' holding buffers (160 MiB) and their TLS state with headroom, while staying well inside a small host's memory |
+| `budget_pressure_permille` | 875 | listeners | The share of the budget at which the server is pressed and refuses new connections (see *Memory*): seven-eighths leaves 64 MiB of the default budget for the connections already admitted to finish their work, which is what frees memory. A share rather than a fixed reserve, so that it scales with any budget: a fixed 64 MiB reserve would leave a budget of 64 MiB or less pressed from the start. 1 to 1000; 1000 is pressed only when full |
 
 | Field | Default | Read by | Why this number |
 | --- | --- | --- | --- |
@@ -272,6 +274,19 @@ its connections counted.
   bring the bytes held under it, which is the behavior a caller lowering a
   budget wants (the connections already admitted keep their memory; nothing
   new is admitted).
+- **Pressure.** A budget is pressed (`gnio_budget_pressed()`) once the bytes
+  it holds reach a share of its limit, in thousandths
+  (`gnio_budget_set_pressure()`, 875 unless set; a server sets it from
+  `budget_pressure_permille`). The share is rounded up to a whole byte and
+  computed without the product of the limit and the share, which would wrap
+  for a large limit. A server's listeners refuse new connections while it is
+  pressed (counted as `refused_pressure`, apart from `refused_memory`, which
+  counts an allocation that failed): the memory left goes to the connections
+  already admitted, whose finishing is what frees it, and a protocol above can
+  read the same predicate to decline new work on a connection it already has.
+  The answer reads two counts other threads may be changing, so it is a
+  snapshot, a guide for the next decision and not a promise about the next
+  allocation; the limit itself is the promise.
 - **Destroying.** `gnio_budget_destroy()` refuses (`GNIO_ERR_REFUSED`) while
   a block allocated through the budget is live, and leaves the budget as it
   was. Destroying it anyway would leave the block's holder to free it through
@@ -683,7 +698,11 @@ iteration, or its destroy), and until then `gnio_server_destroy` counts it.
 Attach starts the timer itself, so a loop the server could not watch (a call
 from another thread, no memory for the timer) is refused rather than
 attached unwatched. `gnio_server_run_threads` holds a lock of its own for the
-whole call, so two calls at once each start their threads in turn.
+whole call, so two calls at once each start their threads in turn. A
+connection's loop (`GNIO_ConnInfo.loop`) gives its cutil loop through
+`gnio_loop_cutil`, so a protocol can post work to run on that connection's
+thread, which is the only way to reach the loops `gnio_server_run_threads`
+made.
 
 **Ownership of a hand-off.** From the accept to the posted record's callback
 the socket belongs to that record, and every path out of it closes the socket
@@ -882,7 +901,8 @@ reporting how many things it still holds (connections, each hand-off not yet
 taken among them; listeners not yet closed; attached loops; detached loops
 whose cutil loop has not yet let go of the server's timer; threads not
 joined): freeing a server that a loop's callback can still reach would be a
-use after free. A loop is detached (`gnio_server_detach_loop`) once nothing
+use after free. `gnio_server_outstanding` reads the same count without
+destroying anything, so a caller can wait for it to reach zero. A loop is detached (`gnio_server_detach_loop`) once nothing
 runs on it; destroying a cutil loop cancels everything on it, which closes
 its connections and its hand-offs and returns their caps, after which it can
 be detached.
@@ -1122,6 +1142,14 @@ rules out:
 | `proxy-v1-protocol-at-crlf` | a version 1 protocol name is checked only once its line ends | `ProxyV1.ALineIsRefusedAtTheFirstByteNoLineCouldHave` |
 | `proxy-v1-fields-at-their-end` | a version 1 address or port is checked only once whole | `ProxyV1.ALineIsRefusedAtTheFirstByteNoLineCouldHave` |
 | `proxy-checksum-only-with-addresses` | a checksum after a `LOCAL` or `UNSPEC`-transport header's block goes unread | `ProxyV2.ChecksTheChecksumWhenNoAddressesAreTaken` |
+| `pressure-not-refused` | a pressed budget does not stop the listener | `ServerLimits.APressedBudgetRefusesNewConnectionsAndServesOpenOnes` |
+| `pressure-share-truncated` | the pressure share is truncated, so a budget less than a byte short reads as pressed | `Budget.PressureIsReachedAtTheShareRoundedUp` |
+| `pressure-product-overflows` | the share is one product, which wraps for a large limit | `Budget.PressureIsComputedWithoutOverflow` |
+| `pressure-range-unchecked` | the budget takes a share of 0 or past 1000 | `Budget.PressureOutsideOneToAThousandIsRefused` |
+| `pressure-limit-unvalidated` | the server takes such a share in its limits | `ServerLimits.APressureShareOutsideOneToAThousandIsRefused` |
+| `pressure-not-set-at-create`, `pressure-not-changed-by-set-limits` | the configured share never reaches the budget | `ServerLimits.ThePressureShareIsTheBudgets` |
+| `loop-cutil-wrong-loop` | the cutil loop handed back is the first loop's, whichever was asked | `ServerLoops.TheCutilLoopOfARunThreadsLoopRunsWorkOnItsThread` |
+| `outstanding-counts-connections-only` | the outstanding count leaves out listeners and loops | `ServerDestroy.OutstandingIsTheCountDestroyRefusesWith` |
 | `proxy-unspec-family-discards` | an `UNSPEC` family's bytes that are not fields are discarded, so a family byte changed to `UNSPEC` hides the checksum that would refuse it | `ProxyV2.AChangedCommandFamilyOrLengthBitIsNeverTaken` |
 
 ## Sources

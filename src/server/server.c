@@ -199,7 +199,9 @@ void gnio_server_config_default(GNIO_ServerConfig * config) {
 
 static bool limits_valid(const GNIO_Limits * l) {
   return l->hold_bytes > 0 && l->hold_bytes <= SIZE_MAX
-      && l->max_output_bytes > 0 && l->max_output_bytes <= SIZE_MAX;
+      && l->max_output_bytes > 0 && l->max_output_bytes <= SIZE_MAX
+      && l->budget_pressure_permille >= 1
+      && l->budget_pressure_permille <= 1000;
 }
 
 GNIO_Result gnio_server_create(const GNIO_ServerConfig * config,
@@ -227,6 +229,8 @@ GNIO_Result gnio_server_create(const GNIO_ServerConfig * config,
     base->free_fn(base->ctx, s);
     return r;
   }
+  (void)gnio_budget_set_pressure(s->budget,
+      config->limits.budget_pressure_permille); // validated above
   s->alloc = gnio_budget_allocator(s->budget);
   s->limits = config->limits;
   s->timeouts = config->timeouts;
@@ -244,11 +248,8 @@ static bool listener_open(const GNIO_Listener * l) {
   return !l->closed;
 }
 
-GNIO_Result gnio_server_destroy(GNIO_Server * s, size_t * out_outstanding) {
-  if (!s) {
-    return GNIO_OK;
-  }
-  lock(s);
+/* What gnio_server_destroy() would wait on. (lock) */
+static size_t outstanding_locked(GNIO_Server * s) {
   size_t outstanding = (size_t)s->stats.connections + s->loop_count
       + s->loops_releasing + s->threads_unjoined;
   for (GNIO_Listener * l = s->listeners; l; l = l->next) {
@@ -256,6 +257,29 @@ GNIO_Result gnio_server_destroy(GNIO_Server * s, size_t * out_outstanding) {
       outstanding++;
     }
   }
+  return outstanding;
+}
+
+size_t gnio_server_outstanding(GNIO_Server * s) {
+  if (!s) {
+    return 0;
+  }
+  lock(s);
+  size_t outstanding = outstanding_locked(s);
+  unlock(s);
+  return outstanding;
+}
+
+GCU_Loop * gnio_loop_cutil(const GNIO_Loop * loop) {
+  return loop ? loop->gcu : NULL;
+}
+
+GNIO_Result gnio_server_destroy(GNIO_Server * s, size_t * out_outstanding) {
+  if (!s) {
+    return GNIO_OK;
+  }
+  lock(s);
+  size_t outstanding = outstanding_locked(s);
   unlock(s);
   if (out_outstanding) {
     *out_outstanding = outstanding;
@@ -300,6 +324,8 @@ GNIO_Result gnio_server_set_limits(GNIO_Server * s, const GNIO_Limits * limits) 
   s->limits = *limits;
   unlock(s);
   gnio_budget_set_limit(s->budget, limits->budget_bytes);
+  (void)gnio_budget_set_pressure(s->budget,
+      limits->budget_pressure_permille); // validated above
   return GNIO_OK;
 }
 
@@ -1076,6 +1102,10 @@ static bool accept_one(GNIO_Listener * l, GCU_Socket * sock,
     COUNT_FIELD(s, refused_stopping);
   } else if (l->proxy && !gnio_prefix_match(l->sources, l->source_count, peer)) {
     COUNT_FIELD(s, refused_source);
+  } else if (gnio_budget_pressed(s->budget)) {
+    // What memory is left goes to the connections already admitted:
+    // finishing them is what frees it.
+    COUNT_FIELD(s, refused_pressure);
   } else if (s->stats.connections >= s->limits.max_connections) {
     COUNT_FIELD(s, refused_total);
   } else {

@@ -213,6 +213,8 @@ typedef struct GNIO_ServerStats {
   uint64_t refused_address;      ///< Closed past `max_connections_per_address`.
   uint64_t refused_proxy;        ///< Closed past `max_connections_per_proxy`.
   uint64_t refused_memory;       ///< Closed for want of memory.
+  /** Closed because the budget was pressed (`budget_pressure_permille`). */
+  uint64_t refused_pressure;
   uint64_t refused_source;       ///< PROXY listener: closed, from an unlisted source.
   uint64_t refused_header;       ///< PROXY listener: no valid header in time.
   uint64_t refused_by_protocol;  ///< Closed because `on_accept` declined.
@@ -233,12 +235,17 @@ typedef struct GNIO_ServerStats {
 GNIO_API void gnio_server_config_default(GNIO_ServerConfig * config);
 
 /**
- * @brief Create a server, with a budget of `limits.budget_bytes`.
+ * @brief Create a server, with a budget of `limits.budget_bytes`, pressed
+ *        at `limits.budget_pressure_permille` of it.
+ *
+ * While the budget is pressed (gnio_budget_pressed()) every listener resets
+ * each connection it accepts, and counts it in `refused_pressure`.
  *
  * @param config The configuration, copied; NULL is the default.
  * @param out_server Receives the server.
- * @return ::GNIO_OK; ::GNIO_ERR_INVALID for a NULL @p out_server or a
- *         `hold_bytes` or `max_output_bytes` of zero; ::GNIO_ERR_OOM.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for a NULL @p out_server, a
+ *         `hold_bytes` or `max_output_bytes` of zero, or a
+ *         `budget_pressure_permille` outside 1 to 1000; ::GNIO_ERR_OOM.
  */
 GNIO_API GNIO_Result gnio_server_create(const GNIO_ServerConfig * config,
     GNIO_Server ** out_server);
@@ -287,6 +294,21 @@ GNIO_API GNIO_Result gnio_server_attach_loop(GNIO_Server * server,
  *         the cutil loop, or let it finish).
  */
 GNIO_API GNIO_Result gnio_server_detach_loop(GNIO_Loop * loop);
+
+/**
+ * @brief The cutil loop behind a server's loop handle: where a protocol
+ *        posts work (gcu_loop_post()) to run on a connection's loop thread.
+ *
+ * A connection's loop is `GNIO_ConnInfo.loop`; this is the way to reach the
+ * loops gnio_server_run_threads() made, which the caller never sees
+ * otherwise. Valid while the handle is: until the loop is detached, which
+ * for a loop of gnio_server_run_threads() is after its last connection has
+ * ended.
+ *
+ * @param loop The handle; NULL gives NULL.
+ * @return The cutil loop, or NULL.
+ */
+GNIO_API GCU_Loop * gnio_loop_cutil(const GNIO_Loop * loop);
 
 /**
  * @brief Run @p count loops on threads of the server's own, each created
@@ -375,13 +397,15 @@ GNIO_API GNIO_Result gnio_listener_address(const GNIO_Listener * listener,
 /**
  * @brief Change the server's limits. The caps apply to connections accepted
  *        from now on, and a lowered cap closes none that are open; the
- *        buffer sizes apply to new connections; the budget's limit changes
- *        at once (gnio_budget_set_limit()). Callable from any thread.
+ *        buffer sizes apply to new connections; the budget's limit and
+ *        pressure share change at once (gnio_budget_set_limit(),
+ *        gnio_budget_set_pressure()). Callable from any thread.
  *
  * @param server The server.
  * @param limits The new limits; copied.
- * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL or a `hold_bytes` or
- *         `max_output_bytes` of zero.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL, a `hold_bytes` or
+ *         `max_output_bytes` of zero, or a `budget_pressure_permille`
+ *         outside 1 to 1000; nothing changes.
  */
 GNIO_API GNIO_Result gnio_server_set_limits(GNIO_Server * server,
     const GNIO_Limits * limits);
@@ -414,6 +438,21 @@ GNIO_API GNIO_Result gnio_server_stop(GNIO_Server * server, uint64_t drain_ms);
  */
 GNIO_API GNIO_Result gnio_server_destroy(GNIO_Server * server,
     size_t * out_outstanding);
+
+/**
+ * @brief How many things the server holds now: the count
+ *        gnio_server_destroy() reports when it refuses, read without
+ *        destroying anything.
+ *
+ * Connections (a hand-off not yet taken is one), listeners not yet closed,
+ * attached loops, detached loops whose cutil loop has not yet let go of the
+ * server's timer, and threads not joined. Callable from any thread; the
+ * count is a snapshot, which loop threads may change at once.
+ *
+ * @param server The server; NULL gives 0.
+ * @return The count; 0 means gnio_server_destroy() would free it now.
+ */
+GNIO_API size_t gnio_server_outstanding(GNIO_Server * server);
 
 /**
  * @brief Read the server's counts.

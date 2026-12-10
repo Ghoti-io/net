@@ -309,6 +309,116 @@ TEST(Budget, ConcurrentAllocationsNeverPassTheLimit) {
   EXPECT_GT(gnio_budget_refused(b.b), 0u) << "the limit was never pressed";
 }
 
+/* ---- Pressure ----------------------------------------------------------------- */
+
+TEST(Budget, PressureDefaultsToSevenEighths) {
+  Budget b(1000);
+  EXPECT_EQ(gnio_budget_pressure(b.b), 875u);
+  EXPECT_EQ(gnio_budget_pressure(b.b),
+      static_cast<uint64_t>(GNIO_BUDGET_PRESSURE_DEFAULT));
+  EXPECT_EQ(gnio_budget_pressure(nullptr), 0u);
+  EXPECT_FALSE(gnio_budget_pressed(nullptr));
+}
+
+// Pressed once the bytes held reach the share of the limit, not a byte
+// before, and no longer once they fall below it.
+TEST(Budget, IsPressedFromTheShareOfTheLimitAndNotBefore) {
+  Budget b(1000);
+  ASSERT_EQ(gnio_budget_set_pressure(b.b, 500), GNIO_OK);
+  EXPECT_FALSE(gnio_budget_pressed(b.b));
+  void * p = b.a()->malloc_fn(b.a()->ctx, 499 - H);
+  ASSERT_NE(p, nullptr);
+  EXPECT_EQ(gnio_budget_in_use(b.b), 499u);
+  EXPECT_FALSE(gnio_budget_pressed(b.b));
+  p = b.a()->realloc_fn(b.a()->ctx, p, 500 - H);
+  ASSERT_NE(p, nullptr);
+  EXPECT_TRUE(gnio_budget_pressed(b.b));
+  p = b.a()->realloc_fn(b.a()->ctx, p, 499 - H);
+  ASSERT_NE(p, nullptr);
+  EXPECT_FALSE(gnio_budget_pressed(b.b));
+  b.a()->free_fn(b.a()->ctx, p);
+  EXPECT_FALSE(gnio_budget_pressed(b.b));
+}
+
+// The share of 999 bytes at 875 thousandths is 874.125 bytes: 874 held has
+// not reached it, and a share truncated to 874 would say it had.
+TEST(Budget, PressureIsReachedAtTheShareRoundedUp) {
+  Budget b(999);
+  void * p = b.a()->malloc_fn(b.a()->ctx, 874 - H);
+  ASSERT_NE(p, nullptr);
+  EXPECT_FALSE(gnio_budget_pressed(b.b));
+  p = b.a()->realloc_fn(b.a()->ctx, p, 875 - H);
+  ASSERT_NE(p, nullptr);
+  EXPECT_TRUE(gnio_budget_pressed(b.b));
+  b.a()->free_fn(b.a()->ctx, p);
+}
+
+// At 1000 thousandths the budget is pressed only when it is full.
+TEST(Budget, AtAThousandItIsPressedOnlyWhenFull) {
+  Budget b(1000);
+  ASSERT_EQ(gnio_budget_set_pressure(b.b, 1000), GNIO_OK);
+  void * p = b.a()->malloc_fn(b.a()->ctx, 999 - H);
+  ASSERT_NE(p, nullptr);
+  EXPECT_FALSE(gnio_budget_pressed(b.b));
+  p = b.a()->realloc_fn(b.a()->ctx, p, 1000 - H);
+  ASSERT_NE(p, nullptr);
+  EXPECT_TRUE(gnio_budget_pressed(b.b));
+  b.a()->free_fn(b.a()->ctx, p);
+}
+
+// The share of a large limit is computed without the product limit *
+// permille, which wraps: each pair below wraps to exactly 0 (a budget
+// pressed by any block), where the true share is above 10^16 bytes.
+TEST(Budget, PressureIsComputedWithoutOverflow) {
+  static_assert(sizeof(size_t) == 8 || sizeof(size_t) == 4, "size_t");
+  if (sizeof(size_t) < 8) {
+    GTEST_SKIP() << "the limits below pass a 32-bit size_t";
+  }
+  const struct {
+    uint64_t limit;
+    uint64_t permille;
+  } cases[] = {{uint64_t{1} << 61, 8}, {uint64_t{1} << 62, 4},
+      {uint64_t{1} << 63, 2}, {uint64_t{1} << 63, 500}};
+  for (const auto & k : cases) {
+    Budget b(k.limit);
+    ASSERT_EQ(gnio_budget_set_pressure(b.b, k.permille), GNIO_OK);
+    void * p = b.a()->malloc_fn(b.a()->ctx, 4096);
+    ASSERT_NE(p, nullptr);
+    EXPECT_FALSE(gnio_budget_pressed(b.b)) << k.limit << " " << k.permille;
+    b.a()->free_fn(b.a()->ctx, p);
+  }
+}
+
+TEST(Budget, AZeroLimitIsAlwaysPressed) {
+  Budget b(0);
+  EXPECT_TRUE(gnio_budget_pressed(b.b));
+}
+
+// A lowered limit presses the budget at once, with nothing allocated anew.
+TEST(Budget, ALoweredLimitPressesAtOnce) {
+  Budget b(10000);
+  void * p = b.a()->malloc_fn(b.a()->ctx, 1000);
+  ASSERT_NE(p, nullptr);
+  EXPECT_FALSE(gnio_budget_pressed(b.b));
+  gnio_budget_set_limit(b.b, 1000 + H);
+  EXPECT_TRUE(gnio_budget_pressed(b.b));
+  gnio_budget_set_limit(b.b, 10000);
+  EXPECT_FALSE(gnio_budget_pressed(b.b));
+  b.a()->free_fn(b.a()->ctx, p);
+}
+
+TEST(Budget, PressureOutsideOneToAThousandIsRefused) {
+  Budget b(1000);
+  ASSERT_EQ(gnio_budget_set_pressure(b.b, 600), GNIO_OK);
+  EXPECT_EQ(gnio_budget_set_pressure(b.b, 0), GNIO_ERR_INVALID);
+  EXPECT_EQ(gnio_budget_set_pressure(b.b, 1001), GNIO_ERR_INVALID);
+  EXPECT_EQ(gnio_budget_set_pressure(b.b, UINT64_MAX), GNIO_ERR_INVALID);
+  EXPECT_EQ(gnio_budget_pressure(b.b), 600u);
+  EXPECT_EQ(gnio_budget_set_pressure(nullptr, 500), GNIO_ERR_INVALID);
+  EXPECT_EQ(gnio_budget_set_pressure(b.b, 1), GNIO_OK);
+  EXPECT_EQ(gnio_budget_pressure(b.b), 1u);
+}
+
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

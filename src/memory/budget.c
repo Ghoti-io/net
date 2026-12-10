@@ -55,6 +55,7 @@ struct GNIO_Budget {
   GCU_Atomic_Size held;
   GCU_Atomic_Size peak;
   GCU_Atomic_Size refused;
+  GCU_Atomic_Size pressure; // thousandths of the limit; 1 to 1000
 };
 
 static void refuse(GNIO_Budget * budget) {
@@ -234,6 +235,7 @@ GNIO_Result gnio_budget_create(const GNIO_Allocator * base,
   gcu_atomic_size_init(&budget->held, 0);
   gcu_atomic_size_init(&budget->peak, 0);
   gcu_atomic_size_init(&budget->refused, 0);
+  gcu_atomic_size_init(&budget->pressure, GNIO_BUDGET_PRESSURE_DEFAULT);
   *out_budget = budget;
   return GNIO_OK;
 }
@@ -277,6 +279,41 @@ size_t gnio_budget_limit(const GNIO_Budget * budget) {
 
 size_t gnio_budget_refused(const GNIO_Budget * budget) {
   return budget ? gcu_atomic_size_load(&budget->refused) : 0;
+}
+
+GNIO_Result gnio_budget_set_pressure(GNIO_Budget * budget,
+    uint64_t permille) {
+  if (!budget || permille == 0 || permille > 1000) {
+    return GNIO_ERR_INVALID;
+  }
+  gcu_atomic_size_store(&budget->pressure, (size_t)permille);
+  return GNIO_OK;
+}
+
+uint64_t gnio_budget_pressure(const GNIO_Budget * budget) {
+  return budget ? gcu_atomic_size_load(&budget->pressure) : 0;
+}
+
+/*
+ * The pressure share of the limit, rounded up: limit * permille / 1000
+ * without the product, which can pass SIZE_MAX. Splitting the limit into
+ * whole thousands and a remainder keeps each part in range, and rounding up
+ * the remainder's share makes "reach" exact: the bytes held are at least
+ * the share itself, not its truncation.
+ */
+static size_t pressure_bytes(size_t limit, size_t permille) {
+  size_t thousands = limit / 1000;
+  size_t rest = limit % 1000;
+  return thousands * permille + (rest * permille + 999) / 1000;
+}
+
+bool gnio_budget_pressed(const GNIO_Budget * budget) {
+  if (!budget) {
+    return false;
+  }
+  size_t limit = gcu_atomic_size_load(&budget->limit);
+  size_t permille = gcu_atomic_size_load(&budget->pressure);
+  return gcu_atomic_size_load(&budget->held) >= pressure_bytes(limit, permille);
 }
 
 size_t gnio_budget_overhead(void) {

@@ -808,6 +808,71 @@ plant adopt-takes-a-non-listener src/server/server.c testServer \
   '      gcu_socket_adopt(&sock, copy, GCU_SOCKET_ADOPT_LISTENER, s->alloc));' \
   '      gcu_socket_adopt(&sock, copy, GCU_SOCKET_ADOPT_STREAM, s->alloc));'
 
+# A pressed budget does not stop the listener: new connections take the
+# memory the open ones need to finish.
+plant pressure-not-refused src/server/server.c testServer \
+  'ServerLimits.APressedBudgetRefusesNewConnectionsAndServesOpenOnes' \
+  '  } else if (gnio_budget_pressed(s->budget)) {' \
+  '  } else if (false) {'
+
+# The share is truncated, not rounded up: a budget short of its share by
+# less than a byte reads as pressed.
+plant pressure-share-truncated src/memory/budget.c testBudget \
+  'Budget.PressureIsReachedAtTheShareRoundedUp' \
+  '(rest * permille + 999) / 1000' \
+  '(rest * permille) / 1000'
+
+# The share is computed as one product, which wraps for a large limit.
+plant pressure-product-overflows src/memory/budget.c testBudget \
+  'Budget.PressureIsComputedWithoutOverflow' \
+  '  return thousands * permille + (rest * permille + 999) / 1000;' \
+  '  (void)thousands;
+  (void)rest;
+  return limit * permille / 1000;'
+
+# The budget takes any share, 0 (always pressed) and past 1000 (never).
+plant pressure-range-unchecked src/memory/budget.c testBudget \
+  'Budget.PressureOutsideOneToAThousandIsRefused' \
+  '  if (!budget || permille == 0 || permille > 1000) {' \
+  '  if (!budget) {'
+
+# The server takes any share in its limits.
+plant pressure-limit-unvalidated src/server/server.c testServer \
+  'ServerLimits.APressureShareOutsideOneToAThousandIsRefused' \
+  '      && l->budget_pressure_permille >= 1
+      && l->budget_pressure_permille <= 1000;' \
+  ';'
+
+# The configured share never reaches the budget at creation.
+plant pressure-not-set-at-create src/server/server.c testServer \
+  'ServerLimits.ThePressureShareIsTheBudgets' \
+  '  (void)gnio_budget_set_pressure(s->budget,
+      config->limits.budget_pressure_permille); // validated above' \
+  ''
+
+# A changed share never reaches the budget.
+plant pressure-not-changed-by-set-limits src/server/server.c testServer \
+  'ServerLimits.ThePressureShareIsTheBudgets' \
+  '  (void)gnio_budget_set_pressure(s->budget,
+      limits->budget_pressure_permille); // validated above' \
+  ''
+
+# The cutil loop handed back is the first loop's, whichever was asked for.
+plant loop-cutil-wrong-loop src/server/server.c testServer \
+  'ServerLoops.TheCutilLoopOfARunThreadsLoopRunsWorkOnItsThread' \
+  '  return loop ? loop->gcu : NULL;' \
+  '  return loop ? loop->server->loops->gcu : NULL;'
+
+# The outstanding count leaves out what is not a connection.
+plant outstanding-counts-connections-only src/server/server.c testServer \
+  'ServerDestroy.OutstandingIsTheCountDestroyRefusesWith' \
+  '  size_t outstanding = outstanding_locked(s);
+  unlock(s);
+  return outstanding;' \
+  '  size_t outstanding = (size_t)s->stats.connections;
+  unlock(s);
+  return outstanding;'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

@@ -36,6 +36,7 @@
 
 #include <ghoti.io/net/allocator.h>
 #include <ghoti.io/net/core.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -147,6 +148,55 @@ GNIO_API size_t gnio_budget_peak(const GNIO_Budget * budget);
  * @return The limit in bytes.
  */
 GNIO_API size_t gnio_budget_limit(const GNIO_Budget * budget);
+
+/**
+ * @brief The share of the limit at which the budget counts as pressed: the
+ *        default, in thousandths, for a budget gnio_budget_set_pressure()
+ *        has not changed. 875, seven-eighths.
+ */
+#define GNIO_BUDGET_PRESSURE_DEFAULT 875
+
+/**
+ * @brief Set the share of the limit at which the budget is pressed.
+ *
+ * The budget is pressed (gnio_budget_pressed()) once the bytes it holds reach
+ * @p permille thousandths of its limit. A server refuses new connections
+ * while its budget is pressed, so that what memory is left goes to the
+ * connections already admitted, whose finishing is what frees it. Applies at
+ * once, from any thread.
+ *
+ * @param budget The budget.
+ * @param permille Thousandths of the limit, 1 to 1000; 1000 is pressed only
+ *        when the budget is full.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for a NULL @p budget, or a
+ *         @p permille of 0 or above 1000, and nothing changes.
+ */
+GNIO_API GNIO_Result gnio_budget_set_pressure(GNIO_Budget * budget,
+    uint64_t permille);
+
+/**
+ * @brief The share of the limit at which the budget is pressed, in
+ *        thousandths.
+ *
+ * @param budget The budget; NULL gives 0.
+ * @return The value gnio_budget_set_pressure() last set, or
+ *         ::GNIO_BUDGET_PRESSURE_DEFAULT.
+ */
+GNIO_API uint64_t gnio_budget_pressure(const GNIO_Budget * budget);
+
+/**
+ * @brief Whether the budget is pressed: the bytes it holds now
+ *        (gnio_budget_in_use()) are at least the pressure share of its
+ *        limit, rounded up to a whole byte.
+ *
+ * A budget whose limit is 0 is always pressed. The answer reads two counts
+ * that other threads may be changing, so it is a snapshot: right for the
+ * moment it was read, and a guide, not a promise, for the next allocation.
+ *
+ * @param budget The budget; NULL gives false.
+ * @return true when pressed.
+ */
+GNIO_API bool gnio_budget_pressed(const GNIO_Budget * budget);
 
 /**
  * @brief How many allocations the budget has refused: past the limit, or too
