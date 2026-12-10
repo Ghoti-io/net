@@ -146,6 +146,9 @@ int main(void) {
   resource ran out, 10 ms doubling to 1 s; PROXY listeners that take the
   header from listed sources only and report the client it names; and a
   stop that always finishes, with a drain time.
+- `inherit.h`: `gnio_inherited_from_environment`, the listening sockets a
+  service manager passed (`LISTEN_FDS`, `LISTEN_FDNAMES`), taken only when
+  `LISTEN_PID` (and, on Linux, `LISTEN_PIDFDID`) names this process.
 - `net.h` includes everything.
 
 The design, and the conventions the code to come will follow, are in

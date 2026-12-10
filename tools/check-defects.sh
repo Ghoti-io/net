@@ -524,6 +524,21 @@ plant stop-waits-on-connection src/server/server.c testServer \
 ' \
   ''
 
+# Inherited descriptors.
+
+# Variables a parent left set are taken as this process's.
+plant inherited-pid-unchecked src/inherit/inherit.c testInherit \
+  'Inherited.MeantForAnotherProcessIsNone' \
+  '  } else if (pid != (uint64_t)getpid()
+      || (pidfd_text && !pidfd_matches(pidfd))) {' \
+  '  } else if (pidfd_text && !pidfd_matches(pidfd)) {'
+
+# The descriptors are left inheritable, and pass on to every child.
+plant inherited-left-inheritable src/inherit/inherit.c testInherit \
+  'Inherited.DescriptorsAreFoundNamedAndCloseOnExec' \
+  '        if (flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) != 0) {' \
+  '        if (flags < 0) {'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

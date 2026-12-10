@@ -135,6 +135,8 @@ this list grows with it.
   own, listeners (bound here or adopted), accept with its backoff, the
   hand-off to the least-loaded loop, the caps, PROXY listeners, the socket
   transport, stop and destroy (see *Listening*).
+- Inherited listening sockets, `gnio_inherited_from_environment` (see
+  *Listening*).
 - Unit tests of all of the above. The connection's mechanisms are tested
   through the scripted transport with a protocol that records each callback,
   so that a test can assert the exact order of events; the toy line protocol
@@ -651,6 +653,24 @@ stop (or by a fatal accept error) once nothing of it is in flight, and stays
 in the server's list until the server is destroyed, so that a connection may
 keep its name.
 
+**Inherited sockets.** `gnio_inherited_from_environment` reads what a
+service manager passed, as sd_listen_fds(3) describes it: `LISTEN_FDS`
+descriptors from 3 on, named by `LISTEN_FDNAMES` (colon-separated, one per
+descriptor; "unknown" for each when it is not set). The variables are this
+process's only when `LISTEN_PID` is its process ID and, where the system gives
+a process a pidfd (Linux), `LISTEN_PIDFDID`, if set, is the inode of its
+pidfd; otherwise they were left for another process (a parent that did not
+unset them), and nothing is taken or changed. Each descriptor taken is set
+close-on-exec, so it is not passed on again; with `unset_environment` the four
+variables are removed whatever the result. A variable that is not a decimal
+number, a count running past the largest descriptor, or names that are not
+one per descriptor are `GNIO_ERR_FORMAT`: a broken environment is reported,
+not read as no sockets. Nothing is checked here beyond that: each descriptor
+goes to `gnio_server_adopt_listener`, whose checks are cutil's. On Windows a
+service is not passed sockets this way, and the call is
+`GNIO_ERR_UNSUPPORTED`; a parent there passes a socket with cutil's
+`gcu_socket_share`.
+
 **PROXY listeners.** A listener with `proxy_protocol` takes a connection
 only from a source on its list (prefixes; an IPv4 prefix also matches the
 IPv4-mapped form). The header is required: the first bytes are read, under
@@ -876,6 +896,8 @@ rules out:
 | `proxy-sniffed` | bytes that are not a PROXY header are taken for a client that sent none | `ServerProxy.ANoHeaderConnectionIsRefusedNotGuessed` |
 | `timer-leaked-per-connection` | a closed connection's timer is left running, and holds its state until it fires | `ServerTimers.AnEndedConnectionLeavesNoTimer` |
 | `stop-waits-on-connection` | the drain time passes and no connection is ended | `ServerStop.TheDrainTimeEndsEveryConnection` |
+| `inherited-pid-unchecked` | variables a parent left set are taken as this process's | `Inherited.MeantForAnotherProcessIsNone` |
+| `inherited-left-inheritable` | inherited descriptors are not set close-on-exec | `Inherited.DescriptorsAreFoundNamedAndCloseOnExec` |
 | `fuzz-output-bound` | as `write-past-output-bound` | `fuzz_net_stream`: output bound |
 | `fuzz-write-after-end` | a write after the end is accepted | `fuzz_net_stream`: use after close |
 | `fuzz-callback-after-end` | the end is reported again by a later call | `fuzz_net_stream`: use after close |
@@ -924,6 +946,8 @@ the text it was written from:
   connection's pending network error (see *Listening*).
 - Winsock's `AcceptEx` page (`winsock-acceptex.html`) and its error codes
   (`winsock-error-codes.html`): the same on Windows.
+- sd_listen_fds(3) (`sd_listen_fds.html`): the variables a service manager
+  passes listening sockets in (see *Listening*).
 
 ## Conventions the code will follow
 
