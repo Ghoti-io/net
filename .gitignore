@@ -12,3 +12,6 @@ docs
 # Python
 **/__pycache__
 *.pyc
+
+# Specification texts, fetched by tools/specs/fetch.sh
+.specs

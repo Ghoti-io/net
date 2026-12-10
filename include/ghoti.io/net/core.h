@@ -21,13 +21,15 @@
 /**
  * @file core.h
  *
- * Result codes and the version this build reports.
+ * Result codes, the limits and timeouts, and the version this build reports.
  */
 
 #ifndef GHOTI_IO_GNIO_CORE_H
 #define GHOTI_IO_GNIO_CORE_H
 
 #include <ghoti.io/net/macros.h>
+
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -37,11 +39,11 @@ extern "C" {
  * @brief Result of an operation.
  *
  * Zero is success. ::GNIO_RESULT_COUNT closes the enum so that a test can
- * check the string table is complete. This is the vocabulary the Ghoti.io
- * libraries share, in their order, so a value means the same thing in each of
- * them. No function of this library returns one yet, because none of them can
- * fail; a code this library comes to need is added before
- * ::GNIO_RESULT_COUNT, so the values here keep their numbers.
+ * check the string table is complete. The first nine are the vocabulary the
+ * Ghoti.io libraries share, in their order, so a value means the same thing in
+ * each of them. ::GNIO_ERR_CANCELLED is this library's one addition, appended
+ * after them so that they keep their numbers; a code this library comes to
+ * need later is added before ::GNIO_RESULT_COUNT for the same reason.
  */
 typedef enum {
   GNIO_OK = 0,          ///< Operation succeeded.
@@ -53,6 +55,15 @@ typedef enum {
   GNIO_ERR_OOM,         ///< The allocator returned NULL.
   GNIO_ERR_INVALID,     ///< A caller-supplied argument is wrong.
   GNIO_ERR_INTERNAL,    ///< The library's own invariant failed; a bug.
+  /**
+   * The operation was withdrawn before it finished, by its caller or by the
+   * object it was waiting on going away: a lookup canceled, a socket handed
+   * to an event loop that stopped before taking it. It is not a failure of
+   * the operation itself, and a caller that canceled must not treat it as
+   * one. Nothing built so far returns it; `documentation/design.md`, under
+   * *Results*, says which calls will.
+   */
+  GNIO_ERR_CANCELLED,
   GNIO_RESULT_COUNT     ///< Number of result codes; not itself one.
 } GNIO_Result;
 
@@ -64,6 +75,86 @@ typedef enum {
  *         has its own, and a value outside the enum is "Unknown error".
  */
 GNIO_API const char * gnio_result_string(GNIO_Result result);
+
+/**
+ * @brief Caps on what a peer, or many peers, can make the library hold.
+ *
+ * Every field is a `uint64_t` (a count or a number of bytes) so that the
+ * struct has no padding and one test can see that gnio_limits_default() sets
+ * every field. Each default and its reason is in `documentation/design.md`,
+ * under *Limits and timeouts*. A field that belongs to a mechanism built in a
+ * later stage (listeners, TLS) is a setting already, so that a caller's
+ * configuration does not change shape when the mechanism arrives; the
+ * mechanism that reads it is named on the field.
+ */
+typedef struct {
+  /** Connections open at once, in total (read by the listener). 10,000. */
+  uint64_t max_connections;
+  /**
+   * Connections open at once from one client address: an IPv4-mapped IPv6
+   * address counts as its IPv4 address, and IPv6 is keyed per /64 (read by
+   * the listener). 256.
+   */
+  uint64_t max_connections_per_address;
+  /**
+   * Connections open at once from one trusted proxy whose clients are named
+   * only per request, inside the protocol (read by the listener). 10,000.
+   */
+  uint64_t max_connections_per_proxy;
+  /** TLS handshakes in progress at once on one event loop (read by TLS
+   *  wrapping). 256. */
+  uint64_t max_handshakes_per_loop;
+  /**
+   * The holding buffer: bytes read from the peer while the protocol has
+   * paused reading, so that a close or reset is still seen. Allocated through
+   * the connection's allocator, so counted in its budget. At least 1.
+   * 16 KiB.
+   */
+  uint64_t hold_bytes;
+  /**
+   * Bytes of output a connection holds that the peer has not yet taken. A
+   * write that would pass it is refused whole with ::GNIO_ERR_LIMIT. At
+   * least 1. 64 KiB.
+   */
+  uint64_t max_output_bytes;
+  /** Bytes read and discarded during a staged (lingering) close (read by the
+   *  staged close). 64 KiB. */
+  uint64_t linger_bytes;
+  /** The memory budget shared by everything a server holds, in bytes; see
+   *  gnio_budget_create(). 512 MiB. */
+  uint64_t budget_bytes;
+} GNIO_Limits;
+
+/**
+ * @brief Set every field of @p limits to its default.
+ *
+ * @param limits The struct to fill; NULL does nothing.
+ */
+GNIO_API void gnio_limits_default(GNIO_Limits * limits);
+
+/**
+ * @brief How long the library waits on a peer, in milliseconds.
+ *
+ * These are the timeouts no protocol owns. A protocol's own (a request head,
+ * an idle connection) are its own settings, built on the per-connection
+ * deadline and progress rates of `conn.h`. Every field is a `uint64_t`, as in
+ * ::GNIO_Limits, and each default's reason is in `documentation/design.md`.
+ */
+typedef struct {
+  /** From accept to the end of the TLS handshake, a revocation suspension
+   *  included (read by TLS wrapping). 10 s. */
+  uint64_t handshake_ms;
+  /** How long a staged (lingering) close reads before it closes (read by the
+   *  staged close). 2 s. */
+  uint64_t linger_ms;
+} GNIO_Timeouts;
+
+/**
+ * @brief Set every field of @p timeouts to its default.
+ *
+ * @param timeouts The struct to fill; NULL does nothing.
+ */
+GNIO_API void gnio_timeouts_default(GNIO_Timeouts * timeouts);
 
 /**
  * @brief The version of the library that is linked.

@@ -1,7 +1,9 @@
 # Net: design
 
-**Status:** design. The library is a scaffold: apart from *What exists*, this
-document describes what is planned, and none of it is implemented yet.
+**Status:** in progress. The first stage - streams, memory, deadlines and the
+test seam - is being built; *What exists* lists what is done. Everything else
+here (listening, TLS wrapping, dialing, fibers) is design, built in later
+stages.
 
 ## Purpose
 
@@ -100,10 +102,14 @@ build.
 
 ## What exists
 
-- The result vocabulary, `GNIO_Result`, with `gnio_result_string`. It is the
-  one every Ghoti.io library shares, in the same order; nothing returns a
-  result yet, and a code this library comes to need is added before
-  `GNIO_RESULT_COUNT`.
+The first stage (streams, memory, deadlines and the test seam) is being built;
+this list grows with it.
+
+- The result vocabulary, `GNIO_Result`, with `gnio_result_string`: the nine
+  codes every Ghoti.io library shares, in the same order, then
+  `GNIO_ERR_CANCELLED` (see *Results*).
+- `GNIO_Limits` and `GNIO_Timeouts` with `gnio_limits_default` and
+  `gnio_timeouts_default` (see *Limits and timeouts*).
 - The version: `GNIO_VERSION_MAJOR`, `_MINOR`, `_PATCH`, `_STRING` and
   `_NUMBER` for the headers, and `gnio_version_string` and
   `gnio_version_number` for the linked library. The version and the symbol
@@ -113,8 +119,93 @@ build.
 - `GNIO_Allocator`, cutil's `GCU_Allocator` under this library's name, and
   `gnio_allocator_default`.
 - Unit tests of all of the above; a fuzz harness, `tests/fuzz/fuzz_core.cpp`,
-  that drives the same entry points until the first function that reads input
-  brings a harness for its format; and the gates `make test` runs.
+  that drives the same entry points until the stream harness replaces it; the
+  gates `make test` runs, among them `check-defects` (see *Plants*) and
+  `fuzz-replay`; and `tools/specs/fetch.sh`, which downloads the texts cited
+  here and checks them against their pins (see *Sources*).
+
+## Results
+
+A function that can fail returns `GNIO_Result`. The first nine codes are the
+suite's shared vocabulary in its order, so that a value means the same thing
+whichever library returned it. One code is added after them, so that they keep
+their numbers:
+
+- `GNIO_ERR_CANCELLED` (9): the operation was withdrawn before it finished, by
+  its caller or because the object it was waiting on went away. A connection
+  layer has operations that end that way without anything failing: a lookup
+  the dialer no longer needs once another address family answered first, and a
+  socket handed to an event loop that stopped before taking it. Folding that
+  into `GNIO_ERR_IO` would make a caller that canceled on purpose treat its own
+  decision as a fault, and folding it into `GNIO_OK` would report work that
+  never happened. It is returned by the socket hand-off (listeners) and by
+  resolver lookups (dialing), each built in a later stage; nothing built so far
+  returns it.
+
+The shape libraries also append a code with this name, after a
+`ERR_REFUSED` this library does not have, so the number differs between them:
+compare a result with its library's own constant, never with a number.
+
+## Limits and timeouts
+
+`GNIO_Limits` caps what a peer, or many peers, can make the library hold, and
+`GNIO_Timeouts` bounds how long the library waits on a peer where no protocol
+owns the wait. Each has a `_default()` that sets every field, and a test fills
+the struct with two different byte patterns before calling it and requires the
+same result, so that a field `_default()` forgets is found rather than left
+holding whatever the caller's memory held. Every field is a `uint64_t`, so the
+structs have no padding for that comparison to read, and a test's
+`static_assert` on their size fails to compile when a field is added without
+its expected value.
+
+A protocol's own timeouts (a request head, an idle connection, a body's
+progress) are the protocol's settings, built on the deadline and progress
+rates of a connection (see *Deadlines and progress*). Fields read by a
+mechanism a later stage builds are settings already, so that a configuration
+does not change shape when the mechanism arrives.
+
+| Field | Default | Read by | Why this number |
+| --- | --- | --- | --- |
+| `max_connections` | 10,000 | listeners | Tight enough that a slow-client attack costs the attacker connections it has to keep open, loose enough for the population one server process sees; with every connection holding a full holding buffer and output buffer (80 KiB) it is 800 MiB of buffers, which the budget refuses before the cap is reached, so the budget and not this cap bounds memory |
+| `max_connections_per_address` | 256 | listeners | One client opens a few connections (a browser six per origin, an HTTP/2 client one), but many users can share one address behind a NAT gateway; 256 lets such a population through while one address can hold at most 2.56% of the total. An IPv4-mapped IPv6 address counts as its IPv4 address, and IPv6 is keyed per /64, the smallest prefix one subscriber is usually given |
+| `max_connections_per_proxy` | 10,000 | listeners | A trusted proxy whose clients are named only per request, inside the protocol, carries many clients on its own address; the per-address cap would starve them, so it is bounded by the total instead |
+| `max_handshakes_per_loop` | 256 | TLS wrapping | A handshake does public-key work on the loop's thread; 256 in progress bounds what a flood of handshakes can queue on one loop while a reconnect burst still gets through |
+| `hold_bytes` | 16 KiB | connections | The holding read (see *Streams*): 2^14 bytes is the largest TLS record's plaintext (RFC 8446, section 5.1), so a paused protocol never holds less than a whole record, and 10,000 paused connections hold 160 MiB |
+| `max_output_bytes` | 64 KiB | connections | The output a connection holds for a peer that has not taken it. It must hold whole the largest unit a protocol here writes at once: a full TLS record with its overhead, or HTTP/2's default 65,535-byte flow-control window. Beyond that a larger buffer adds no throughput (the operating system's send buffer is behind it) and only lets a peer that does not read pin more memory. Not among the plan's proposals; settled by that reasoning |
+| `linger_bytes` | 64 KiB | the staged close | After closing for writing, the bytes read and discarded so that a client's request still in flight does not reach a closed socket, whose reset could destroy the response before the client reads it; 64 KiB covers a pipelined burst without reading an upload to its end |
+| `budget_bytes` | 512 MiB | the budget | Bounds everything a server holds (see *Memory*): room for 10,000 connections' holding buffers (160 MiB) and their TLS state with headroom, while staying well inside a small host's memory |
+
+| Field | Default | Read by | Why this number |
+| --- | --- | --- | --- |
+| `handshake_ms` | 10 s | TLS wrapping | Accept to the end of the handshake, a revocation suspension included: several round trips and retransmissions over a slow, lossy link, plus a revocation fetch, fit; an attacker holding a handshake open costs a connection for at most this long |
+| `linger_ms` | 2 s | the staged close | Long enough for the request bytes already in flight to arrive over a slow path; the close happens then whatever the peer does |
+
+## Plants
+
+A test is a gate only once it has been seen to fail. `tools/check-defects.sh`
+(run by `make test` as `check-defects`) copies the tree, plants one defect at a
+time by an exact textual edit, and requires that the test written for it fails,
+naming that test, while the unpatched copy passes. The script is the plant list;
+each plant stands for a defect the design above rules out:
+
+| Plant | The defect | Caught by |
+| --- | --- | --- |
+| `default-field-unset` | `gnio_limits_default` forgets a field | `LimitsDefault.SetsEveryFieldWhateverTheStructHeldBefore` |
+
+## Sources
+
+`tools/specs/fetch.sh` (or `make specs`) downloads the specification texts this
+document cites into `.specs/` (not tracked) and checks each against the
+SHA-256 pinned in `tools/specs/SHA256SUMS`, so that a citation is read against
+the text it was written from:
+
+- RFC 9293, TCP: section 3.6, closing one direction at a time, and that the
+  peer's close is signaled "even if no RECEIVEs are outstanding" (the holding
+  read); section 3.6.1, half-closed connections.
+- RFC 3207, SMTP over TLS: section 4.2, the command-injection rule the toy line
+  protocol's reserved `STARTTLS` exists to exercise.
+- RFC 5321, SMTP: section 4.2, the reply-code shape the toy line protocol
+  borrows.
 
 ## Conventions the code will follow
 
@@ -124,10 +215,9 @@ build.
 - **Allocation.** Everything allocated for a caller goes through the allocator
   the caller gave, NULL meaning `gnio_allocator_default()`, and is freed by the
   matching `_free` or `_destroy`. Nothing calls `malloc` directly.
-- **Limits.** Every quantity a peer or an input can make unbounded gets a cap
-  in a `GNIO_Limits` structure with a `gnio_limits_default()` initializer,
-  added with the first code that meets such a quantity. Exceeding a cap is
-  `GNIO_ERR_LIMIT`, never a silent truncation.
+- **Limits.** Every quantity a peer or an input can make unbounded has a cap
+  in `GNIO_Limits`, with a `gnio_limits_default()` initializer. Exceeding a
+  cap is `GNIO_ERR_LIMIT`, never a silent truncation.
 - **Threads.** An object is used from one thread at a time unless its header
   says otherwise.
 - **Names.** Every public type, function and macro starts with `GNIO_` or

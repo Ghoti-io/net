@@ -21,7 +21,7 @@
 /**
  * @file
  *
- * Result strings.
+ * Result strings, and the default limits and timeouts.
  */
 
 #include <ghoti.io/net/macros.h>
@@ -48,8 +48,34 @@ const char * gnio_result_string(GNIO_Result result) {
     return "Invalid argument";
   case GNIO_ERR_INTERNAL:
     return "Internal error";
+  case GNIO_ERR_CANCELLED:
+    return "Operation cancelled";
   case GNIO_RESULT_COUNT:
     break;
   }
   return "Unknown error";
+}
+
+void gnio_limits_default(GNIO_Limits * limits) {
+  if (!limits) {
+    return;
+  }
+  // The reasons for each number are in documentation/design.md, "Limits and
+  // timeouts"; a change here changes that table in the same commit.
+  limits->max_connections = 10000;
+  limits->max_connections_per_address = 256;
+  limits->max_connections_per_proxy = 10000;
+  limits->max_handshakes_per_loop = 256;
+  limits->hold_bytes = 16u * 1024u;
+  limits->max_output_bytes = 64u * 1024u;
+  limits->linger_bytes = 64u * 1024u;
+  limits->budget_bytes = (uint64_t)512u * 1024u * 1024u;
+}
+
+void gnio_timeouts_default(GNIO_Timeouts * timeouts) {
+  if (!timeouts) {
+    return;
+  }
+  timeouts->handshake_ms = 10000;
+  timeouts->linger_ms = 2000;
 }

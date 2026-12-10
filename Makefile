@@ -199,7 +199,7 @@ endif
 INCLUDE := -I include/ -I $(GEN_DIR)/
 
 # libver-gen writes the generated header, which needs no dependency.
-DEPLESS_GOALS := docs docs-pdf clean fuzz-clean cloc help libver-gen
+DEPLESS_GOALS := docs docs-pdf clean fuzz-clean cloc help libver-gen specs
 ifeq ($(filter-out $(DEPLESS_GOALS),$(or $(MAKECMDGOALS),all)),)
 SKIP_DEP_CHECK := 1
 endif
@@ -223,7 +223,8 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 #
 # coverage clears this: --coverage links the gcov runtime, whose mangle_path
 # check-symbols is right to reject in a shipping library.
-TEST_GATES ?= check-symbols check-aliasing check-stamps check-edges examples check-sanitizer-build
+TEST_GATES ?= check-symbols check-aliasing check-stamps check-edges examples check-sanitizer-build \
+	fuzz-replay check-defects
 
 VALGRIND_FLAGS := --leak-check=full --show-leak-kinds=definite,indirect,possible --track-origins=yes --error-exitcode=1
 
@@ -340,6 +341,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
 
 .PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges
+.PHONY: check-defects fuzz-replay specs
 .PHONY: libver-gen
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
@@ -401,6 +403,41 @@ check-stamps: ## Fail if a compile rule names no flags stamp, or a stamp omits a
 check-edges: $(APP_DIR)/$(TARGET) ## Fail on an #include or NEEDED edge outside EDGES_ALLOWED
 	@tools/check-edges.sh --allowed '$(EDGES_ALLOWED)' --self $(PROJECT) --includes .
 	@tools/check-edges.sh --allowed '$(EDGES_ALLOWED)' --self $(PROJECT) --links $(APP_DIR)
+
+# The tests are a gate only if they are seen to fail. tools/check-defects.sh
+# copies the tree, plants each defect it lists, and requires that the test
+# written for it fails (and that the unpatched copy passes). It is not a
+# prerequisite of anything it needs: it builds its copies itself, so it works
+# on a tree nobody has built.
+specs: ## Download the cited specification texts into .specs/ and check their pins
+	@tools/specs/fetch.sh
+
+check-defects: ## Fail unless the tests catch each planted defect
+	@tools/check-defects.sh "$(MAKE)" "$(BUILD_DIR)" $(if $(PREFIX),PREFIX=$(PREFIX))
+
+# Every fuzz harness, built with the ordinary compiler and flags and no
+# libFuzzer, fed each file of its own corpus once. A harness aborts when an
+# invariant fails, so this is the corpus as a regression test inside `make
+# test`, which a campaign (`make fuzz`, clang) is not. It fails on an empty
+# corpus: a replay over nothing reports success over a population of zero.
+FUZZ_HARNESSES := $(sort $(wildcard tests/fuzz/fuzz_*.cpp))
+FUZZ_REPLAYS := $(patsubst tests/fuzz/fuzz_%.cpp,$(APP_DIR)/fuzz/replay_%$(EXE_EXTENSION),$(FUZZ_HARNESSES))
+-include $(patsubst %$(EXE_EXTENSION),%.d,$(FUZZ_REPLAYS))
+
+$(APP_DIR)/fuzz/replay_%$(EXE_EXTENSION): tests/fuzz/fuzz_%.cpp tests/fuzz/replay_main.cpp \
+		$(APP_DIR)/$(STATIC_TARGET) $(FLAGS_STAMP) | $(APP_DIR)/$(TARGET) $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDE) -Itests -MMD -MP -MF $(APP_DIR)/fuzz/replay_$*.d -o $@ $< tests/fuzz/replay_main.cpp $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
+
+fuzz-replay: $(FUZZ_REPLAYS) ## Feed every corpus file once through its fuzz harness
+	@for r in $(FUZZ_REPLAYS); do \
+		name=$$(basename $$r $(EXE_EXTENSION) | sed 's/^replay_//'); \
+		inputs=$$(find $(FUZZ_CORPUS)/$$name -type f 2>/dev/null | sort); \
+		if [ -z "$$inputs" ]; then \
+			printf 'fuzz-replay: no corpus files for %s; this measures nothing\n' "$$name" >&2; exit 1; \
+		fi; \
+		LD_LIBRARY_PATH="$(TEST_LD_PATH)" $$r $$inputs || { printf 'fuzz-replay: %s failed\n' "$$name" >&2; exit 1; }; \
+	done
 
 ####################################################################
 # Symbols

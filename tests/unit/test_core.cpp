@@ -48,7 +48,14 @@ TEST(Result, VocabularyIsTheSuitesInItsOrder) {
   EXPECT_EQ(GNIO_ERR_OOM, 6);
   EXPECT_EQ(GNIO_ERR_INVALID, 7);
   EXPECT_EQ(GNIO_ERR_INTERNAL, 8);
-  EXPECT_EQ(GNIO_RESULT_COUNT, 9);
+}
+
+// The library's one addition comes after the shared nine, so that they keep
+// their numbers, and RESULT_COUNT still closes the enum.
+TEST(Result, CancelledIsAppendedAfterTheSharedVocabulary) {
+  EXPECT_EQ(GNIO_ERR_CANCELLED, 9);
+  EXPECT_EQ(GNIO_RESULT_COUNT, 10);
+  EXPECT_STREQ(gnio_result_string(GNIO_ERR_CANCELLED), "Operation cancelled");
 }
 
 int main(int argc, char ** argv) {
