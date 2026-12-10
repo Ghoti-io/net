@@ -1,0 +1,7 @@
+Name: Ghoti.io Net(BRANCH)
+Description: The connection layer: dialing, listening, byte streams, deadlines and TLS wrapping
+Version: (VERSION)
+URL: https://github.com/Ghoti-io/net
+Libs: -L(PC_LIB_DIR) -l(SUITE)-(PROJECT)(BRANCH)
+CFlags: -I(PC_INCLUDE_DIR)
+Requires: (REQUIRES)
