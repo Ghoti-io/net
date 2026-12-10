@@ -99,7 +99,7 @@ A library is declared as a dependency only once code here calls into it.
 `certificate` is not among them: nothing here calls one of its functions. Its
 types reach a caller through `tls`'s interface (a `GTLS_Identity` holds a
 `GCERT_Key`), so a program that loads keys or builds a trust store uses it
-through `tls`.
+through `tls`, as `examples/toyline.c` does.
 
 `make check-edges` enforces the declared list: an `#include` of another
 Ghoti.io library, or a `NEEDED` entry for one, that is not declared fails the
@@ -147,6 +147,8 @@ on top of them. This list grows as the rest is built.
   scripted fetcher for tests; strict server names, ALPN from the protocol and
   the NIST preset; endpoints whose contexts are swapped and counted,
   borrowed objects held by refs, and ticket-key rotation.
+- `examples/toyline`, the line protocol served over TLS by a listener, and
+  the interop it is checked by (see *TLS*).
 - Unit tests of all of the above. The connection's mechanisms are tested
   through the scripted transport with a protocol that records each callback,
   so that a test can assert the exact order of events; the toy line protocol
@@ -1174,6 +1176,28 @@ caller's to make and keep.
 - A connection accepted for an endpoint holds it from the accept, and a
   listener only until it closes, so that the endpoint can be destroyed before
   the server whose budget it was allocated from.
+
+**Interop.** `make check-interop` runs `examples/toyline` - the line
+protocol served by a listener, with TLS from the first byte or upgraded by an
+SMTP-shaped STARTTLS - against `openssl s_client` (OpenSSL 3.5.7) and
+`gnutls-cli` (GnuTLS 3.8.9), each in a container from the image
+`tools/oracle/containers/IMAGES` pins, both with TLS from the start and with
+`-starttls smtp` (`--starttls-proto=smtp`). Each of the four cases checks the
+protocol chosen by ALPN with a line echoed after the handshake, an unknown
+name refused with `unrecognized_name`, a client sending no name served, and
+the NIST preset refusing a client that offers ChaCha20-Poly1305 alone, with a
+client offering AES-GCM served as its control. Before each case the client's
+own version string is read and compared with the pin: a difference, or a
+missing image, fails the case, and nothing is skipped. `make interop-plants`
+plants four defects, one at a time, in a scratch copy, and requires each to
+be caught:
+
+| Plant | The defect | Caught by |
+| --- | --- | --- |
+| `interop-starttls-plaintext` | the 220 reply to STARTTLS is sent after the switch, under TLS | each client's STARTTLS case |
+| `interop-no-alpn` | the listener's protocols never reach the context | the ALPN check, every case |
+| `interop-sni-not-strict` | strict SNI resolves to off | the unknown-name check, every case |
+| `interop-nist-chacha` | the preset lists ChaCha20-Poly1305 | the NIST check, every case |
 
 ## The test seam
 

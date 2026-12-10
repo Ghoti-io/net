@@ -1,0 +1,18 @@
+# The client images the interop harness (tools/oracle/interop.py) runs, pinned.
+#
+# One line per client, tab-separated:
+#   <name> <image> <version> <image id> <what it answers>
+#
+# Neither image is built here. The OpenSSL image is the one the certificate
+# library builds (make oracle-build there) and the GnuTLS image the one the
+# tls library builds (make oracle-build-gnutls there); each pins its Debian
+# base by digest and its packages by full version, so that a rebuild reads
+# the same inputs. A finished image built here has no registry digest, and a
+# rebuild from the same pins has another image id, so the id is recorded as
+# the one these results were taken with, and printed when it differs. The
+# version is the guarantee: before each case the harness runs the image's
+# own version probe and fails the case when it says anything other than the
+# version below, or when the image is missing. Nothing is skipped.
+
+openssl	localhost/ghoti-certificate-oracle-openssl:3.5.7	OpenSSL 3.5.7	92750d1720c4e9b68b9cb1245d24d92f6af3eb31be42286b715f2b7d20a71696	openssl s_client against examples/toyline, implicit and -starttls smtp
+gnutls	localhost/ghoti-tls-oracle-gnutls:3.8.9	GnuTLS 3.8.9 nettle 3.10.1	abe5733d254f50e301d1fd85973bfc960307d63fb2eefca11ca1b924e5c9e0e7	gnutls-cli against examples/toyline, implicit and --starttls-proto=smtp

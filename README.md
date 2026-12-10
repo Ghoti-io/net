@@ -106,6 +106,10 @@ int main(void) {
 ```
 
 `examples/version.c` is this program; `make examples` builds it.
+`examples/toyline.c` is a fuller one: a line protocol served by a listener
+over TLS, from the first byte or upgraded by an SMTP-shaped STARTTLS, which
+`openssl s_client -starttls smtp` and `gnutls-cli --starttls-proto=smtp` can
+drive.
 
 ## The API so far
 
@@ -191,7 +195,10 @@ library includes and links nothing but its declared dependencies
 (`fuzz-replay`), and each planted defect turns the tests red
 (`check-defects`). `make test-asan` and `make test-valgrind` run the tests
 under the sanitizers and Valgrind, and `make fuzz` runs the fuzz harnesses (it
-needs clang). `make help` lists every target.
+needs clang). `make check-interop` runs `examples/toyline` against
+`openssl s_client` and `gnutls-cli` in containers (it needs podman and the
+pinned images), and `make interop-plants` shows that it catches the defects
+planted for it. `make help` lists every target.
 
 ## License
 
