@@ -88,6 +88,15 @@ struct GNIO_Conn {
   bool write_shut;   // the transport's sending side is closed
   bool drain_due;    // bytes were queued since the last on_drain
 
+  // The staged close (gnio_conn_close_staged): every byte read from the
+  // call on is discarded, counted in linger_seen; the time bound starts
+  // when the FIN goes out.
+  bool lingering;
+  uint64_t linger_ms;
+  uint64_t linger_bytes;
+  uint64_t linger_seen;
+  uint64_t linger_until; // monotonic ms, or GNIO_NEVER before the FIN
+
   uint64_t deadline; // monotonic ms, or GNIO_NEVER
   unsigned fired;    // timers fired in this outermost call (1 << GNIO_Timeout)
   Tracker rd;
@@ -123,6 +132,10 @@ const char * gnio_end_reason_string(GNIO_EndReason reason) {
     return "write stalled";
   case GNIO_END_WRITE_RATE:
     return "write too slow";
+  case GNIO_END_LINGER_TIMEOUT:
+    return "staged close timed out";
+  case GNIO_END_LINGER_LIMIT:
+    return "staged close limit exceeded";
   case GNIO_END_COUNT:
     break;
   }
@@ -155,6 +168,17 @@ static uint64_t now_ms(const GNIO_Conn * c) {
   return c->clock.monotonic_ms(c->clock.ctx);
 }
 
+/* Bytes the transport took and has not passed on yet. */
+static size_t unsent(const GNIO_Conn * c) {
+  return c->transport.unsent ? c->transport.unsent(c->transport.ctx) : 0;
+}
+
+/* Output not yet passed on: queued here, or taken and held by the
+ * transport. */
+static bool output_waiting(const GNIO_Conn * c) {
+  return c->out_len > 0 || unsent(c) > 0;
+}
+
 /* Start measuring at @p now: a fresh window, and the stall counted from it. */
 static void tracker_start(Tracker * t, uint64_t now) {
   uint64_t start = now > t->grace_until ? now : t->grace_until;
@@ -175,7 +199,7 @@ static void tracker_sync(Tracker * t, bool active, uint64_t now) {
 /* The read rule measures the peer, so it runs only while reading. */
 static bool read_active(const GNIO_Conn * c) {
   return c->started && !c->ended && !c->paused && !c->read_eof
-      && !c->eof_pending;
+      && !c->eof_pending && !c->lingering;
 }
 
 static void sync_trackers(GNIO_Conn * c) {
@@ -184,7 +208,7 @@ static void sync_trackers(GNIO_Conn * c) {
   }
   uint64_t now = now_ms(c);
   tracker_sync(&c->rd, read_active(c), now);
-  tracker_sync(&c->wr, !c->ended && c->out_len > 0, now);
+  tracker_sync(&c->wr, !c->ended && output_waiting(c), now);
 }
 
 /*
@@ -295,7 +319,8 @@ static void end_conn(GNIO_Conn * c, GNIO_EndReason reason) {
   // takes a truncated stream for a whole one (RFC 9293, sections 3.6 and
   // 3.6.1).
   bool orderly = c->write_shut && c->out_len == 0 && c->held == 0
-      && reason != GNIO_END_RESET && reason != GNIO_END_IO;
+      && reason != GNIO_END_RESET && reason != GNIO_END_IO
+      && reason != GNIO_END_LINGER_LIMIT;
   c->ended = true;
   c->reason = reason;
   c->held = 0;
@@ -331,7 +356,8 @@ static void finalize(GNIO_Conn * c) {
  */
 static void check_finish(GNIO_Conn * c) {
   if (!c->ended && c->write_shut
-      && (c->read_eof || (c->eof_pending && c->paused))) {
+      && (c->read_eof
+          || (c->eof_pending && (c->paused || c->lingering)))) {
     end_conn(c, GNIO_END_CLOSED);
   }
 }
@@ -364,6 +390,12 @@ static bool run_timers(GNIO_Conn * c) {
     return false;
   }
   uint64_t now = now_ms(c);
+  // The staged close's time bound is the connection's own: it ends the
+  // connection rather than asking the protocol, which has closed.
+  if (c->lingering && now >= c->linger_until) {
+    end_conn(c, GNIO_END_LINGER_TIMEOUT);
+    return true;
+  }
   uint64_t deadline_now = now;
   if (c->deadline != GNIO_NEVER && deadline_now >= c->deadline
       && !fired_once(c, GNIO_TIMEOUT_DEADLINE)) {
@@ -412,16 +444,16 @@ static bool flush(GNIO_Conn * c) {
     c->out_len -= n;
     if (c->out_len == 0) {
       c->out_start = 0;
-      // All taken: the write rule is suspended here, so that output written
-      // after this (by on_drain, in this same call, or later) starts a new
-      // window rather than continuing this one.
-      c->wr.running = false;
     }
     progressed = true;
   }
-  if (c->ended || c->out_len > 0) {
+  if (c->ended || output_waiting(c)) {
     return progressed;
   }
+  // All passed on: the write rule is suspended here, so that output written
+  // after this (by on_drain, in this same call, or later) starts a new
+  // window rather than continuing this one.
+  c->wr.running = false;
   if (c->drain_due) {
     c->drain_due = false;
     if (c->h.on_drain) {
@@ -435,6 +467,9 @@ static bool flush(GNIO_Conn * c) {
     if (st != GNIO_IO_OK) {
       end_for(c, st);
       return true;
+    }
+    if (c->lingering) {
+      c->linger_until = sat_add(now_ms(c), c->linger_ms);
     }
     check_finish(c);
     return true;
@@ -456,7 +491,19 @@ static bool read_once(GNIO_Conn * c) {
   }
   size_t n = 0;
   GNIO_IoStatus st;
-  if (c->paused) {
+  if (c->lingering) {
+    // The staged close: read on, so that the peer's bytes are taken rather
+    // than left to reset the connection, and discard them. Past the bound
+    // the peer is sending more than the protocol will wait for.
+    st = c->transport.read(c->transport.ctx, c->hold, c->hold_cap, &n);
+    if (st == GNIO_IO_OK && n > 0 && n <= c->hold_cap) {
+      c->linger_seen = sat_add(c->linger_seen, n);
+      if (c->linger_seen > c->linger_bytes) {
+        end_conn(c, GNIO_END_LINGER_LIMIT);
+      }
+      return true;
+    }
+  } else if (c->paused) {
     // The holding read: while the protocol has paused reading, one bounded
     // read stays posted, so that the peer's close or reset is still seen.
     // Once the buffer is full the peer has sent that much more than was
@@ -484,7 +531,7 @@ static bool read_once(GNIO_Conn * c) {
     return false;
   case GNIO_IO_EOF:
     c->eof_pending = true;
-    if (c->paused && c->h.on_hangup) {
+    if (c->paused && !c->lingering && c->h.on_hangup) {
       c->h.on_hangup(c, c->ctx, c->held);
     }
     check_finish(c);
@@ -516,7 +563,7 @@ static void pump(GNIO_Conn * c) {
       c->h.on_data(c, c->ctx, c->hold, n);
       continue;
     }
-    if (!c->paused && c->eof_pending) {
+    if (!c->paused && !c->lingering && c->eof_pending) {
       c->eof_pending = false;
       c->read_eof = true;
       if (c->h.on_read_eof) {
@@ -704,6 +751,31 @@ GNIO_Result gnio_conn_shutdown_write(GNIO_Conn * c) {
   return leave(c) ? GNIO_ERR_CANCELLED : GNIO_OK;
 }
 
+GNIO_Result gnio_conn_close_staged(GNIO_Conn * c, uint64_t linger_ms,
+    uint64_t linger_bytes) {
+  if (!c || !c->started || c->ended || c->lingering) {
+    return GNIO_ERR_INVALID;
+  }
+  c->lingering = true;
+  c->linger_ms = linger_ms;
+  c->linger_bytes = linger_bytes;
+  // Bytes held while paused are the protocol's no longer: discarded, and
+  // counted, as every byte from here on is.
+  c->linger_seen = c->held;
+  c->held = 0;
+  c->linger_until = GNIO_NEVER;
+  c->shut_requested = true;
+  if (c->write_shut) {
+    // Already half-closed: the FIN has gone, so the wait starts now.
+    c->linger_until = sat_add(now_ms(c), linger_ms);
+  }
+  enter(c);
+  if (c->linger_seen > c->linger_bytes) {
+    end_conn(c, GNIO_END_LINGER_LIMIT);
+  }
+  return leave(c) ? GNIO_ERR_CANCELLED : GNIO_OK;
+}
+
 GNIO_Result gnio_conn_pause_read(GNIO_Conn * c) {
   if (!c || c->ended) {
     return GNIO_ERR_INVALID;
@@ -787,6 +859,9 @@ uint64_t gnio_conn_next_wakeup(const GNIO_Conn * c) {
     return GNIO_NEVER;
   }
   uint64_t wake = c->deadline;
+  if (c->lingering && c->linger_until < wake) {
+    wake = c->linger_until;
+  }
   uint64_t r = tracker_wakeup(&c->rd);
   uint64_t w = tracker_wakeup(&c->wr);
   if (r < wake) {

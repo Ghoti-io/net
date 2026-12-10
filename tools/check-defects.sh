@@ -329,6 +329,26 @@ plant script-reads-past-a-reset src/script/script.c testScript \
   }
   if (s->read_error) {'
 
+# The staged close's time bound counted from the call rather than from the
+# FIN: a peer slow to take the answer loses the wait meant for after it.
+plant staged-close-time-from-the-call src/conn/conn.c testStaged \
+  'StagedClose.TheTimeBoundRunsFromTheFin' \
+  '  c->linger_until = GNIO_NEVER;
+  c->shut_requested = true;' \
+  '  c->linger_until = sat_add(now_ms(c), linger_ms);
+  c->shut_requested = true;'
+
+# Output the transport has taken but not passed on counted as sent: the FIN
+# can overtake the last bytes, and a peer reads a truncated stream as whole.
+plant fin-ahead-of-unsent src/conn/conn.c testStaged \
+  'Unsent.TheFinWaitsForTheBytesTheTransportStillHolds' \
+  '  if (c->ended || output_waiting(c)) {
+    return progressed;
+  }' \
+  '  if (c->ended || c->out_len > 0) {
+    return progressed;
+  }'
+
 # The fuzz harness's invariants, each seen to fail on the committed corpus.
 plant fuzz-output-bound src/conn/conn.c fuzz-replay 'output bound' \
   '  if (len > c->out_max - c->out_len) {' \

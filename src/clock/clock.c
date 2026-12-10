@@ -28,6 +28,9 @@
 
 #include <ghoti.io/net/clock.h>
 
+#include <ghoti.io/cutil/clock.h>
+#include <time.h>
+
 struct GNIO_VirtualClock {
   GNIO_Clock iface;
   const GNIO_Allocator * allocator;
@@ -44,6 +47,31 @@ uint64_t gnio_clock_monotonic_ms(const GNIO_Clock * clock) {
 
 int64_t gnio_clock_unix_s(const GNIO_Clock * clock) {
   return clock->unix_s(clock->ctx);
+}
+
+static uint64_t system_monotonic_ms(void * ctx) {
+  (void)ctx;
+  // Never negative (cutil's promise), so the conversion keeps the value.
+  return (uint64_t)gcu_clock_monotonic_ms();
+}
+
+static int64_t system_unix_s(void * ctx) {
+  (void)ctx;
+  struct timespec ts;
+  if (timespec_get(&ts, TIME_UTC) != TIME_UTC) {
+    // C17 7.27.2.5: zero on failure. Nothing here can do better than the
+    // epoch; the Unix second is never used to time anything.
+    return 0;
+  }
+  return (int64_t)ts.tv_sec;
+}
+
+static const GNIO_Clock system_clock = {
+  NULL, system_monotonic_ms, system_unix_s,
+};
+
+const GNIO_Clock * gnio_clock_system(void) {
+  return &system_clock;
 }
 
 static uint64_t virtual_monotonic_ms(void * ctx) {

@@ -119,12 +119,13 @@ this list grows with it.
 - `GNIO_Allocator`, cutil's `GCU_Allocator` under this library's name, and
   `gnio_allocator_default`.
 - The memory budget, `GNIO_Budget` (see *Memory*).
-- The clock interface, `GNIO_Clock`, and the virtual clock,
-  `GNIO_VirtualClock` (see *Clocks*).
+- The clock interface, `GNIO_Clock`, the operating system's clocks,
+  `gnio_clock_system`, and the virtual clock, `GNIO_VirtualClock` (see
+  *Clocks*).
 - Connections, `GNIO_Conn`, over the transport interface `GNIO_Transport`:
-  backpressure both ways, the half-close, the holding read, the output bound
-  and the end report (see *Streams*), and the deadline and progress rates
-  (see *Deadlines and progress*).
+  backpressure both ways, the half-close, the holding read, the output bound,
+  the staged close and the end report (see *Streams*), and the deadline and
+  progress rates (see *Deadlines and progress*).
 - The scripted transport, `GNIO_Script` (see *The test seam*), and the toy
   line protocol the tests drive through it.
 - Unit tests of all of the above. The connection's mechanisms are tested
@@ -210,9 +211,10 @@ flight does not reach a closed socket whose reset could destroy the response
 before the client reads it. How long and how much are the protocol's values,
 not this library's: RFC 9112, section 9.6, describes the staged close for
 HTTP/1.1 and leaves when to stop reading to the server, so an HTTP server
-chooses them, and another protocol has its own. So the staged close, built in a later stage,
-takes both bounds from its caller, for each connection, and this library
-supplies the mechanism without a default for either.
+chooses them, and another protocol has its own. So the staged close
+(`gnio_conn_close_staged`, see *Streams*) takes both bounds from its caller,
+for each connection, and this library supplies the mechanism without a
+default for either.
 
 ## Memory
 
@@ -292,15 +294,22 @@ second by every whole second of the accumulated milliseconds, so that many
 small steps move it as one large step does), and `gnio_virtual_clock_set_unix`
 moves only the wall time, as setting a system clock does. A test that jumps
 the wall time and sees no deadline fire is how a deadline on the wrong clock is
-caught. The operating system's clocks arrive with the event-loop driver, read
-through cutil.
+caught.
+
+`gnio_clock_system` is the operating system's pair: the monotonic millisecond
+is cutil's monotonic clock, the clock cutil's event loop runs its timers on,
+so that a deadline read from it and a loop timer started for the time left
+until it agree; the Unix second is the C library's calendar time
+(`timespec_get` with `TIME_UTC`, C17 section 7.27.2.5). It is one object for
+the whole process and may be read from any thread.
 
 ## Streams
 
 A connection (`GNIO_Conn`, `conn.h`) joins a protocol to a transport. The
 protocol is a set of callbacks; the transport (`GNIO_Transport`) is four
 non-blocking functions - read, write, close the sending side, release - over a
-socket or, in a test, a scripted peer. A driver (the event loop, or a script)
+socket or, in a test, a scripted peer, and an optional fifth, `unsent`: the
+bytes it has taken and not yet passed on. A driver (the event loop, or a script)
 tells the connection when the transport is readable or writable and when its
 wakeup time has come; the connection does the rest and calls the protocol back
 from inside those calls. Nothing in it reads a clock or a socket by itself,
@@ -362,6 +371,37 @@ which is what lets every behavior below be tested byte for byte.
   discarded. It could answer none of them, and the alternative - waiting for
   it to resume reading bytes it cannot answer - leaves the connection open
   until some deadline, holding its buffers.
+- **Bytes a transport still holds.** A transport whose writes complete
+  later (a socket under a completion-shaped event loop, which owns the buffer
+  of a write until the write completes) takes bytes into a buffer of its own
+  and reports them through `unsent` until they are gone. While any are held
+  the connection does not count its output as sent: `on_drain` waits, the FIN
+  waits, so that it always follows the last byte rather than overtaking one in
+  flight, and the write rule goes on measuring, since a peer that does not read
+  is what keeps them held. The driver calls `gnio_conn_writable` when the
+  count falls. A transport without the function passes every byte on at once.
+- **The staged close** (`gnio_conn_close_staged`, the lingering close). A
+  protocol that closes while the peer may still be sending (a request in
+  flight behind the one just answered) would otherwise close with bytes
+  unread, and a socket closed so resets the connection; the reset can reach
+  the peer before it has read the answer, which is then lost (RFC 9293,
+  section 3.6.1, has a close with data pending send a reset). The staged close
+  sends what is queued, then the FIN, then reads and discards what the peer
+  still sends, and ends at the first of three things: the peer's own close
+  (`GNIO_END_CLOSED`, orderly); its time bound, counted from the FIN
+  (`GNIO_END_LINGER_TIMEOUT`, orderly, since the stream the peer was given is
+  complete); its byte bound, counted from the call
+  (`GNIO_END_LINGER_LIMIT`, abortive, since bytes the peer sent are left
+  unread). From the call on the protocol is told of no more bytes and no end
+  of stream, and the read rule stops; its deadline and write rule still bound
+  the sending of what was queued. The time is counted from the FIN, not the
+  call, because the wait is for what the peer sends after reading the answer,
+  and a peer slow to read the answer would otherwise lose it; the bytes are
+  counted from the call, because every byte read after it is discarded. The
+  bounds are the protocol's (see *Limits and timeouts*): there is no default
+  for either. A connection already half-closed may still be closed in stages;
+  its time bound then runs from the call. A second staged close is refused,
+  as its bounds would otherwise be ignored without a word.
 - **How it ended** is reported once, by `on_end`, with a reason
   (`GNIO_EndReason`): closed cleanly, closed locally, reset by the peer, a
   transport failure, a buffer the budget refused, or a limit the protocol
@@ -492,8 +532,9 @@ against a scripted peer whose every action comes from the input: bytes in any
 cuts, time passing, the peer reading part of the output, its close, its reset
 and transport errors on either side; and the protocol's own calls: pause,
 resume, half-close, a deadline, a write-progress rule, writes of chosen sizes
-(up to past the largest output bound), a close with any reason, and a destroy
-from inside its next callback (`on_end` included). The test destroys the
+(up to past the largest output bound), a close with any reason, a staged
+close with chosen bounds, and a destroy from inside its next callback
+(`on_end` included). The test destroys the
 connection from a script call, and the wall clock jumps by hours either way.
 Its first byte chooses the holding buffer, the output bound, the budget (from
 one too small for the read buffer to one that never binds), whether the peer
@@ -547,6 +588,8 @@ rules out:
 | `timer-refires-in-one-call` | a timer re-armed for now from `on_timeout` fires again within the same call, which never returns | `Deadline.ReArmedForNowFiresOncePerCall` |
 | `bytes-before-tracker-start-lost` | a rule starts only at the end of the call that made it run, losing that call's bytes | `WriteProgress.BytesTakenByTheWriteThatQueuedThemCount` |
 | `deadline-on-wall-clock` | a second, wall-clock copy of the deadline fires it too; without a clock being set it never fires early, so only the jump shows it | `Deadline.IsKeptOnTheMonotonicClockNotTheWallClock` |
+| `staged-close-time-from-the-call` | the staged close's time bound runs from the call, so a peer slow to read the answer loses the wait | `StagedClose.TheTimeBoundRunsFromTheFin` |
+| `fin-ahead-of-unsent` | bytes a transport still holds are counted as sent, so the FIN can overtake them | `Unsent.TheFinWaitsForTheBytesTheTransportStillHolds` |
 | `script-joins-cuts` | the scripted peer's read joins two cuts | `Script.EachCutIsReadAlone` |
 | `script-ticks-only-at-the-end` | the scripted clock fires timers only at the end of an advance | `Deadline.FiresAtItsTimeAndNotBefore` |
 | `script-reads-past-a-reset` | the scripted peer delivers bytes sent before a reset | `Script.AResetLosesTheBytesNotYetRead` |

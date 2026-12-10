@@ -103,6 +103,16 @@ typedef struct GNIO_Transport {
    * stream as a complete one.
    */
   void (*close)(void * ctx, bool abortive);
+  /**
+   * Bytes `write` has taken that the transport has not yet passed on: a
+   * socket transport's write still in flight. While it is above zero the
+   * connection does not count its output as sent: `on_drain` waits, the FIN
+   * waits (so it always follows the last byte), and the write rule goes on
+   * measuring. A driver calls gnio_conn_writable() when it falls. NULL
+   * means the transport passes every byte on at once, as the scripted one
+   * does.
+   */
+  size_t (*unsent)(void * ctx);
 } GNIO_Transport;
 
 /**
@@ -128,6 +138,18 @@ typedef enum {
   GNIO_END_READ_RATE,   ///< Too few bytes arrived in a read-rule window.
   GNIO_END_WRITE_STALL, ///< The peer took no byte for the write rule's stall.
   GNIO_END_WRITE_RATE,  ///< The peer took too few bytes in a write window.
+  /**
+   * A staged close (gnio_conn_close_staged()) reached its time bound before
+   * the peer closed: the connection was closed as an orderly one, its FIN
+   * long sent.
+   */
+  GNIO_END_LINGER_TIMEOUT,
+  /**
+   * A staged close discarded more than its byte bound: the peer went on
+   * sending, and the connection was reset, since bytes it sent were left
+   * unread.
+   */
+  GNIO_END_LINGER_LIMIT,
   GNIO_END_COUNT     ///< Number of reasons; not itself one.
 } GNIO_EndReason;
 
@@ -355,6 +377,51 @@ GNIO_API GNIO_Result gnio_conn_write(GNIO_Conn * conn, const uint8_t * data,
  *         ended.
  */
 GNIO_API GNIO_Result gnio_conn_shutdown_write(GNIO_Conn * conn);
+
+/**
+ * @brief Close in stages: send what is queued, close the sending side, then
+ *        read and discard what the peer still sends, within the bounds
+ *        given, before closing.
+ *
+ * The staged (lingering) close. A protocol that closes while the peer may
+ * still be sending (a request in flight behind the one just answered) would
+ * otherwise close with unread bytes, and a socket closed so resets the
+ * connection: the reset can reach the peer before it has read the answer,
+ * which is then lost. Closing the sending side first and reading on gives
+ * the peer the answer and the end of the stream in order (RFC 9293,
+ * sections 3.6 and 3.6.1).
+ *
+ * From this call on the protocol is told of no more bytes: those held and
+ * those still to come are read and discarded, and neither `on_data`,
+ * `on_read_eof` nor `on_hangup` is called; the read rule stops. The queued
+ * output is sent, then the FIN. The connection then ends at the first of:
+ *
+ * - the peer closes its side: ::GNIO_END_CLOSED, an orderly close;
+ * - @p linger_ms pass after the FIN went out: ::GNIO_END_LINGER_TIMEOUT, an
+ *   orderly close (the stream the peer was given is complete);
+ * - more than @p linger_bytes are discarded: ::GNIO_END_LINGER_LIMIT, an
+ *   abortive close (bytes the peer sent are left unread).
+ *
+ * The bounds are the protocol's own: how long and how much to wait depends
+ * on what the protocol expects the peer to send, so this library has no
+ * default for either. Until the FIN goes out the protocol's deadline and
+ * write rule still apply, and bound the sending of what was queued.
+ *
+ * @param conn The connection.
+ * @param linger_ms How long to read after the FIN went out; 0 closes as soon
+ *        as it has.
+ * @param linger_bytes How many bytes to discard, counted from this call,
+ *        before giving up on the peer.
+ * @return ::GNIO_OK;
+ *         ::GNIO_ERR_CANCELLED if the protocol destroyed the connection
+ *         during the call (it is freed; do not use @p conn again);
+ *         ::GNIO_ERR_INVALID for NULL, a connection not started or ended,
+ *         or a second staged close. One already shut for writing
+ *         (gnio_conn_shutdown_write()) may still be closed in stages: its
+ *         time bound runs from its FIN.
+ */
+GNIO_API GNIO_Result gnio_conn_close_staged(GNIO_Conn * conn,
+    uint64_t linger_ms, uint64_t linger_bytes);
 
 /**
  * @brief Stop delivering bytes to the protocol.

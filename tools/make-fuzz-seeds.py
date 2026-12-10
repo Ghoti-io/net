@@ -9,7 +9,8 @@ slow reader, the holding read with a close and with a reset, the half-close,
 a deadline, a progress rule, a budget too small for the read buffer, and a
 line longer than the toy protocol's limit; and the protocol's own calls: a
 write-progress rule, writes of chosen sizes, a close, a destroy from inside a
-callback and from the test, a wall-clock jump, and transport errors. Run from
+callback and from the test, a wall-clock jump, transport errors, and the
+staged close ending each of its three ways. Run from
 the library's root:
 
     tools/make-fuzz-seeds.py
@@ -21,7 +22,7 @@ import os
 
 (SEND, ADVANCE, PEER_READ, FIN, RESET, PAUSE, RESUME, SHUT, DEADLINE,
  WRITE_RULE, CLOSE, DESTROY_IN_CALLBACK, WALL_JUMP, WRITE, DESTROY_BY_CALL,
- READ_ERROR, WRITE_ERROR) = range(17)
+ READ_ERROR, WRITE_ERROR, STAGED_CLOSE) = range(18)
 
 
 def opt(hold=3, output=3, budget=3, slow_peer=False, progress=None):
@@ -84,6 +85,13 @@ SEEDS = {
     'read-error': opt() + send(b'NOOP\n') + op(READ_ERROR),
     'write-error': opt(slow_peer=True) + op(WRITE, 0, 30) + op(WRITE_ERROR)
     + op(PEER_READ, 10),
+    'staged-close': opt(slow_peer=True) + send(b'ECHO a\n')
+    + op(STAGED_CLOSE, 10, 4) + send(b'NOOP\n') + op(PEER_READ, 20)
+    + op(ADVANCE, 2) + op(FIN),
+    'staged-close-timeout': opt() + op(WRITE, 0, 20) + op(STAGED_CLOSE, 2, 4)
+    + op(ADVANCE, 3) + op(ADVANCE, 3),
+    'staged-close-limit': opt(hold=0) + op(PAUSE) + send(b'ECHO a\n')
+    + op(STAGED_CLOSE, 50, 1) + send(b'A' * 40),
 }
 
 

@@ -120,11 +120,15 @@ int main(void) {
   the caller's, refuses an allocation that would pass its limit, and reports
   the bytes held and the peak; safe to allocate through from any thread.
 - `clock.h`: `GNIO_Clock`, the monotonic millisecond and the Unix second a
-  connection reads, and `GNIO_VirtualClock`, a clock a test moves by hand.
+  connection reads; `gnio_clock_system`, the operating system's, whose
+  millisecond is the one cutil's event loop times by; and `GNIO_VirtualClock`,
+  a clock a test moves by hand.
 - `conn.h`: `GNIO_Conn`, a connection between a protocol's callbacks and a
   `GNIO_Transport`: bytes in order, pause and resume, a bounded holding read
   that still sees the peer's close while paused, output refused whole past its
-  bound, the half-close in both directions, and one `on_end` with the reason;
+  bound, the half-close in both directions, the staged (lingering) close with
+  its time and byte bounds from the protocol, and one `on_end` with the
+  reason;
   a deadline and read and write progress rules (`GNIO_Progress`) on the
   monotonic clock, with `gnio_conn_next_wakeup` and `gnio_conn_tick` for the
   driver.

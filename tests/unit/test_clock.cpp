@@ -10,7 +10,10 @@
 
 #include <ghoti.io/net/net.h>
 
+#include <ghoti.io/cutil/clock.h>
+
 #include <cstdint>
+#include <ctime>
 
 namespace {
 
@@ -121,6 +124,46 @@ TEST(VirtualClock, ItsAllocationGoesThroughTheAllocatorGiven) {
   gnio_virtual_clock_destroy(vc);
   EXPECT_EQ(gnio_budget_in_use(b), 0u);
   EXPECT_EQ(gnio_budget_destroy(b), GNIO_OK);
+}
+
+// The system clock's monotonic millisecond is cutil's, the clock the event
+// loop's timers run on, so a deadline read from one is a timer on the other.
+TEST(SystemClock, ItsMonotonicMillisecondIsTheLoopTimersClock) {
+  const GNIO_Clock * c = gnio_clock_system();
+  ASSERT_NE(c, nullptr);
+  int64_t before = gcu_clock_monotonic_ms();
+  uint64_t read = gnio_clock_monotonic_ms(c);
+  int64_t after = gcu_clock_monotonic_ms();
+  EXPECT_GE(read, static_cast<uint64_t>(before));
+  EXPECT_LE(read, static_cast<uint64_t>(after));
+  EXPECT_NE(read, GNIO_NEVER);
+}
+
+TEST(SystemClock, TheMonotonicMillisecondNeverGoesBackwards) {
+  const GNIO_Clock * c = gnio_clock_system();
+  uint64_t last = gnio_clock_monotonic_ms(c);
+  for (int i = 0; i < 10000; i++) {
+    uint64_t now = gnio_clock_monotonic_ms(c);
+    ASSERT_GE(now, last);
+    last = now;
+  }
+}
+
+// The Unix second is the calendar time: the C library's own reading, taken
+// around it, brackets it.
+TEST(SystemClock, ItsUnixSecondIsTheCalendarTime) {
+  const GNIO_Clock * c = gnio_clock_system();
+  int64_t before = static_cast<int64_t>(std::time(nullptr));
+  int64_t read = gnio_clock_unix_s(c);
+  int64_t after = static_cast<int64_t>(std::time(nullptr));
+  EXPECT_GE(read, before);
+  EXPECT_LE(read, after);
+  // After 2026-01-01: a clock reading zero (the failure value) is not one.
+  EXPECT_GT(read, 1767225600);
+}
+
+TEST(SystemClock, IsOneClockForTheWholeProcess) {
+  EXPECT_EQ(gnio_clock_system(), gnio_clock_system());
 }
 
 int main(int argc, char ** argv) {

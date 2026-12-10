@@ -22,6 +22,7 @@
  *   13 the protocol writes (n x 64 + m bytes, from two bytes)
  *   14 the test destroys the connection from a script call
  *   15 a read error   16 a write error
+ *   17 the protocol closes in stages (n x 100 ms, then m x 16 bytes)
  *
  * After every action the invariants are checked, and a failed one is printed
  * as "fuzz_net_stream: invariant: <name>" before the harness aborts:
@@ -310,6 +311,14 @@ void act(World & w, Input & in, uint8_t op) {
   case 11:
     w.toy.destroy_in_next_callback = true;
     break;
+  case 17: {
+    uint64_t ms = in.next() * 100u;
+    uint64_t bytes = in.next() * 16u;
+    if (w.conn) {
+      called(w, gnio_conn_close_staged(w.conn, ms, bytes));
+    }
+    break;
+  }
   case 13: {
     static const uint8_t junk[64 * 255 + 64] = {0};
     size_t len = in.next() * 64u;
@@ -362,7 +371,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     }
     check(w);
     while (in.more() && w.conn) {
-      act(w, in, in.next() % 17u);
+      act(w, in, in.next() % 18u);
       if (w.conn) {
         gnio_script_run(w.script, w.conn);
         if (w.toy.destroyed || w.destroyed_by_call) {

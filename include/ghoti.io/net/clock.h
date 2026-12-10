@@ -53,7 +53,8 @@ extern "C" {
  * @brief A source of the two clocks.
  *
  * Both functions must be non-NULL and are called on the thread that drives
- * the connection reading them.
+ * the connection reading them. gnio_clock_system() gives the operating
+ * system's; gnio_virtual_clock_clock() gives one a test drives.
  */
 typedef struct GNIO_Clock {
   void * ctx; ///< Passed to each function.
@@ -81,6 +82,19 @@ GNIO_API uint64_t gnio_clock_monotonic_ms(const GNIO_Clock * clock);
  * @return Its Unix seconds.
  */
 GNIO_API int64_t gnio_clock_unix_s(const GNIO_Clock * clock);
+
+/**
+ * @brief The operating system's two clocks.
+ *
+ * The monotonic millisecond is cutil's monotonic clock, the one its event
+ * loop's timers run on, so a deadline read from this clock and a loop timer
+ * started for the time left until it agree. The Unix second is the C
+ * library's calendar time (`timespec_get` with `TIME_UTC`). Both may be read
+ * from any thread.
+ *
+ * @return A clock valid for the life of the process; never NULL.
+ */
+GNIO_API const GNIO_Clock * gnio_clock_system(void);
 
 /**
  * @brief A clock that moves only when it is told to.
