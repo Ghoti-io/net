@@ -135,6 +135,10 @@ struct GNIO_Server {
   // gcu_loop_timer_start(); a test replaces it to make a timer fail.
   GCU_Loop_Result (*timer_start)(GCU_Loop * loop, GCU_Loop_Op * op,
       uint64_t delay_ms);
+  // How a listener starts an accept: gcu_loop_accept(); a test replaces it
+  // to make the start fail.
+  GCU_Loop_Result (*accept_start)(GCU_Loop * loop, GCU_Loop_Op * op,
+      GCU_Socket * listener);
 };
 
 /* ---- The link (link.c) -------------------------------------------------- */
@@ -198,6 +202,20 @@ GNIO_INTERNAL_API GNIO_Result gnio_server_take_client(GNIO_Server * server,
 
 /** Count a refusal in the stats; which is the field's offset. */
 GNIO_INTERNAL_API void gnio_server_count(GNIO_Server * server, size_t offset);
+
+/** What a failed accept means (see server.c, classify()). */
+typedef enum {
+  GNIO_ACCEPT_RETRY,   ///< The new connection's own error: take the next.
+  GNIO_ACCEPT_BACKOFF, ///< A resource ran out, or unknown: pause.
+  GNIO_ACCEPT_FATAL,   ///< The listening socket is unusable: close it.
+} GNIO_AcceptError;
+
+/** The class of a failed accept's POSIX errno. */
+GNIO_INTERNAL_API GNIO_AcceptError gnio_accept_classify_posix(int error);
+
+/** The class of a failed accept's Winsock or Windows error code; compiled
+ *  on every platform, so that its table is tested everywhere. */
+GNIO_INTERNAL_API GNIO_AcceptError gnio_accept_classify_winsock(int error);
 
 /** Whether @p a lies in one of @p list's prefixes (IPv4-mapped addresses
  *  matching IPv4 prefixes). */

@@ -161,12 +161,15 @@
 #define gnio_virtual_clock_set_unix GHOTIIO_NET(gnio_virtual_clock_set_unix)
 
 /* Internal names: hidden from the shared library, renamed all the same. */
+#define GNIO_AcceptError GHOTIIO_NET(GNIO_AcceptError)
 #define GNIO_CapNode GHOTIIO_NET(GNIO_CapNode)
 #define GNIO_CapTable GHOTIIO_NET(GNIO_CapTable)
 #define GNIO_ClientKey GHOTIIO_NET(GNIO_ClientKey)
 #define GNIO_ConnDriver GHOTIIO_NET(GNIO_ConnDriver)
 #define GNIO_Link GHOTIIO_NET(GNIO_Link)
 #define GNIO_LinkStart GHOTIIO_NET(GNIO_LinkStart)
+#define gnio_accept_classify_posix GHOTIIO_NET(gnio_accept_classify_posix)
+#define gnio_accept_classify_winsock GHOTIIO_NET(gnio_accept_classify_winsock)
 #define gnio_cap_table_clear GHOTIIO_NET(gnio_cap_table_clear)
 #define gnio_cap_table_count GHOTIIO_NET(gnio_cap_table_count)
 #define gnio_cap_table_give GHOTIIO_NET(gnio_cap_table_give)

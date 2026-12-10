@@ -233,6 +233,7 @@ GNIO_Result gnio_server_create(const GNIO_ServerConfig * config,
   gnio_cap_table_init(&s->by_address, s->alloc);
   gnio_cap_table_init(&s->by_proxy, s->alloc);
   s->timer_start = gcu_loop_timer_start;
+  s->accept_start = gcu_loop_accept;
   GCU_MUTEX_CREATE(s->lock);
   GCU_MUTEX_CREATE(s->thread_lock);
   *out_server = s;
@@ -885,16 +886,36 @@ static void backoff(GNIO_Listener * l, int os_error) {
   }
 }
 
+static GNIO_AcceptError classify(GCU_Loop_Result status, int e);
+
 static void arm_accept(GNIO_Listener * l) {
   if (l->closing) {
     listener_maybe_close(l);
     return;
   }
-  GCU_Loop_Result r = gcu_loop_accept(l->loop->gcu, &l->accept_op, l->sock);
-  if (r == GCU_LOOP_ERR_OS) {
-    backoff(l, gcu_error_last());
-  } else if (r != GCU_LOOP_OK) {
+  GNIO_Server * s = l->server;
+  GCU_Loop_Result r = s->accept_start(l->loop->gcu, &l->accept_op, l->sock);
+  if (r == GCU_LOOP_OK) {
+    return;
+  }
+  if (r != GCU_LOOP_ERR_OS && r != GCU_LOOP_ERR_OOM) {
     listener_close(l); // the loop is going away, or the socket is unusable
+    return;
+  }
+  // The accept could not start: cutil delivers every accept's own result,
+  // even one decided at once, through its completion, so this is the
+  // system refusing to watch the socket (or memory for it). Counted and
+  // classified as a failed accept is; a new connection's own error means
+  // nothing here, so that class pauses rather than retrying at once.
+  int e = r == GCU_LOOP_ERR_OS ? gcu_error_last() : 0;
+  lock(s);
+  COUNT_FIELD(s, accept_errors);
+  unlock(s);
+  if (classify(r, e) == GNIO_ACCEPT_FATAL) {
+    event(s, GNIO_SERVER_EVENT_LISTENER_FAILED, l, e, 0);
+    listener_close(l);
+  } else {
+    backoff(l, e);
   }
 }
 
@@ -920,8 +941,6 @@ static void backoff_done(GCU_Loop_Op * op, void * ud) {
   arm_accept(l);
 }
 
-typedef enum { ACCEPT_RETRY, ACCEPT_BACKOFF, ACCEPT_FATAL } AcceptError;
-
 /*
  * What a failed accept means. A resource ran out (descriptors, buffers,
  * memory): pause and try again, since accepting at once would fail the
@@ -931,39 +950,42 @@ typedef enum { ACCEPT_RETRY, ACCEPT_BACKOFF, ACCEPT_FATAL } AcceptError;
  * listener. Anything else: pause, which is never a spin and never gives a
  * listener up.
  */
-static AcceptError classify(GCU_Loop_Result status, int e) {
-  if (status == GCU_LOOP_ERR_OOM) {
-    return ACCEPT_BACKOFF; // cutil could not allocate the socket
-  }
-#ifdef _WIN32
-  // TODO(windows): classified from Winsock's documented codes; no test here
-  // makes AcceptEx fail under wine.
+GNIO_AcceptError gnio_accept_classify_winsock(int e) {
+  // TODO(windows): classified from Winsock's documented codes; the table is
+  // tested on every platform, and no test here makes AcceptEx fail under
+  // wine.
   switch (e) {
   case 10024: // WSAEMFILE
   case 10055: // WSAENOBUFS
   case 8:     // ERROR_NOT_ENOUGH_MEMORY
   case 14:    // ERROR_OUTOFMEMORY
-    return ACCEPT_BACKOFF;
+    return GNIO_ACCEPT_BACKOFF;
   case 10054: // WSAECONNRESET: the peer left before it was accepted
   case 10053: // WSAECONNABORTED
   case 64:    // ERROR_NETNAME_DELETED: the same, as AcceptEx reports it
   case 1236:  // ERROR_CONNECTION_ABORTED
-    return ACCEPT_RETRY;
+    return GNIO_ACCEPT_RETRY;
   case 10038: // WSAENOTSOCK
   case 10022: // WSAEINVAL: not listening
   case 10009: // WSAEBADF
   case 6:     // ERROR_INVALID_HANDLE
-    return ACCEPT_FATAL;
+    return GNIO_ACCEPT_FATAL;
   default:
-    return ACCEPT_BACKOFF;
+    return GNIO_ACCEPT_BACKOFF;
   }
+}
+
+GNIO_AcceptError gnio_accept_classify_posix(int e) {
+#ifdef _WIN32
+  (void)e;
+  return GNIO_ACCEPT_BACKOFF; // no POSIX accept here
 #else
   switch (e) {
   case EMFILE:
   case ENFILE:
   case ENOBUFS:
   case ENOMEM:
-    return ACCEPT_BACKOFF;
+    return GNIO_ACCEPT_BACKOFF;
   case ECONNABORTED:
   case EINTR:
   case EPROTO:
@@ -992,15 +1014,26 @@ static AcceptError classify(GCU_Loop_Result status, int e) {
 #ifdef ETIMEDOUT
   case ETIMEDOUT:
 #endif
-    return ACCEPT_RETRY;
+    return GNIO_ACCEPT_RETRY;
   case EBADF:
   case ENOTSOCK:
   case EINVAL:
   case EFAULT:
-    return ACCEPT_FATAL;
+    return GNIO_ACCEPT_FATAL;
   default:
-    return ACCEPT_BACKOFF;
+    return GNIO_ACCEPT_BACKOFF;
   }
+#endif
+}
+
+static GNIO_AcceptError classify(GCU_Loop_Result status, int e) {
+  if (status == GCU_LOOP_ERR_OOM) {
+    return GNIO_ACCEPT_BACKOFF; // cutil could not allocate the socket
+  }
+#ifdef _WIN32
+  return gnio_accept_classify_winsock(e);
+#else
+  return gnio_accept_classify_posix(e);
 #endif
 }
 
@@ -1129,13 +1162,13 @@ static void accept_done(GCU_Loop_Op * op, void * ud) {
   COUNT_FIELD(s, accept_errors);
   unlock(s);
   switch (classify(r->status, e)) {
-  case ACCEPT_RETRY:
+  case GNIO_ACCEPT_RETRY:
     arm_accept(l);
     break;
-  case ACCEPT_BACKOFF:
+  case GNIO_ACCEPT_BACKOFF:
     backoff(l, e);
     break;
-  case ACCEPT_FATAL:
+  case GNIO_ACCEPT_FATAL:
     event(s, GNIO_SERVER_EVENT_LISTENER_FAILED, l, e, 0);
     listener_close(l);
     break;

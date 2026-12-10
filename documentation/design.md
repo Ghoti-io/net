@@ -727,7 +727,25 @@ POSIX `accept`, the Linux accept(2) page and Winsock's error codes:
 - *Anything else* pauses as a resource does: a pause is never a spin and
   never gives a listener up.
 
-Every failed accept is counted (`accept_errors`).
+Every failed accept is counted (`accept_errors`). So is an accept that
+could not start: cutil delivers every accept's own result through its
+completion, even one decided at once, so a start refused with a system error
+means the system would not watch the socket (or there was no memory for
+it). It is classified by the same table, except that a connection's own
+error means nothing there and pauses rather than retrying at once.
+
+The pauses are tested against the clock: with the descriptors used up for
+about 2.5 s, each failed accept comes at least the reported pause after the
+one before, the pauses run 10, 20, ... 640, then 1000 and stay there, and
+after a connection is taken the next spell starts at 10 again. The test
+first serves one connection, so that the listener's next accept has already
+started: an accept's attempt holds a descriptor for a moment, and one held
+while the test used the rest up would be free afterwards and let a
+connection through, which the test now refuses to read as a pass. Both
+classification tables, POSIX and Winsock, are compiled on every platform and
+tested row by row with their default; the fatal class is also shown live on
+Linux, where a listening socket shut down under the server fails its accept
+with `EINVAL` and the listener closes.
 
 **Listeners.** `gnio_server_listen` binds and listens. It sets
 `SO_REUSEADDR`, so that a restarted server can bind while connections of its
@@ -843,7 +861,8 @@ library and its tests have been cross-compiled for 64-bit Windows and the
 tests run under wine: the hand-off, the caps, PROXY listeners, adoption of a
 socket made outside cutil, stop and destroy pass there. Not shown there: the
 accept backoff (nothing in the test can run Winsock out of sockets), so the
-Windows accept-error classes above are read from the documentation only; and
+Windows accept-error classes above are read from the documentation only (the
+table itself is tested on every platform, its codes are not seen live); and
 nothing has run on a Windows machine.
 
 **Destroy** frees a server that holds nothing, and otherwise refuses,
@@ -1048,13 +1067,21 @@ rules out:
 | `cancelled-handoff-cap-kept` | a hand-off cancelled by its loop's destroy keeps its client's cap | `ServerHandOff.ACancelledHandOffClosesItsSocketAndReturnsItsCap` |
 | `total-cap-unenforced` | the total cap lets one more connection in than it says | `ServerCaps.TheTotalCapRefusesAndTheListenerGoesOn` |
 | `listener-stops-on-cap` | a refused connection leaves the listener unarmed | `ServerCaps.TheTotalCapRefusesAndTheListenerGoesOn` |
-| `emfile-spins` | out of descriptors, the listener accepts again at once | `ServerBackoff.AnAcceptOutOfDescriptorsPausesAndDoubles` |
+| `emfile-spins` | out of descriptors, the listener accepts again at once | `ServerBackoff.AnAcceptOutOfDescriptorsPausesDoublesToASecondAndResets` |
 | `proxy-from-unlisted-source` | a source list's prefix is compared only to its last whole byte, so a source one bit outside a /9 is taken | `ServerProxy.ASourceOneBitOutsideItsPrefixIsRefused` |
 | `proxy-unnamed-client-per-address` | a header naming no client is counted against the proxy's address under the per-address cap | `ServerProxy.HeadersNamingNoClientAreCountedAgainstTheProxy` |
 | `proxy-sniffed` | bytes that are not a PROXY header are taken for a client that sent none | `ServerProxy.ANoHeaderConnectionIsRefusedNotGuessed` |
 | `timer-leaked-per-connection` | a closed connection's timer is left running, and holds its state until it fires | `ServerTimers.AnEndedConnectionLeavesNoTimer` |
 | `adopt-closes-callers-socket` | a listener that cannot start closes the handle the caller passed to adopt, which the caller still owns | `ServerAdopt.ARefusalLeavesTheSocketOpenAndTheCallers` |
 | `stop-waits-on-connection` | the drain time passes and no connection is ended | `ServerStop.TheDrainTimeEndsEveryConnection` |
+| `drain-time-ignored` | the drain timer is started at 0 ms, so a stop ends every connection at once | `ServerStop.ADrainStillServesAndEndsAtItsTime` |
+| `handoff-after-stop-taken` | a hand-off reaching its loop after the stop is taken and served | `ServerHandOff.AHandOffArrivingAfterTheStopIsRefused` |
+| `accept-backoff-no-pause` | the backoff timer is 0 ms: a failing accept is retried at once | `ServerBackoff.AnAcceptOutOfDescriptorsPausesDoublesToASecondAndResets` |
+| `accept-backoff-never-resets` | a taken connection does not reset the pause | `ServerBackoff.AnAcceptOutOfDescriptorsPausesDoublesToASecondAndResets` |
+| `accept-backoff-no-ceiling` | the pause doubles past 1 s | `ServerBackoff.AnAcceptOutOfDescriptorsPausesDoublesToASecondAndResets` |
+| `accept-start-failure-uncounted` | an accept that cannot start is not counted | `ServerBackoff.AnAcceptThatCannotStartIsCountedAndPausedOn` |
+| `fatal-accept-error-backs-off` | `EFAULT` pauses instead of closing the listener | `ServerAcceptErrors.EachErrorIsClassifiedAsListed` |
+| `unknown-accept-error-retried` | an unlisted accept error is retried at once | `ServerAcceptErrors.EachErrorIsClassifiedAsListed` |
 | `drain-timer-failure-unbounded` | a drain timer that cannot start leaves the open connections to run, and the stop never finishes | `ServerStop.StopFinishesWhenItsDrainTimerCannotStart` |
 | `inherited-pid-unchecked` | variables a parent left set are taken as this process's | `Inherited.MeantForAnotherProcessIsNone` |
 | `inherited-read-before-pid` | the count is read before the process ID, so another process's malformed variables are reported as this one's | `Inherited.MeantForAnotherProcessIsNoneEvenWhenMalformed` |

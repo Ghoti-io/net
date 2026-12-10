@@ -229,6 +229,8 @@ struct TestLoop {
   bool ready = false;
   bool release = false; // an idle loop: destroy it now
   bool running = true;
+  bool gated = false;     // a running loop that waits for open_gate() first
+  bool gate_open = false;
 
   void start(GNIO_Server * s, bool run) {
     server = s;
@@ -251,6 +253,10 @@ struct TestLoop {
         return;
       }
       if (running) {
+        if (gated) {
+          std::unique_lock<std::mutex> lk(m);
+          cv.wait(lk, [this] { return gate_open; });
+        }
         (void)gcu_loop_run(g);
       } else {
         std::unique_lock<std::mutex> lk(m);
@@ -260,6 +266,15 @@ struct TestLoop {
     });
     std::unique_lock<std::mutex> lk(m);
     cv.wait(lk, [this] { return ready; });
+  }
+
+  // Let a gated loop run what was posted to it meanwhile.
+  void open_gate() {
+    {
+      std::lock_guard<std::mutex> lk(m);
+      gate_open = true;
+    }
+    cv.notify_all();
   }
 
   // Stop (or, for an idle loop, release) the thread, destroy the loop on
@@ -278,6 +293,7 @@ struct TestLoop {
       return;
     }
     if (running) {
+      open_gate();
       gcu_loop_op_init(&stop_op, [](GCU_Loop_Op *, void * ud) {
         (void)gcu_loop_stop(static_cast<TestLoop *>(ud)->gcu);
       }, this);
@@ -343,6 +359,8 @@ struct Fixture {
   std::condition_variable cv;
   std::vector<std::unique_ptr<Peer>> peers;
   std::vector<GNIO_ServerEvent> events;
+  // When each event was reported, by index.
+  std::vector<std::chrono::steady_clock::time_point> event_times;
   bool stopped = false;
   // What the protocol does.
   bool refuse = false;           // on_accept declines
@@ -366,6 +384,7 @@ struct Fixture {
       {
         std::lock_guard<std::mutex> lk(f->m);
         f->events.push_back(*e);
+        f->event_times.push_back(std::chrono::steady_clock::now());
       }
       f->cv.notify_all();
     };
@@ -380,8 +399,9 @@ struct Fixture {
     ASSERT_EQ(gnio_server_create(cfg, &s), GNIO_OK);
   }
 
-  TestLoop * add_loop(bool run = true) {
+  TestLoop * add_loop(bool run = true, bool gated = false) {
     loops.push_back(std::make_unique<TestLoop>());
+    loops.back()->gated = gated;
     loops.back()->start(s, run);
     EXPECT_NE(loops.back()->loop, nullptr);
     return loops.back().get();
@@ -654,6 +674,40 @@ TEST(ServerHandOff, ACancelledHandOffClosesItsSocketAndReturnsItsCap) {
   expect_echo(c3, "three");
 }
 
+// A hand-off that reaches its loop after the server was told to stop is
+// refused there: the socket reset, counted, and its cap given back.
+TEST(ServerHandOff, AHandOffArrivingAfterTheStopIsRefused) {
+  GNIO_ServerConfig cfg;
+  gnio_server_config_default(&cfg);
+  cfg.limits.max_connections_per_address = 2;
+  Fixture f;
+  f.make(&cfg);
+  f.add_loop();                                    // accepts, takes the first
+  TestLoop * gated = f.add_loop(true, true);       // runs once let
+  GCU_Socket_Address a = f.listen();
+  Client c1;
+  ASSERT_TRUE(c1.connect_to(a));
+  expect_echo(c1, "one");
+  Client c2;
+  ASSERT_TRUE(c2.connect_to(a));
+  ASSERT_TRUE(eventually([&] { return stats_of(f.s).handoffs == 1; }));
+  ASSERT_EQ(gnio_server_stop(f.s, 2000), GNIO_OK);
+  gated->open_gate(); // the hand-off arrives, then the loop's stop
+  std::string got;
+  EXPECT_EQ(c2.read_to_end(got), Got::RESET);
+  EXPECT_EQ(got, "");
+  // Its cap comes back as its link closes, after the reset.
+  EXPECT_TRUE(eventually([&] { return stats_of(f.s).connections == 1; }))
+      << "the refused hand-off kept its cap";
+  GNIO_ServerStats st = stats_of(f.s);
+  EXPECT_EQ(st.handoffs, 0u);
+  EXPECT_EQ(st.refused_stopping, 1u);
+  EXPECT_EQ(f.accepted(), 1u) << "the protocol was given the connection";
+  c1.shut_write(); // the first ends at its end of stream
+  EXPECT_TRUE(f.wait([&] { return f.stopped; }, 5000ms));
+  EXPECT_EQ(stats_of(f.s).connections, 0u);
+}
+
 /* ---- Caps ---------------------------------------------------------------------- */
 
 TEST(ServerCaps, TheTotalCapRefusesAndTheListenerGoesOn) {
@@ -785,9 +839,10 @@ TEST(ServerCaps, TheHandshakeCountIsCappedPerLoop) {
 /* ---- Accept errors ---------------------------------------------------------------- */
 
 // With no descriptor left, accept fails; the listener pauses, 10 ms and then
-// doubling, and does not retry at once (which would spin), and takes the
-// connection once a descriptor is free.
-TEST(ServerBackoff, AnAcceptOutOfDescriptorsPausesAndDoubles) {
+// doubling up to a second, and does not retry before each pause has passed
+// (which would spin); once a connection is taken the next pause starts at
+// 10 ms again.
+TEST(ServerBackoff, AnAcceptOutOfDescriptorsPausesDoublesToASecondAndResets) {
 #ifdef _WIN32
   GTEST_SKIP() << "TODO(windows): no way here to run Winsock out of sockets";
 #else
@@ -795,8 +850,16 @@ TEST(ServerBackoff, AnAcceptOutOfDescriptorsPausesAndDoubles) {
   f.make();
   f.add_loop();
   GCU_Socket_Address a = f.listen();
+  // A connection served first: the listener has started its next accept,
+  // whose attempt holds a descriptor for a moment, before the descriptors
+  // are used up (a descriptor it held while they were would be free after).
+  Client w;
+  ASSERT_TRUE(w.connect_to(a));
+  expect_echo(w, "warm");
   Client c;
-  ASSERT_TRUE(c.open(AF_INET)); // its descriptor, before there are none
+  Client d;
+  ASSERT_TRUE(c.open(AF_INET)); // their descriptors, before there are none
+  ASSERT_TRUE(d.open(AF_INET));
   struct rlimit old;
   ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &old), 0);
   int probe = dup(0);
@@ -804,39 +867,236 @@ TEST(ServerBackoff, AnAcceptOutOfDescriptorsPausesAndDoubles) {
   close(probe);
   struct rlimit low = old;
   low.rlim_cur = static_cast<rlim_t>(probe) + 8;
-  ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &low), 0);
   std::vector<int> fill;
-  for (;;) {
-    int d = dup(0);
-    if (d < 0) {
-      break;
+  auto exhaust = [&] {
+    (void)setrlimit(RLIMIT_NOFILE, &low);
+    for (;;) {
+      int x = dup(0);
+      if (x < 0) {
+        break;
+      }
+      fill.push_back(x);
     }
-    fill.push_back(d);
-  }
+  };
+  auto release = [&] {
+    for (int x : fill) {
+      close(x);
+    }
+    fill.clear();
+    (void)setrlimit(RLIMIT_NOFILE, &old);
+  };
+  auto backoffs = [&] {
+    std::lock_guard<std::mutex> lk(f.m);
+    size_t k = 0;
+    for (auto & ev : f.events) {
+      k += ev.kind == GNIO_SERVER_EVENT_ACCEPT_BACKOFF;
+    }
+    return k;
+  };
+
+  // Out of descriptors for about 2.5 s: 10, 20, ... 640, then 1000 and
+  // 1000 again.
+  exhaust();
   bool connected = c.connect_to(a);
-  bool paused = f.wait([&] { return f.events.size() >= 3; }, 3000ms);
+  bool nine = f.wait([&] {
+    size_t k = 0;
+    for (auto & ev : f.events) {
+      k += ev.kind == GNIO_SERVER_EVENT_ACCEPT_BACKOFF;
+    }
+    return k >= 9;
+  }, 8000ms);
   GNIO_ServerStats st = stats_of(f.s);
-  for (int d : fill) {
-    close(d);
-  }
-  ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &old), 0);
+  size_t taken = f.accepted();
+  release();
   ASSERT_TRUE(connected);
-  ASSERT_TRUE(paused) << "no backoff reported; accept errors: "
-                      << st.accept_errors;
+  ASSERT_EQ(taken, 1u) << "a connection was taken while there were no "
+                          "descriptors: the test did not use them all up";
+  ASSERT_TRUE(nine) << "backoffs: " << backoffs()
+                    << ", accept errors: " << st.accept_errors;
+  expect_echo(c, "taken");
+  const uint64_t want[9] = {10, 20, 40, 80, 160, 320, 640, 1000, 1000};
   {
     std::lock_guard<std::mutex> lk(f.m);
-    EXPECT_EQ(f.events[0].kind, GNIO_SERVER_EVENT_ACCEPT_BACKOFF);
-    EXPECT_EQ(f.events[0].os_error, EMFILE);
-    EXPECT_EQ(f.events[0].delay_ms, 10u);
-    EXPECT_EQ(f.events[1].delay_ms, 20u);
-    EXPECT_EQ(f.events[2].delay_ms, 40u);
-    EXPECT_STREQ(f.events[0].listener, "test");
+    for (size_t i = 0; i < 9; i++) {
+      EXPECT_EQ(f.events[i].kind, GNIO_SERVER_EVENT_ACCEPT_BACKOFF);
+      EXPECT_EQ(f.events[i].os_error, EMFILE) << i;
+      EXPECT_EQ(f.events[i].delay_ms, want[i]) << i;
+      EXPECT_STREQ(f.events[i].listener, "test");
+    }
+    // Each failed accept came at least the reported pause after the one
+    // before: the listener waited it out.
+    for (size_t i = 0; i + 1 < 9; i++) {
+      auto gap = std::chrono::duration_cast<std::chrono::milliseconds>(
+          f.event_times[i + 1] - f.event_times[i]);
+      EXPECT_GE(gap.count() + 1, static_cast<long long>(want[i]))
+          << "retried " << gap.count() << " ms after a pause of " << want[i];
+    }
   }
   // Every failed accept was followed by a pause, not another accept.
   EXPECT_LE(st.accept_errors, st.backoffs + 1);
-  expect_echo(c, "after");
+
+  // A connection was taken: the next pause starts at 10 ms again.
+  size_t before = backoffs();
+  exhaust();
+  connected = d.connect_to(a);
+  bool two = f.wait([&] {
+    size_t k = 0;
+    for (auto & ev : f.events) {
+      k += ev.kind == GNIO_SERVER_EVENT_ACCEPT_BACKOFF;
+    }
+    return k >= before + 2;
+  }, 8000ms);
+  release();
+  ASSERT_TRUE(connected);
+  ASSERT_TRUE(two);
+  {
+    std::lock_guard<std::mutex> lk(f.m);
+    EXPECT_EQ(f.events[before].delay_ms, 10u) << "the pause did not reset";
+    EXPECT_EQ(f.events[before + 1].delay_ms, 20u);
+  }
+  expect_echo(d, "taken too");
 #endif
 }
+
+namespace {
+
+// The accept start, failing while g_accept_fail is above zero with
+// g_accept_errno.
+std::atomic<int> g_accept_fail{0};
+int g_accept_errno = 0;
+
+GCU_Loop_Result failing_accept(GCU_Loop * loop, GCU_Loop_Op * op,
+    GCU_Socket * listener) {
+  if (g_accept_fail.load() > 0) {
+    g_accept_fail--;
+#ifdef _WIN32
+    SetLastError(static_cast<DWORD>(g_accept_errno));
+    WSASetLastError(g_accept_errno);
+#else
+    errno = g_accept_errno;
+#endif
+    return GCU_LOOP_ERR_OS;
+  }
+  return gcu_loop_accept(loop, op, listener);
+}
+
+} // namespace
+
+// An accept that cannot start (the system refusing to watch the socket) is
+// a failed accept: counted, classified, and paused on, never retried at
+// once.
+TEST(ServerBackoff, AnAcceptThatCannotStartIsCountedAndPausedOn) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  f.s->accept_start = failing_accept;
+#ifdef _WIN32
+  g_accept_errno = 10055; // WSAENOBUFS
+#else
+  g_accept_errno = ENOMEM;
+#endif
+  g_accept_fail = 2;
+  GCU_Socket_Address a = f.listen();
+  ASSERT_TRUE(f.wait([&] { return f.events.size() >= 2; }, 3000ms));
+  GNIO_ServerStats st = stats_of(f.s);
+  EXPECT_EQ(st.accept_errors, 2u);
+  EXPECT_EQ(st.backoffs, 2u);
+  {
+    std::lock_guard<std::mutex> lk(f.m);
+    EXPECT_EQ(f.events[0].kind, GNIO_SERVER_EVENT_ACCEPT_BACKOFF);
+    EXPECT_EQ(f.events[0].os_error, g_accept_errno);
+    EXPECT_EQ(f.events[0].delay_ms, 10u);
+    EXPECT_EQ(f.events[1].delay_ms, 20u);
+  }
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  expect_echo(c, "after");
+}
+
+TEST(ServerBackoff, AnAcceptThatCannotStartOnABadSocketFailsTheListener) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  f.s->accept_start = failing_accept;
+#ifdef _WIN32
+  g_accept_errno = 10038; // WSAENOTSOCK
+#else
+  g_accept_errno = EBADF;
+#endif
+  g_accept_fail = 1;
+  GCU_Socket_Address a = f.listen();
+  ASSERT_TRUE(f.wait([&] { return !f.events.empty(); }, 3000ms));
+  {
+    std::lock_guard<std::mutex> lk(f.m);
+    EXPECT_EQ(f.events[0].kind, GNIO_SERVER_EVENT_LISTENER_FAILED);
+    EXPECT_EQ(f.events[0].os_error, g_accept_errno);
+  }
+  EXPECT_EQ(stats_of(f.s).accept_errors, 1u);
+  Client c;
+  EXPECT_FALSE(c.connect_to(a)) << "the failed listener still accepts";
+  EXPECT_TRUE(c.connect_reset);
+}
+
+// Every error the classification lists, and the default, on both tables.
+TEST(ServerAcceptErrors, EachErrorIsClassifiedAsListed) {
+  struct Row {
+    int e;
+    GNIO_AcceptError want;
+  };
+#ifndef _WIN32
+  const Row posix[] = {
+      {EMFILE, GNIO_ACCEPT_BACKOFF}, {ENFILE, GNIO_ACCEPT_BACKOFF},
+      {ENOBUFS, GNIO_ACCEPT_BACKOFF}, {ENOMEM, GNIO_ACCEPT_BACKOFF},
+      {ECONNABORTED, GNIO_ACCEPT_RETRY}, {EINTR, GNIO_ACCEPT_RETRY},
+      {EPROTO, GNIO_ACCEPT_RETRY}, {EPERM, GNIO_ACCEPT_RETRY},
+#ifdef ENETDOWN
+      {ENETDOWN, GNIO_ACCEPT_RETRY},
+#endif
+#ifdef ENOPROTOOPT
+      {ENOPROTOOPT, GNIO_ACCEPT_RETRY},
+#endif
+#ifdef EHOSTDOWN
+      {EHOSTDOWN, GNIO_ACCEPT_RETRY},
+#endif
+#ifdef ENONET
+      {ENONET, GNIO_ACCEPT_RETRY},
+#endif
+#ifdef EHOSTUNREACH
+      {EHOSTUNREACH, GNIO_ACCEPT_RETRY},
+#endif
+#ifdef EOPNOTSUPP
+      {EOPNOTSUPP, GNIO_ACCEPT_RETRY},
+#endif
+#ifdef ENETUNREACH
+      {ENETUNREACH, GNIO_ACCEPT_RETRY},
+#endif
+#ifdef ETIMEDOUT
+      {ETIMEDOUT, GNIO_ACCEPT_RETRY},
+#endif
+      {EBADF, GNIO_ACCEPT_FATAL}, {ENOTSOCK, GNIO_ACCEPT_FATAL},
+      {EINVAL, GNIO_ACCEPT_FATAL}, {EFAULT, GNIO_ACCEPT_FATAL},
+      {EAGAIN, GNIO_ACCEPT_BACKOFF}, {EIO, GNIO_ACCEPT_BACKOFF},
+      {0, GNIO_ACCEPT_BACKOFF}, {99999, GNIO_ACCEPT_BACKOFF},
+  };
+  for (const Row & r : posix) {
+    EXPECT_EQ(gnio_accept_classify_posix(r.e), r.want) << "errno " << r.e;
+  }
+#endif
+  const Row winsock[] = {
+      {10024, GNIO_ACCEPT_BACKOFF}, {10055, GNIO_ACCEPT_BACKOFF},
+      {8, GNIO_ACCEPT_BACKOFF}, {14, GNIO_ACCEPT_BACKOFF},
+      {10054, GNIO_ACCEPT_RETRY}, {10053, GNIO_ACCEPT_RETRY},
+      {64, GNIO_ACCEPT_RETRY}, {1236, GNIO_ACCEPT_RETRY},
+      {10038, GNIO_ACCEPT_FATAL}, {10022, GNIO_ACCEPT_FATAL},
+      {10009, GNIO_ACCEPT_FATAL}, {6, GNIO_ACCEPT_FATAL},
+      {10035, GNIO_ACCEPT_BACKOFF}, {0, GNIO_ACCEPT_BACKOFF},
+      {99999, GNIO_ACCEPT_BACKOFF},
+  };
+  for (const Row & r : winsock) {
+    EXPECT_EQ(gnio_accept_classify_winsock(r.e), r.want) << "code " << r.e;
+  }
+}
+
 
 /* ---- PROXY listeners ------------------------------------------------------------- */
 
@@ -1263,11 +1523,39 @@ TEST(ServerStop, TheDrainTimeEndsEveryConnection) {
   GNIO_ServerStats st = stats_of(f.s);
   EXPECT_EQ(st.stopped_at_deadline, 1u);
   EXPECT_EQ(st.connections, 0u);
-  // The listener is closed: nothing more is accepted.
+  // The listener is closed: a connect is refused by the system, not
+  // accepted and then refused by the server.
   Client late;
-  if (late.connect_to(a)) {
-    EXPECT_NE(late.read_to_end(got, 1000), Got::DATA);
-  }
+  EXPECT_FALSE(late.connect_to(a));
+  EXPECT_TRUE(late.connect_reset) << "the connect did not see a refusal";
+  st = stats_of(f.s);
+  EXPECT_EQ(st.refused_stopping, 0u);
+  EXPECT_EQ(st.accepted, 1u);
+}
+
+// A drain of a second: a connection open at the stop is still served
+// through it, and is ended at its end, not before.
+TEST(ServerStop, ADrainStillServesAndEndsAtItsTime) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GCU_Socket_Address a = f.listen();
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  expect_echo(c, "before");
+  auto called = std::chrono::steady_clock::now();
+  ASSERT_EQ(gnio_server_stop(f.s, 1000), GNIO_OK);
+  std::this_thread::sleep_for(200ms);
+  expect_echo(c, "during the drain");
+  ASSERT_TRUE(f.wait_ended(0, 5000ms));
+  auto ended = std::chrono::steady_clock::now();
+  EXPECT_EQ(f.peer(0)->end, GNIO_END_STOPPED);
+  auto lasted =
+      std::chrono::duration_cast<std::chrono::milliseconds>(ended - called);
+  // The timer's own rounding may take a millisecond or two off.
+  EXPECT_GE(lasted.count(), 990) << "ended before the drain time";
+  EXPECT_TRUE(f.wait([&] { return f.stopped; }, 3000ms));
+  EXPECT_EQ(stats_of(f.s).stopped_at_deadline, 1u);
 }
 
 TEST(ServerStop, AProtocolToldOfTheStopFinishesFirst) {
@@ -1544,6 +1832,42 @@ TEST(ServerAdopt, AnInheritedListenerServes) {
   Client c;
   ASSERT_TRUE(c.connect_to(a));
   expect_echo(c, "adopted");
+}
+
+// A listening socket shut down under the server fails its accepts with an
+// error that says the socket is unusable: the listener reports it and
+// closes.
+TEST(ServerAcceptErrors, AListenerShutDownUnderTheServerFailsAndCloses) {
+#ifndef __linux__
+  GTEST_SKIP() << "a listening socket's shutdown fails accept on Linux; "
+                  "elsewhere it is not defined to";
+#else
+  Fixture f;
+  f.make();
+  f.add_loop();
+  ClientSocket fd = native_listener(AF_INET, true);
+  ASSERT_NE(fd, CLIENT_INVALID);
+  int mine = dup(fd); // the same socket, kept after the server takes it
+  ASSERT_GE(mine, 0);
+  GNIO_ListenerConfig lc = f.listener_config();
+  GNIO_Listener * l = nullptr;
+  ASSERT_EQ(gnio_server_adopt_listener(f.s, static_cast<GCU_Socket_Native>(fd),
+                GCU_SOCKET_IPV4, &lc, &l),
+      GNIO_OK);
+  GCU_Socket_Address a;
+  ASSERT_EQ(gnio_listener_address(l, &a), GNIO_OK);
+  ASSERT_EQ(shutdown(mine, SHUT_RDWR), 0);
+  close(mine);
+  ASSERT_TRUE(f.wait([&] { return !f.events.empty(); }, 3000ms));
+  {
+    std::lock_guard<std::mutex> lk(f.m);
+    EXPECT_EQ(f.events[0].kind, GNIO_SERVER_EVENT_LISTENER_FAILED);
+    EXPECT_EQ(f.events[0].os_error, EINVAL);
+  }
+  EXPECT_EQ(stats_of(f.s).accept_errors, 1u);
+  Client c;
+  EXPECT_FALSE(c.connect_to(a)) << "the failed listener still accepts";
+#endif
 }
 
 TEST(ServerAdopt, AWrongFamilyOrANonListenerIsRefusedAndLeftOpen) {

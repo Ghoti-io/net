@@ -527,10 +527,10 @@ plant listener-stops-on-cap src/server/server.c testServer \
 
 # Out of descriptors, the listener accepts again at once: a spin.
 plant emfile-spins src/server/server.c testServer \
-  'ServerBackoff.AnAcceptOutOfDescriptorsPausesAndDoubles' \
-  '  case ACCEPT_BACKOFF:
+  'ServerBackoff.AnAcceptOutOfDescriptorsPausesDoublesToASecondAndResets' \
+  '  case GNIO_ACCEPT_BACKOFF:
     backoff(l, e);' \
-  '  case ACCEPT_BACKOFF:
+  '  case GNIO_ACCEPT_BACKOFF:
     arm_accept(l);'
 
 # The socket transport counts a write the loop has not finished as passed
@@ -704,7 +704,7 @@ plant proxy-unspec-family-discards src/proxy/proxy.c testProxy \
   '  if (listed || (proxy && family == PP2_FAM_UNSPEC)) {' \
   '  if (listed) {'
 
-# The checksum is read least significant byte first (X10): the headers a
+# The checksum is read least significant byte first: the headers a
 # real sender wrote are refused.
 plant fuzz-proxy-checksum-little-endian src/proxy/proxy.c fuzz-replay \
   'refused when valid' \
@@ -713,7 +713,7 @@ plant fuzz-proxy-checksum-little-endian src/proxy/proxy.c fuzz-replay \
   '    uint32_t got = ((uint32_t)d[crc_at + 3] << 24) | ((uint32_t)d[crc_at + 2] << 16)
         | ((uint32_t)d[crc_at + 1] << 8) | (uint32_t)d[crc_at];'
 
-# Every header is refused (X11): a parser that takes nothing breaks no
+# Every header is refused: a parser that takes nothing breaks no
 # invariant that only judges what it takes.
 plant fuzz-proxy-refuses-everything src/proxy/proxy.c fuzz-replay \
   'refused when valid' \
@@ -727,6 +727,73 @@ plant fuzz-proxy-refuses-everything src/proxy/proxy.c fuzz-replay \
     return GNIO_OK;
   }
   return r == GNIO_OK ? GNIO_ERR_FORMAT : r;'
+
+# A backoff whose timer is 0 ms: the listener retries a failing accept at
+# once, which spins while the descriptors stay used up.
+plant accept-backoff-no-pause src/server/server.c testServer \
+  'ServerBackoff.AnAcceptOutOfDescriptorsPausesDoublesToASecondAndResets' \
+  '  if (s->timer_start(l->loop->gcu, &l->backoff_op, l->backoff_ms)' \
+  '  if (s->timer_start(l->loop->gcu, &l->backoff_op, 0)'
+
+# The pause is not reset by a taken connection: after one bad spell every
+# later one starts at the longest pause.
+plant accept-backoff-never-resets src/server/server.c testServer \
+  'ServerBackoff.AnAcceptOutOfDescriptorsPausesDoublesToASecondAndResets' \
+  '    l->backoff_ms = 0;
+    accept_one(' \
+  '    accept_one('
+
+# The pause doubles without a ceiling: a long spell leaves a listener
+# paused for minutes after the descriptors come back.
+plant accept-backoff-no-ceiling src/server/server.c testServer \
+  'ServerBackoff.AnAcceptOutOfDescriptorsPausesDoublesToASecondAndResets' \
+  ': l->backoff_ms >= BACKOFF_MAX_MS / 2 ? BACKOFF_MAX_MS' \
+  ': false ? BACKOFF_MAX_MS'
+
+# An accept that cannot start is not counted as a failed accept.
+plant accept-start-failure-uncounted src/server/server.c testServer \
+  'ServerBackoff.AnAcceptThatCannotStartIsCountedAndPausedOn' \
+  '  int e = r == GCU_LOOP_ERR_OS ? gcu_error_last() : 0;
+  lock(s);
+  COUNT_FIELD(s, accept_errors);
+  unlock(s);' \
+  '  int e = r == GCU_LOOP_ERR_OS ? gcu_error_last() : 0;'
+
+# The drain time is not waited: a stop ends every connection at once.
+plant drain-time-ignored src/server/server.c testServer \
+  'ServerStop.ADrainStillServesAndEndsAtItsTime' \
+  '            gcu_clock_ms_until((int64_t)(until > INT64_MAX ? INT64_MAX : until)))' \
+  '            ((void)until, 0))'
+
+# A hand-off reaching its loop after the stop is taken and served.
+plant handoff-after-stop-taken src/server/link.c testServer \
+  'ServerHandOff.AHandOffArrivingAfterTheStopIsRefused' \
+  '  bool stopping = link->loop->stopping;
+  if (!stopping) {' \
+  '  bool stopping = false;
+  if (false) {'
+
+# A listening socket the system calls unusable is paused on instead of
+# closed: the listener retries it for ever.
+plant fatal-accept-error-backs-off src/server/server.c testServer \
+  'ServerAcceptErrors.EachErrorIsClassifiedAsListed' \
+  '  case EFAULT:
+    return GNIO_ACCEPT_FATAL;' \
+  '  case EFAULT:
+    return GNIO_ACCEPT_BACKOFF;'
+
+# An accept error not listed is retried at once rather than paused on, a
+# spin for any error that repeats.
+plant unknown-accept-error-retried src/server/server.c testServer \
+  'ServerAcceptErrors.EachErrorIsClassifiedAsListed' \
+  '  default:
+    return GNIO_ACCEPT_BACKOFF;
+  }
+#endif' \
+  '  default:
+    return GNIO_ACCEPT_RETRY;
+  }
+#endif'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
