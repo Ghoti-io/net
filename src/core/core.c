@@ -78,4 +78,5 @@ void gnio_timeouts_default(GNIO_Timeouts * timeouts) {
     return;
   }
   timeouts->handshake_ms = 10000;
+  timeouts->proxy_header_ms = 10000;
 }

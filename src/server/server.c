@@ -1,0 +1,1228 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io Net.
+ *
+ * Ghoti.io Net is free software: you can redistribute it and/or modify it under
+ * the terms of the GNU Lesser General Public License version 3 as published by
+ * the Free Software Foundation.
+ *
+ * Ghoti.io Net is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+ * FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License for more
+ * details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file
+ *
+ * The server: loops, listeners, accept and its errors, the caps, the
+ * hand-off, stop and destroy, and the threads that run loops.
+ *
+ * Sources: POSIX `accept` (XSH, Issue 8) and the Linux accept(2) page for
+ * which accept errors mean a resource ran out, which are the new
+ * connection's own, and which mean the listening socket is unusable;
+ * Winsock's error codes and `AcceptEx` for the same on Windows.
+ */
+
+#include <ghoti.io/net/macros.h>
+
+#include <ghoti.io/cutil/clock.h>
+#include <ghoti.io/cutil/error.h>
+#include <ghoti.io/cutil/semaphore.h>
+#include <ghoti.io/net/budget.h>
+#include <ghoti.io/net/server.h>
+
+#include "../conn/conn_internal.h"
+#include "server_internal.h"
+
+#include <errno.h>
+#include <stddef.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#else
+#include <sys/socket.h>
+#endif
+
+#define BACKOFF_FIRST_MS 10
+#define BACKOFF_MAX_MS 1000
+
+static uint64_t now_ms(void) {
+  int64_t t = gcu_clock_monotonic_ms();
+  return t < 0 ? 0 : (uint64_t)t;
+}
+
+static uint64_t sat_add(uint64_t a, uint64_t b) {
+  return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+}
+
+static void lock(GNIO_Server * s) {
+  GCU_MUTEX_LOCK(s->lock);
+}
+
+static void unlock(GNIO_Server * s) {
+  GCU_MUTEX_UNLOCK(s->lock);
+}
+
+static void * s_alloc(GNIO_Server * s, size_t n) {
+  return s->alloc->malloc_fn(s->alloc->ctx, n);
+}
+
+static void s_free(GNIO_Server * s, void * p) {
+  if (p) {
+    s->alloc->free_fn(s->alloc->ctx, p);
+  }
+}
+
+static void event(GNIO_Server * s, GNIO_ServerEventKind kind,
+    const GNIO_Listener * l, int os_error, uint64_t delay_ms) {
+  if (!s->config.on_event) {
+    return;
+  }
+  GNIO_ServerEvent e;
+  memset(&e, 0, sizeof e);
+  e.kind = kind;
+  e.listener = l->name;
+  e.os_error = os_error;
+  e.delay_ms = delay_ms;
+  s->config.on_event(s->config.ctx, &e);
+}
+
+void gnio_server_count(GNIO_Server * s, size_t offset) {
+  lock(s);
+  uint64_t * field = (uint64_t *)(void *)((char *)&s->stats + offset);
+  ++*field;
+  unlock(s);
+}
+
+#define COUNT_FIELD(s, field) \
+  (++(s)->stats.field)
+
+void gnio_server_reset_socket(GCU_Socket * sock) {
+  if (!sock) {
+    return;
+  }
+  // A reset rather than a FIN: the client is told at once that nothing will
+  // be served, and no TIME_WAIT is left on this side.
+  (void)gcu_socket_set_option(sock, GCU_SOCKET_OPT_LINGER, 0);
+  (void)gcu_socket_close(sock);
+}
+
+/* ---- Address prefixes ----------------------------------------------------- */
+
+static bool v4_bytes(const GCU_Socket_Address * a, uint8_t out[4]) {
+  static const uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+  if (a->family == GCU_SOCKET_IPV4) {
+    memcpy(out, a->bytes, 4);
+    return true;
+  }
+  if (a->family == GCU_SOCKET_IPV6 && memcmp(a->bytes, mapped, 12) == 0) {
+    memcpy(out, a->bytes + 12, 4);
+    return true;
+  }
+  return false;
+}
+
+static bool bits_equal(const uint8_t * a, const uint8_t * b, unsigned bits) {
+  unsigned whole = bits / 8;
+  if (memcmp(a, b, whole) != 0) {
+    return false;
+  }
+  unsigned rest = bits % 8;
+  if (rest == 0) {
+    return true;
+  }
+  uint8_t mask = (uint8_t)(0xFFu << (8 - rest));
+  return (a[whole] & mask) == (b[whole] & mask);
+}
+
+bool gnio_prefix_match(const GNIO_AddressPrefix * list, size_t count,
+    const GCU_Socket_Address * a) {
+  for (size_t i = 0; i < count; i++) {
+    const GNIO_AddressPrefix * p = &list[i];
+    if (p->address.family == GCU_SOCKET_IPV4) {
+      uint8_t v4[4];
+      if (v4_bytes(a, v4) && bits_equal(v4, p->address.bytes, p->bits)) {
+        return true;
+      }
+    } else if (p->address.family == GCU_SOCKET_IPV6
+        && a->family == GCU_SOCKET_IPV6
+        && bits_equal(a->bytes, p->address.bytes, p->bits)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool prefixes_valid(const GNIO_AddressPrefix * list, size_t count) {
+  if (count > 0 && !list) {
+    return false;
+  }
+  for (size_t i = 0; i < count; i++) {
+    unsigned max = list[i].address.family == GCU_SOCKET_IPV4 ? 32
+        : list[i].address.family == GCU_SOCKET_IPV6         ? 128
+                                                            : 0;
+    if (max == 0 || list[i].bits > max) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* ---- Creating and destroying ---------------------------------------------- */
+
+void gnio_server_config_default(GNIO_ServerConfig * config) {
+  if (!config) {
+    return;
+  }
+  memset(config, 0, sizeof *config);
+  gnio_limits_default(&config->limits);
+  gnio_timeouts_default(&config->timeouts);
+  config->allocator = NULL;
+}
+
+static bool limits_valid(const GNIO_Limits * l) {
+  return l->hold_bytes > 0 && l->hold_bytes <= SIZE_MAX
+      && l->max_output_bytes > 0 && l->max_output_bytes <= SIZE_MAX;
+}
+
+GNIO_Result gnio_server_create(const GNIO_ServerConfig * config,
+    GNIO_Server ** out_server) {
+  GNIO_ServerConfig defaults;
+  if (!config) {
+    gnio_server_config_default(&defaults);
+    config = &defaults;
+  }
+  if (!out_server || !limits_valid(&config->limits)) {
+    return GNIO_ERR_INVALID;
+  }
+  const GNIO_Allocator * base =
+      config->allocator ? config->allocator : gnio_allocator_default();
+  GNIO_Server * s = base->malloc_fn(base->ctx, sizeof *s);
+  if (!s) {
+    return GNIO_ERR_OOM;
+  }
+  memset(s, 0, sizeof *s);
+  s->config = *config;
+  s->base = base;
+  GNIO_Result r = gnio_budget_create(base, config->limits.budget_bytes,
+      &s->budget);
+  if (r != GNIO_OK) {
+    base->free_fn(base->ctx, s);
+    return r;
+  }
+  s->alloc = gnio_budget_allocator(s->budget);
+  s->limits = config->limits;
+  s->timeouts = config->timeouts;
+  gnio_cap_table_init(&s->by_address, s->alloc);
+  gnio_cap_table_init(&s->by_proxy, s->alloc);
+  GCU_MUTEX_CREATE(s->lock);
+  *out_server = s;
+  return GNIO_OK;
+}
+
+static bool listener_open(const GNIO_Listener * l) {
+  return !l->closed;
+}
+
+GNIO_Result gnio_server_destroy(GNIO_Server * s, size_t * out_outstanding) {
+  if (!s) {
+    return GNIO_OK;
+  }
+  lock(s);
+  size_t outstanding = (size_t)s->stats.connections + s->loop_count
+      + s->threads_unjoined;
+  for (GNIO_Listener * l = s->listeners; l; l = l->next) {
+    if (listener_open(l)) {
+      outstanding++;
+    }
+  }
+  unlock(s);
+  if (out_outstanding) {
+    *out_outstanding = outstanding;
+  }
+  if (outstanding > 0) {
+    return GNIO_ERR_REFUSED;
+  }
+  GNIO_Listener * l = s->listeners;
+  while (l) {
+    GNIO_Listener * next = l->next;
+    s_free(s, l->name);
+    s_free(s, l->sources);
+    s_free(s, l->forwarders);
+    s_free(s, l);
+    l = next;
+  }
+  s->listeners = NULL;
+  s_free(s, s->threads);
+  gnio_cap_table_clear(&s->by_address);
+  gnio_cap_table_clear(&s->by_proxy);
+  if (gnio_budget_destroy(s->budget) != GNIO_OK) {
+    // Something the server allocated is still live: a bug here, not the
+    // caller's. Nothing more is freed, so nothing is freed twice.
+    return GNIO_ERR_INTERNAL;
+  }
+  GCU_MUTEX_DESTROY(s->lock);
+  const GNIO_Allocator * base = s->base;
+  base->free_fn(base->ctx, s);
+  return GNIO_OK;
+}
+
+GNIO_Budget * gnio_server_budget(GNIO_Server * s) {
+  return s ? s->budget : NULL;
+}
+
+GNIO_Result gnio_server_set_limits(GNIO_Server * s, const GNIO_Limits * limits) {
+  if (!s || !limits || !limits_valid(limits)) {
+    return GNIO_ERR_INVALID;
+  }
+  lock(s);
+  s->limits = *limits;
+  unlock(s);
+  gnio_budget_set_limit(s->budget, limits->budget_bytes);
+  return GNIO_OK;
+}
+
+GNIO_Result gnio_server_stats(GNIO_Server * s, GNIO_ServerStats * out) {
+  if (!s || !out) {
+    return GNIO_ERR_INVALID;
+  }
+  lock(s);
+  *out = s->stats;
+  unlock(s);
+  return GNIO_OK;
+}
+
+const GNIO_ConnInfo * gnio_conn_info(const GNIO_Conn * conn) {
+  const GNIO_ConnDriver * d = gnio_conn_driver(conn);
+  return d ? (const GNIO_ConnInfo *)d->info : NULL;
+}
+
+/* ---- Loops ---------------------------------------------------------------- */
+
+static void stop_done(GCU_Loop_Op * op, void * ud);
+static void drain_done(GCU_Loop_Op * op, void * ud);
+
+GNIO_Result gnio_server_attach_loop(GNIO_Server * s, GCU_Loop * gcu,
+    GNIO_Loop ** out_loop) {
+  if (!s || !gcu || !out_loop) {
+    return GNIO_ERR_INVALID;
+  }
+  GNIO_Loop * loop = s_alloc(s, sizeof *loop);
+  if (!loop) {
+    return GNIO_ERR_OOM;
+  }
+  memset(loop, 0, sizeof *loop);
+  loop->server = s;
+  loop->gcu = gcu;
+  gcu_loop_op_init(&loop->stop_op, stop_done, loop);
+  gcu_loop_op_init(&loop->drain_op, drain_done, loop);
+  lock(s);
+  if (s->stopping) {
+    unlock(s);
+    s_free(s, loop);
+    return GNIO_ERR_INVALID;
+  }
+  loop->index = s->next_index++;
+  GNIO_Loop ** tail = &s->loops;
+  while (*tail) {
+    tail = &(*tail)->next;
+  }
+  *tail = loop;
+  s->loop_count++;
+  s->loops_running++;
+  unlock(s);
+  *out_loop = loop;
+  return GNIO_OK;
+}
+
+static bool loop_has_open_listener(const GNIO_Server * s, const GNIO_Loop * loop) {
+  for (const GNIO_Listener * l = s->listeners; l; l = l->next) {
+    if (l->loop == loop && listener_open(l)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+GNIO_Result gnio_server_detach_loop(GNIO_Loop * loop) {
+  if (!loop) {
+    return GNIO_OK;
+  }
+  GNIO_Server * s = loop->server;
+  lock(s);
+  if (loop->links > 0 || loop->incoming > 0 || loop->own_ops > 0
+      || loop_has_open_listener(s, loop)) {
+    unlock(s);
+    return GNIO_ERR_REFUSED;
+  }
+  GNIO_Loop ** at = &s->loops;
+  while (*at && *at != loop) {
+    at = &(*at)->next;
+  }
+  if (*at) {
+    *at = loop->next;
+  }
+  s->loop_count--;
+  bool report = false;
+  if (!loop->drained) {
+    s->loops_running--;
+    if (s->stopping && s->loops_running == 0 && !s->stopped_reported) {
+      s->stopped_reported = true;
+      report = true;
+    }
+  }
+  unlock(s);
+  s_free(s, loop);
+  if (report && s->config.on_stopped) {
+    s->config.on_stopped(s->config.ctx);
+  }
+  return GNIO_OK;
+}
+
+void gnio_server_link_taken(GNIO_Loop * loop) {
+  GNIO_Server * s = loop->server;
+  lock(s);
+  loop->incoming--;
+  loop->links++;
+  s->stats.handoffs--;
+  unlock(s);
+}
+
+void gnio_server_link_gone(GNIO_Server * s, GNIO_Loop * loop,
+    GNIO_CapTable * table, const GNIO_ClientKey * key, bool taken) {
+  lock(s);
+  if (table) {
+    gnio_cap_table_give(table, key);
+  }
+  s->stats.connections--;
+  if (taken) {
+    loop->links--;
+  } else {
+    loop->incoming--;
+    s->stats.handoffs--;
+  }
+  loop->load--;
+  unlock(s);
+}
+
+GNIO_Result gnio_server_take_client(GNIO_Server * s, const GNIO_ClientKey * key) {
+  lock(s);
+  GNIO_Result r = gnio_cap_table_take(&s->by_address, key,
+      s->limits.max_connections_per_address);
+  if (r == GNIO_ERR_LIMIT) {
+    COUNT_FIELD(s, refused_address);
+  } else if (r != GNIO_OK) {
+    COUNT_FIELD(s, refused_memory);
+  }
+  unlock(s);
+  return r;
+}
+
+GNIO_Result gnio_loop_handshake_begin(GNIO_Loop * loop) {
+  GNIO_Server * s = loop->server;
+  lock(s);
+  GNIO_Result r = GNIO_OK;
+  if (loop->handshakes >= s->limits.max_handshakes_per_loop) {
+    r = GNIO_ERR_LIMIT;
+  } else {
+    loop->handshakes++;
+    s->stats.handshakes++;
+  }
+  unlock(s);
+  return r;
+}
+
+void gnio_loop_handshake_end(GNIO_Loop * loop) {
+  GNIO_Server * s = loop->server;
+  lock(s);
+  if (loop->handshakes > 0) {
+    loop->handshakes--;
+    s->stats.handshakes--;
+  }
+  unlock(s);
+}
+
+/* ---- Listeners ------------------------------------------------------------ */
+
+static void start_done(GCU_Loop_Op * op, void * ud);
+static void accept_done(GCU_Loop_Op * op, void * ud);
+static void backoff_done(GCU_Loop_Op * op, void * ud);
+
+static char * copy_name(GNIO_Server * s, const char * name) {
+  if (!name) {
+    name = "";
+  }
+  size_t n = strlen(name) + 1;
+  char * c = s_alloc(s, n);
+  if (c) {
+    memcpy(c, name, n);
+  }
+  return c;
+}
+
+static GNIO_AddressPrefix * copy_prefixes(GNIO_Server * s,
+    const GNIO_AddressPrefix * list, size_t count, bool * ok) {
+  *ok = true;
+  if (count == 0) {
+    return NULL;
+  }
+  GNIO_AddressPrefix * c = s_alloc(s, count * sizeof *c);
+  if (!c) {
+    *ok = false;
+    return NULL;
+  }
+  memcpy(c, list, count * sizeof *c);
+  return c;
+}
+
+static bool listener_config_valid(const GNIO_ListenerConfig * c) {
+  if (!c || !c->on_accept) {
+    return false;
+  }
+  if (c->proxy_protocol && c->proxy_source_count == 0) {
+    return false; // no proxy could ever be heard
+  }
+  return prefixes_valid(c->proxy_sources, c->proxy_source_count)
+      && prefixes_valid(c->forwarding_proxies, c->forwarding_proxy_count)
+      && c->proxy_source_count <= SIZE_MAX / sizeof(GNIO_AddressPrefix)
+      && c->forwarding_proxy_count <= SIZE_MAX / sizeof(GNIO_AddressPrefix);
+}
+
+static void free_listener(GNIO_Server * s, GNIO_Listener * l) {
+  s_free(s, l->name);
+  s_free(s, l->sources);
+  s_free(s, l->forwarders);
+  s_free(s, l);
+}
+
+/* A listener's memory and its copy of the configuration. */
+static GNIO_Result listener_prepare(GNIO_Server * s,
+    const GNIO_ListenerConfig * c, GNIO_Listener ** out) {
+  GNIO_Listener * l = s_alloc(s, sizeof *l);
+  if (!l) {
+    return GNIO_ERR_OOM;
+  }
+  memset(l, 0, sizeof *l);
+  bool ok_sources = true;
+  bool ok_forwarders = true;
+  l->server = s;
+  l->name = copy_name(s, c->name);
+  l->sources = copy_prefixes(s, c->proxy_sources, c->proxy_source_count,
+      &ok_sources);
+  l->forwarders = copy_prefixes(s, c->forwarding_proxies,
+      c->forwarding_proxy_count, &ok_forwarders);
+  if (!l->name || !ok_sources || !ok_forwarders) {
+    free_listener(s, l);
+    return GNIO_ERR_OOM;
+  }
+  l->source_count = c->proxy_source_count;
+  l->forwarder_count = c->forwarding_proxy_count;
+  l->on_accept = c->on_accept;
+  l->ctx = c->ctx;
+  l->proxy = c->proxy_protocol;
+  gcu_loop_op_init(&l->start_op, start_done, l);
+  gcu_loop_op_init(&l->accept_op, accept_done, l);
+  gcu_loop_op_init(&l->backoff_op, backoff_done, l);
+  *out = l;
+  return GNIO_OK;
+}
+
+/*
+ * Give a prepared listener its socket, already listening, and start
+ * accepting on the first loop. On failure the listener is freed and the
+ * socket is the caller's still.
+ */
+static GNIO_Result listener_start(GNIO_Server * s, GNIO_Listener * l,
+    GCU_Socket * sock, GNIO_Listener ** out) {
+  l->sock = sock;
+  (void)gcu_socket_local_address(sock, &l->address);
+  lock(s);
+  if (s->stopping || !s->loops) {
+    unlock(s);
+    free_listener(s, l);
+    return GNIO_ERR_INVALID;
+  }
+  l->loop = s->loops; // the first attached accepts
+  // Posted under the lock, so that a stop, which also takes it, either sees
+  // this listener in the list or finds the server already stopping here.
+  if (gcu_loop_post(l->loop->gcu, &l->start_op) != GCU_LOOP_OK) {
+    unlock(s);
+    free_listener(s, l);
+    return GNIO_ERR_IO;
+  }
+  GNIO_Listener ** tail = &s->listeners;
+  while (*tail) {
+    tail = &(*tail)->next;
+  }
+  *tail = l;
+  s->listener_count++;
+  unlock(s);
+  if (out) {
+    *out = l;
+  }
+  return GNIO_OK;
+}
+
+static GNIO_Result socket_result(GCU_Socket_Result r) {
+  switch (r) {
+  case GCU_SOCKET_OK:
+    return GNIO_OK;
+  case GCU_SOCKET_ERR_INVALID:
+  case GCU_SOCKET_ERR_STATE:
+    return GNIO_ERR_INVALID;
+  case GCU_SOCKET_ERR_OOM:
+    return GNIO_ERR_OOM;
+  case GCU_SOCKET_ERR_UNSUPPORTED:
+    return GNIO_ERR_UNSUPPORTED;
+  default:
+    return GNIO_ERR_IO;
+  }
+}
+
+GNIO_Result gnio_server_listen(GNIO_Server * s,
+    const GCU_Socket_Address * address, const GNIO_ListenerConfig * c,
+    GNIO_Listener ** out) {
+  if (!s || !address || !listener_config_valid(c)) {
+    return GNIO_ERR_INVALID;
+  }
+  GCU_Socket * sock = NULL;
+  GNIO_Result r = socket_result(gcu_socket_create(&sock, address->family,
+      GCU_SOCKET_STREAM, s->alloc));
+  if (r != GNIO_OK) {
+    return r;
+  }
+#ifndef _WIN32
+  // TODO(windows): SO_REUSEADDR on Windows lets another socket take over a
+  // bound port; there the matching guard is SO_EXCLUSIVEADDRUSE, which cutil
+  // does not offer yet. Left unset on Windows.
+  r = socket_result(gcu_socket_set_option(sock, GCU_SOCKET_OPT_REUSE_ADDRESS, 1));
+#endif
+  if (r == GNIO_OK && address->family == GCU_SOCKET_IPV6 && c->dual_stack) {
+    r = socket_result(gcu_socket_set_option(sock, GCU_SOCKET_OPT_IPV6_ONLY, 0));
+  }
+  if (r == GNIO_OK) {
+    r = socket_result(gcu_socket_bind(sock, address));
+  }
+  if (r == GNIO_OK) {
+    r = socket_result(gcu_socket_listen(sock, c->backlog));
+  }
+  GNIO_Listener * l = NULL;
+  if (r == GNIO_OK) {
+    r = listener_prepare(s, c, &l);
+  }
+  if (r == GNIO_OK) {
+    r = listener_start(s, l, sock, out);
+  }
+  if (r != GNIO_OK) {
+    (void)gcu_socket_close(sock);
+  }
+  return r;
+}
+
+/* The family of a native socket, read before it is adopted, so that a
+ * socket of the wrong family is refused while it is still the caller's. */
+static int native_family(GCU_Socket_Native native) {
+  struct sockaddr_storage ss;
+  memset(&ss, 0, sizeof ss);
+#ifdef _WIN32
+  int len = (int)sizeof ss;
+#else
+  socklen_t len = (socklen_t)sizeof ss;
+#endif
+  if (getsockname(native, (struct sockaddr *)&ss, &len) != 0) {
+    return -1;
+  }
+  if (ss.ss_family == AF_INET) {
+    return GCU_SOCKET_IPV4;
+  }
+  if (ss.ss_family == AF_INET6) {
+    return GCU_SOCKET_IPV6;
+  }
+  return 0;
+}
+
+GNIO_Result gnio_server_adopt_listener(GNIO_Server * s,
+    GCU_Socket_Native native, GCU_Socket_Family family,
+    const GNIO_ListenerConfig * c, GNIO_Listener ** out) {
+  if (!s || !listener_config_valid(c)
+      || (family != 0 && family != GCU_SOCKET_IPV4
+          && family != GCU_SOCKET_IPV6)) {
+    return GNIO_ERR_INVALID;
+  }
+  if (family != 0) {
+    int have = native_family(native);
+    if (have < 0) {
+      return GNIO_ERR_INVALID; // not an open socket
+    }
+    if (have != (int)family) {
+      return have == 0 ? GNIO_ERR_UNSUPPORTED : GNIO_ERR_INVALID;
+    }
+  }
+  // Everything that can fail without the socket is done first, so that a
+  // failure leaves the socket the caller's, open.
+  GNIO_Listener * l = NULL;
+  GNIO_Result r = listener_prepare(s, c, &l);
+  if (r != GNIO_OK) {
+    return r;
+  }
+  GCU_Socket * sock = NULL;
+  r = socket_result(
+      gcu_socket_adopt(&sock, native, GCU_SOCKET_ADOPT_LISTENER, s->alloc));
+  if (r != GNIO_OK) {
+    free_listener(s, l);
+    return r;
+  }
+  r = listener_start(s, l, sock, out);
+  if (r != GNIO_OK) {
+    // A server that began stopping during the call: the socket is adopted,
+    // and closing it is the only way to let it go.
+    (void)gcu_socket_close(sock);
+  }
+  return r;
+}
+
+GNIO_Result gnio_listener_address(const GNIO_Listener * l,
+    GCU_Socket_Address * out) {
+  if (!l || !out) {
+    return GNIO_ERR_INVALID;
+  }
+  *out = l->address;
+  return GNIO_OK;
+}
+
+/* Close a listener once nothing of it is in flight: its socket is closed, and
+ * it stays in the server's list (its name is still read by connections) until
+ * the server is destroyed. On the accepting loop's thread. */
+static void listener_maybe_close(GNIO_Listener * l) {
+  if (!l->closing || gcu_loop_op_is_pending(&l->accept_op)
+      || gcu_loop_op_is_pending(&l->backoff_op)
+      || gcu_loop_op_is_pending(&l->start_op) || !l->sock) {
+    return;
+  }
+  (void)gcu_socket_close(l->sock);
+  l->sock = NULL;
+  GNIO_Server * s = l->server;
+  lock(s);
+  l->closed = true;
+  unlock(s);
+  gnio_loop_check_drained(l->loop);
+}
+
+static void listener_close(GNIO_Listener * l) {
+  if (l->closing) {
+    listener_maybe_close(l); // one of its operations has completed
+    return;
+  }
+  l->closing = true;
+  if (gcu_loop_op_is_pending(&l->accept_op)) {
+    (void)gcu_loop_cancel(l->loop->gcu, &l->accept_op);
+  }
+  if (gcu_loop_op_is_pending(&l->backoff_op)) {
+    (void)gcu_loop_timer_cancel(l->loop->gcu, &l->backoff_op);
+  }
+  listener_maybe_close(l);
+}
+
+static void backoff(GNIO_Listener * l, int os_error) {
+  GNIO_Server * s = l->server;
+  l->backoff_ms = l->backoff_ms == 0 ? BACKOFF_FIRST_MS
+      : l->backoff_ms >= BACKOFF_MAX_MS / 2 ? BACKOFF_MAX_MS
+                                            : l->backoff_ms * 2;
+  lock(s);
+  COUNT_FIELD(s, backoffs);
+  unlock(s);
+  event(s, GNIO_SERVER_EVENT_ACCEPT_BACKOFF, l, os_error, l->backoff_ms);
+  if (gcu_loop_timer_start(l->loop->gcu, &l->backoff_op, l->backoff_ms)
+      != GCU_LOOP_OK) {
+    listener_close(l); // the loop is going away
+  }
+}
+
+static void arm_accept(GNIO_Listener * l) {
+  if (l->closing) {
+    listener_maybe_close(l);
+    return;
+  }
+  GCU_Loop_Result r = gcu_loop_accept(l->loop->gcu, &l->accept_op, l->sock);
+  if (r == GCU_LOOP_ERR_OS) {
+    backoff(l, gcu_error_last());
+  } else if (r != GCU_LOOP_OK) {
+    listener_close(l); // the loop is going away, or the socket is unusable
+  }
+}
+
+static void start_done(GCU_Loop_Op * op, void * ud) {
+  GNIO_Listener * l = ud;
+  bool stopping;
+  lock(l->server);
+  stopping = l->server->stopping;
+  unlock(l->server);
+  if (op->result.status != GCU_LOOP_OK || stopping) {
+    listener_close(l);
+    return;
+  }
+  arm_accept(l);
+}
+
+static void backoff_done(GCU_Loop_Op * op, void * ud) {
+  GNIO_Listener * l = ud;
+  if (op->result.status != GCU_LOOP_OK || l->closing) {
+    listener_close(l);
+    return;
+  }
+  arm_accept(l);
+}
+
+typedef enum { ACCEPT_RETRY, ACCEPT_BACKOFF, ACCEPT_FATAL } AcceptError;
+
+/*
+ * What a failed accept means. A resource ran out (descriptors, buffers,
+ * memory): pause and try again, since accepting at once would fail the
+ * same way and spin. The new connection's own error (it was aborted, or a
+ * network error pending on it, which Linux reports from accept): it is
+ * gone, take the next at once. The listening socket is unusable: close the
+ * listener. Anything else: pause, which is never a spin and never gives a
+ * listener up.
+ */
+static AcceptError classify(GCU_Loop_Result status, int e) {
+  if (status == GCU_LOOP_ERR_OOM) {
+    return ACCEPT_BACKOFF; // cutil could not allocate the socket
+  }
+#ifdef _WIN32
+  // TODO(windows): classified from Winsock's documented codes; no test here
+  // makes AcceptEx fail under wine.
+  switch (e) {
+  case 10024: // WSAEMFILE
+  case 10055: // WSAENOBUFS
+  case 8:     // ERROR_NOT_ENOUGH_MEMORY
+  case 14:    // ERROR_OUTOFMEMORY
+    return ACCEPT_BACKOFF;
+  case 10054: // WSAECONNRESET: the peer left before it was accepted
+  case 10053: // WSAECONNABORTED
+  case 64:    // ERROR_NETNAME_DELETED: the same, as AcceptEx reports it
+  case 1236:  // ERROR_CONNECTION_ABORTED
+    return ACCEPT_RETRY;
+  case 10038: // WSAENOTSOCK
+  case 10022: // WSAEINVAL: not listening
+  case 10009: // WSAEBADF
+  case 6:     // ERROR_INVALID_HANDLE
+    return ACCEPT_FATAL;
+  default:
+    return ACCEPT_BACKOFF;
+  }
+#else
+  switch (e) {
+  case EMFILE:
+  case ENFILE:
+  case ENOBUFS:
+  case ENOMEM:
+    return ACCEPT_BACKOFF;
+  case ECONNABORTED:
+  case EINTR:
+  case EPROTO:
+  case EPERM: // a firewall rule refused this connection
+#ifdef ENETDOWN
+  case ENETDOWN:
+#endif
+#ifdef ENOPROTOOPT
+  case ENOPROTOOPT:
+#endif
+#ifdef EHOSTDOWN
+  case EHOSTDOWN:
+#endif
+#ifdef ENONET
+  case ENONET:
+#endif
+#ifdef EHOSTUNREACH
+  case EHOSTUNREACH:
+#endif
+#ifdef EOPNOTSUPP
+  case EOPNOTSUPP:
+#endif
+#ifdef ENETUNREACH
+  case ENETUNREACH:
+#endif
+#ifdef ETIMEDOUT
+  case ETIMEDOUT:
+#endif
+    return ACCEPT_RETRY;
+  case EBADF:
+  case ENOTSOCK:
+  case EINVAL:
+  case EFAULT:
+    return ACCEPT_FATAL;
+  default:
+    return ACCEPT_BACKOFF;
+  }
+#endif
+}
+
+/* The least-loaded loop, the lowest index on a tie. (lock) */
+static GNIO_Loop * pick_loop(GNIO_Server * s) {
+  GNIO_Loop * best = NULL;
+  for (GNIO_Loop * loop = s->loops; loop; loop = loop->next) {
+    if (!best || loop->load < best->load) {
+      best = loop;
+    }
+  }
+  return best;
+}
+
+/*
+ * One accepted socket: check its source and the caps, and hand it to a
+ * loop, or close it at once. Returns whether it was handed off. On the
+ * accepting loop's thread; the socket is not used here, so that the loop it
+ * is handed to is the first to use it.
+ */
+static bool accept_one(GNIO_Listener * l, GCU_Socket * sock,
+    const GCU_Socket_Address * peer) {
+  GNIO_Server * s = l->server;
+  GNIO_LinkStart st;
+  memset(&st, 0, sizeof st);
+  st.listener = l;
+  st.sock = sock;
+  st.peer = *peer;
+
+  lock(s);
+  bool refused = true;
+  if (s->stopping) {
+    COUNT_FIELD(s, refused_stopping);
+  } else if (l->proxy && !gnio_prefix_match(l->sources, l->source_count, peer)) {
+    COUNT_FIELD(s, refused_source);
+  } else if (s->stats.connections >= s->limits.max_connections) {
+    COUNT_FIELD(s, refused_total);
+  } else {
+    refused = false;
+    if (!l->proxy) {
+      // A PROXY listener counts the client once the header names it.
+      bool forwarder =
+          gnio_prefix_match(l->forwarders, l->forwarder_count, peer);
+      st.table = forwarder ? &s->by_proxy : &s->by_address;
+      uint64_t limit = forwarder ? s->limits.max_connections_per_proxy
+                                 : s->limits.max_connections_per_address;
+      gnio_client_key(peer, &st.key);
+      GNIO_Result r = gnio_cap_table_take(st.table, &st.key, limit);
+      if (r == GNIO_ERR_LIMIT) {
+        refused = true;
+        if (forwarder) {
+          COUNT_FIELD(s, refused_proxy);
+        } else {
+          COUNT_FIELD(s, refused_address);
+        }
+      } else if (r != GNIO_OK) {
+        refused = true;
+        COUNT_FIELD(s, refused_memory);
+      }
+    }
+  }
+  if (refused) {
+    unlock(s);
+    gnio_server_reset_socket(sock);
+    return false;
+  }
+  st.loop = pick_loop(s);
+  st.hold_bytes = (size_t)s->limits.hold_bytes;
+  st.max_output_bytes = (size_t)s->limits.max_output_bytes;
+  st.proxy_header_ms = s->timeouts.proxy_header_ms;
+  s->stats.connections++;
+  s->stats.handoffs++;
+  st.loop->incoming++;
+  st.loop->load++;
+  unlock(s);
+
+  GNIO_Link * link = gnio_link_create(s, &st);
+  if (link && gnio_link_post(link) == GCU_LOOP_OK) {
+    lock(s);
+    COUNT_FIELD(s, accepted);
+    unlock(s);
+    return true;
+  }
+  // Not handed off: undo the counts, and close the socket.
+  gnio_link_discard(link);
+  gnio_server_link_gone(s, st.loop, st.table, &st.key, false);
+  gnio_server_count(s, link ? offsetof(GNIO_ServerStats, refused_stopping)
+                            : offsetof(GNIO_ServerStats, refused_memory));
+  gnio_server_reset_socket(sock);
+  return false;
+}
+
+static void accept_done(GCU_Loop_Op * op, void * ud) {
+  GNIO_Listener * l = ud;
+  GNIO_Server * s = l->server;
+  GCU_Loop_Completion * r = &op->result;
+  if (r->status == GCU_LOOP_OK) {
+    if (l->closing) {
+      gnio_server_reset_socket(r->accepted);
+      listener_maybe_close(l);
+      return;
+    }
+    l->backoff_ms = 0;
+    accept_one(l, r->accepted, &r->peer);
+    arm_accept(l);
+    return;
+  }
+  if (r->status == GCU_LOOP_CANCELLED || l->closing) {
+    listener_close(l);
+    return;
+  }
+  int e = r->status == GCU_LOOP_ERR_OS ? r->os_error : 0;
+  lock(s);
+  COUNT_FIELD(s, accept_errors);
+  unlock(s);
+  switch (classify(r->status, e)) {
+  case ACCEPT_RETRY:
+    arm_accept(l);
+    break;
+  case ACCEPT_BACKOFF:
+    backoff(l, e);
+    break;
+  case ACCEPT_FATAL:
+    event(s, GNIO_SERVER_EVENT_LISTENER_FAILED, l, e, 0);
+    listener_close(l);
+    break;
+  }
+}
+
+/* ---- Stop ------------------------------------------------------------------ */
+
+GNIO_Result gnio_server_stop(GNIO_Server * s, uint64_t drain_ms) {
+  if (!s) {
+    return GNIO_ERR_INVALID;
+  }
+  lock(s);
+  if (s->stopping) {
+    unlock(s);
+    return GNIO_OK;
+  }
+  s->stopping = true;
+  s->drain_until = sat_add(now_ms(), drain_ms);
+  for (GNIO_Loop * loop = s->loops; loop; loop = loop->next) {
+    loop->own_ops++;
+    if (gcu_loop_post(loop->gcu, &loop->stop_op) != GCU_LOOP_OK) {
+      // The loop is being destroyed, which cancels everything on it.
+      loop->own_ops--;
+      if (!loop->drained) {
+        loop->drained = true;
+        s->loops_running--;
+      }
+    }
+  }
+  bool report = s->loops_running == 0 && !s->stopped_reported;
+  if (report) {
+    s->stopped_reported = true;
+  }
+  unlock(s);
+  if (report && s->config.on_stopped) {
+    s->config.on_stopped(s->config.ctx);
+  }
+  return GNIO_OK;
+}
+
+static void loop_drained(GNIO_Loop * loop) {
+  GNIO_Server * s = loop->server;
+  lock(s);
+  bool report = false;
+  if (!loop->drained) {
+    loop->drained = true;
+    s->loops_running--;
+    if (s->loops_running == 0 && !s->stopped_reported) {
+      s->stopped_reported = true;
+      report = true;
+    }
+  }
+  unlock(s);
+  if (loop->drain_armed && gcu_loop_op_is_pending(&loop->drain_op)) {
+    (void)gcu_loop_timer_cancel(loop->gcu, &loop->drain_op);
+  }
+  if (report && s->config.on_stopped) {
+    s->config.on_stopped(s->config.ctx);
+  }
+  if (loop->helper) {
+    (void)gcu_loop_stop(loop->gcu);
+  }
+}
+
+void gnio_loop_check_drained(GNIO_Loop * loop) {
+  if (!loop->stopping || loop->drained) {
+    return;
+  }
+  GNIO_Server * s = loop->server;
+  lock(s);
+  bool busy = loop->links > 0 || loop->incoming > 0
+      || loop_has_open_listener(s, loop);
+  unlock(s);
+  if (!busy) {
+    loop_drained(loop);
+  }
+}
+
+static void stop_done(GCU_Loop_Op * op, void * ud) {
+  GNIO_Loop * loop = ud;
+  GNIO_Server * s = loop->server;
+  lock(s);
+  loop->own_ops--;
+  uint64_t until = s->drain_until;
+  unlock(s);
+  loop->stopping = true;
+  if (op->result.status != GCU_LOOP_OK) {
+    // The loop is being destroyed: everything on it is cancelled with it.
+    loop_drained(loop);
+    return;
+  }
+  // No listener is added once the server is stopping, and none is ever
+  // removed before the server is destroyed, so the list is stable here.
+  for (GNIO_Listener * l = s->listeners; l; l = l->next) {
+    if (l->loop == loop) {
+      listener_close(l);
+    }
+  }
+  GNIO_Link * link = loop->link_list;
+  while (link) {
+    GNIO_Link * next = gnio_link_next(link);
+    gnio_link_stop(link);
+    link = next;
+  }
+  if (!loop->drained) {
+    lock(s);
+    loop->own_ops++;
+    unlock(s);
+    if (gcu_loop_timer_start(loop->gcu, &loop->drain_op,
+            gcu_clock_ms_until((int64_t)(until > INT64_MAX ? INT64_MAX : until)))
+        == GCU_LOOP_OK) {
+      loop->drain_armed = true;
+    } else {
+      lock(s);
+      loop->own_ops--;
+      unlock(s);
+    }
+  }
+  gnio_loop_check_drained(loop);
+}
+
+static void drain_done(GCU_Loop_Op * op, void * ud) {
+  GNIO_Loop * loop = ud;
+  GNIO_Server * s = loop->server;
+  lock(s);
+  loop->own_ops--;
+  unlock(s);
+  loop->drain_armed = false;
+  if (op->result.status == GCU_LOOP_OK) {
+    GNIO_Link * link = loop->link_list;
+    while (link) {
+      GNIO_Link * next = gnio_link_next(link);
+      gnio_link_end(link);
+      link = next;
+    }
+  }
+  gnio_loop_check_drained(loop);
+}
+
+/* ---- Threads ----------------------------------------------------------------- */
+
+typedef struct {
+  GNIO_Server * server;
+  GCU_Semaphore ready;
+  GNIO_Result result;
+} ThreadStart;
+
+static GCU_THREAD_FUNC_RETURN_T GCU_THREAD_FUNC_CALLING_CONVENTION
+thread_main(GCU_THREAD_FUNC_ARG_T arg) {
+  ThreadStart * ts = arg;
+  GNIO_Server * s = ts->server;
+  GCU_Loop * gcu = NULL;
+  if (gcu_loop_create(&gcu, s->alloc) != GCU_LOOP_OK) {
+    ts->result = GNIO_ERR_IO;
+    gcu_semaphore_signal(&ts->ready);
+    return 0;
+  }
+  GNIO_Loop * loop = NULL;
+  GNIO_Result r = gnio_server_attach_loop(s, gcu, &loop);
+  if (r != GNIO_OK) {
+    (void)gcu_loop_destroy(gcu);
+    ts->result = r;
+    gcu_semaphore_signal(&ts->ready);
+    return 0;
+  }
+  loop->helper = true;
+  ts->result = GNIO_OK;
+  gcu_semaphore_signal(&ts->ready); // ts is the caller's again from here
+  (void)gcu_loop_run(gcu);
+  (void)gcu_loop_destroy(gcu);
+  (void)gnio_server_detach_loop(loop);
+  return 0;
+}
+
+GNIO_Result gnio_server_run_threads(GNIO_Server * s, size_t count) {
+  if (!s || count == 0) {
+    return GNIO_ERR_INVALID;
+  }
+  lock(s);
+  size_t have = s->thread_count;
+  unlock(s);
+  if (count > SIZE_MAX / sizeof(GCU_Thread) - have) {
+    return GNIO_ERR_INVALID;
+  }
+  GCU_Thread * grown = s_alloc(s, (have + count) * sizeof *grown);
+  if (!grown) {
+    return GNIO_ERR_OOM;
+  }
+  lock(s);
+  if (have) {
+    memcpy(grown, s->threads, have * sizeof *grown);
+  }
+  GCU_Thread * old = s->threads;
+  s->threads = grown;
+  unlock(s);
+  s_free(s, old);
+
+  for (size_t i = 0; i < count; i++) {
+    ThreadStart ts;
+    ts.server = s;
+    ts.result = GNIO_ERR_IO;
+    if (gcu_semaphore_create(&ts.ready, 0) != 0) {
+      return GNIO_ERR_IO;
+    }
+    GCU_Thread t;
+    if (gcu_thread_create(&t, thread_main, &ts) != 0) {
+      gcu_semaphore_destroy(&ts.ready);
+      return GNIO_ERR_IO;
+    }
+    gcu_semaphore_wait(&ts.ready);
+    gcu_semaphore_destroy(&ts.ready);
+    lock(s);
+    s->threads[s->thread_count++] = t;
+    s->threads_unjoined++;
+    unlock(s);
+    if (ts.result != GNIO_OK) {
+      return ts.result; // its thread has finished; join collects it
+    }
+  }
+  return GNIO_OK;
+}
+
+GNIO_Result gnio_server_join(GNIO_Server * s) {
+  if (!s) {
+    return GNIO_ERR_INVALID;
+  }
+  for (;;) {
+    lock(s);
+    if (s->threads_unjoined == 0) {
+      unlock(s);
+      return GNIO_OK;
+    }
+    GCU_Thread t = s->threads[s->thread_count - s->threads_unjoined];
+    unlock(s);
+    gcu_thread_join(t);
+    lock(s);
+    s->threads_unjoined--;
+    unlock(s);
+  }
+}

@@ -151,6 +151,9 @@ typedef struct {
   /** From accept to the end of the TLS handshake, a revocation suspension
    *  included (read by TLS wrapping). 10 s. */
   uint64_t handshake_ms;
+  /** From accept to the end of a PROXY header, on a listener that takes one
+   *  (read by the listener). 10 s. */
+  uint64_t proxy_header_ms;
 } GNIO_Timeouts;
 
 /**

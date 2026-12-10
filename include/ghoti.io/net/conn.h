@@ -150,6 +150,12 @@ typedef enum {
    * unread.
    */
   GNIO_END_LINGER_LIMIT,
+  /**
+   * The server stopped, and the connection was still open at the end of the
+   * stop's drain time (see gnio_server_stop()); it was reset, as whatever
+   * it was doing was cut short.
+   */
+  GNIO_END_STOPPED,
   GNIO_END_COUNT     ///< Number of reasons; not itself one.
 } GNIO_EndReason;
 
@@ -261,6 +267,15 @@ typedef struct GNIO_ConnHandler {
    * (::GNIO_END_DEADLINE and so on).
    */
   void (*on_timeout)(GNIO_Conn * conn, void * ctx, GNIO_Timeout which);
+  /**
+   * The server that accepted the connection is stopping (gnio_server_stop()):
+   * the protocol finishes what it has in hand and closes, before the stop's
+   * drain time ends, when every connection still open is ended with
+   * ::GNIO_END_STOPPED. Called once, and only for a connection a listener
+   * made. NULL means the connection goes on until it ends or the drain time
+   * does.
+   */
+  void (*on_stop)(GNIO_Conn * conn, void * ctx);
 } GNIO_ConnHandler;
 
 /**

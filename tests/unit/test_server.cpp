@@ -1,0 +1,1190 @@
+/**
+ * @file
+ *
+ * The server over real sockets on the loopback interface: the hand-off to
+ * the least-loaded loop, the caps, the accept backoff, PROXY listeners,
+ * adopted listeners, the staged close, stop and destroy.
+ *
+ * The loops are run by threads of the test's own, so that a test that fails
+ * (a connection that never ends, say) still tears down: destroying a loop
+ * cancels everything on it, and the server gets its caps and counts back.
+ *
+ * Copyright 2026 by Corey Pennycuff
+ */
+
+#include <gtest/gtest.h>
+
+#include <ghoti.io/cutil/loop.h>
+#include <ghoti.io/net/net.h>
+
+#include "../../src/server/server_internal.h"
+
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+// TODO(windows): the client side below is Winsock's spelling of the same
+// calls; these tests have not been run under wine.
+#include <winsock2.h>
+#include <ws2tcpip.h>
+typedef SOCKET ClientSocket;
+#define CLIENT_INVALID INVALID_SOCKET
+static void client_close(ClientSocket s) {
+  closesocket(s);
+}
+static int client_poll(struct pollfd * p, int ms) {
+  return WSAPoll(p, 1, ms);
+}
+static bool client_reset_error() {
+  int e = WSAGetLastError();
+  return e == WSAECONNRESET || e == WSAECONNABORTED;
+}
+#else
+#include <arpa/inet.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <unistd.h>
+typedef int ClientSocket;
+#define CLIENT_INVALID (-1)
+static void client_close(ClientSocket s) {
+  close(s);
+}
+static int client_poll(struct pollfd * p, int ms) {
+  return poll(p, 1, ms);
+}
+static bool client_reset_error() {
+  return errno == ECONNRESET || errno == ECONNABORTED || errno == EPIPE;
+}
+#endif
+
+using namespace std::chrono_literals;
+
+namespace {
+
+/* ---- Waiting ---------------------------------------------------------------- */
+
+// Wait for a condition that a loop thread will make true, without a
+// notification to wait on (the server's counts).
+bool eventually(const std::function<bool()> & pred,
+    std::chrono::milliseconds limit = 5000ms) {
+  auto until = std::chrono::steady_clock::now() + limit;
+  while (!pred()) {
+    if (std::chrono::steady_clock::now() > until) {
+      return false;
+    }
+    std::this_thread::sleep_for(2ms);
+  }
+  return true;
+}
+
+GNIO_ServerStats stats_of(GNIO_Server * s) {
+  GNIO_ServerStats st;
+  EXPECT_EQ(gnio_server_stats(s, &st), GNIO_OK);
+  return st;
+}
+
+GCU_Socket_Address addr(const char * text, uint16_t port = 0) {
+  GCU_Socket_Address a;
+  EXPECT_EQ(gcu_socket_address_parse(&a, text, port), GCU_SOCKET_OK) << text;
+  return a;
+}
+
+GNIO_AddressPrefix prefix(const char * text, unsigned bits) {
+  GNIO_AddressPrefix p;
+  p.address = addr(text);
+  p.bits = bits;
+  return p;
+}
+
+/* ---- A client: blocking sockets with a timeout on each read ------------------ */
+
+enum class Got { DATA, END, RESET, TIMEOUT };
+
+struct Client {
+  ClientSocket fd = CLIENT_INVALID;
+
+  Client() = default;
+  Client(const Client &) = delete;
+  ~Client() {
+    if (fd != CLIENT_INVALID) {
+      client_close(fd);
+    }
+  }
+
+  bool open(int family) {
+    fd = socket(family, SOCK_STREAM, 0);
+    return fd != CLIENT_INVALID;
+  }
+
+  bool connect_to(const GCU_Socket_Address & a) {
+    if (fd == CLIENT_INVALID && !open(AF_INET)) {
+      return false;
+    }
+    struct sockaddr_in sin;
+    std::memset(&sin, 0, sizeof sin);
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(a.port);
+    std::memcpy(&sin.sin_addr, a.bytes, 4);
+    return connect(fd, reinterpret_cast<struct sockaddr *>(&sin), sizeof sin)
+        == 0;
+  }
+
+  bool send_text(const std::string & text) {
+    return send(fd, text.data(), static_cast<int>(text.size()), 0)
+        == static_cast<int>(text.size());
+  }
+
+  void shut_write() {
+#ifdef _WIN32
+    shutdown(fd, SD_SEND);
+#else
+    shutdown(fd, SHUT_WR);
+#endif
+  }
+
+  Got read(std::string & out, int ms = 5000) {
+    struct pollfd p;
+    p.fd = fd;
+    p.events = POLLIN;
+    p.revents = 0;
+    if (client_poll(&p, ms) <= 0) {
+      return Got::TIMEOUT;
+    }
+    char buf[4096];
+    int n = static_cast<int>(recv(fd, buf, sizeof buf, 0));
+    if (n > 0) {
+      out.append(buf, static_cast<size_t>(n));
+      return Got::DATA;
+    }
+    if (n == 0) {
+      return Got::END;
+    }
+    return client_reset_error() ? Got::RESET : Got::TIMEOUT;
+  }
+
+  // Read until @p want bytes have come, or anything else happens.
+  Got read_exactly(std::string & out, size_t want, int ms = 5000) {
+    while (out.size() < want) {
+      Got g = read(out, ms);
+      if (g != Got::DATA) {
+        return g;
+      }
+    }
+    return Got::DATA;
+  }
+
+  // Read until the end of the stream, a reset or a timeout.
+  Got read_to_end(std::string & out, int ms = 5000) {
+    for (;;) {
+      Got g = read(out, ms);
+      if (g != Got::DATA) {
+        return g;
+      }
+    }
+  }
+};
+
+/* ---- A loop run by a thread of the test's -------------------------------------- */
+
+struct TestLoop {
+  GNIO_Server * server = nullptr;
+  GCU_Loop * gcu = nullptr;
+  GNIO_Loop * loop = nullptr;
+  std::thread th;
+  GCU_Loop_Op stop_op;
+  std::mutex m;
+  std::condition_variable cv;
+  bool ready = false;
+  bool release = false; // an idle loop: destroy it now
+  bool running = true;
+
+  void start(GNIO_Server * s, bool run) {
+    server = s;
+    running = run;
+    th = std::thread([this] {
+      GCU_Loop * g = nullptr;
+      GNIO_Loop * l = nullptr;
+      if (gcu_loop_create(&g, nullptr) == GCU_LOOP_OK) {
+        gcu = g;
+        if (gnio_server_attach_loop(server, g, &l) == GNIO_OK) {
+          loop = l;
+        }
+      }
+      {
+        std::lock_guard<std::mutex> lk(m);
+        ready = true;
+      }
+      cv.notify_all();
+      if (!g) {
+        return;
+      }
+      if (running) {
+        (void)gcu_loop_run(g);
+      } else {
+        std::unique_lock<std::mutex> lk(m);
+        cv.wait(lk, [this] { return release; });
+      }
+      (void)gcu_loop_destroy(g);
+    });
+    std::unique_lock<std::mutex> lk(m);
+    cv.wait(lk, [this] { return ready; });
+  }
+
+  // Stop (or, for an idle loop, release) the thread, destroy the loop on
+  // it, and detach.
+  void finish() {
+    if (!th.joinable()) {
+      return;
+    }
+    if (running) {
+      gcu_loop_op_init(&stop_op, [](GCU_Loop_Op *, void * ud) {
+        (void)gcu_loop_stop(static_cast<TestLoop *>(ud)->gcu);
+      }, this);
+      EXPECT_EQ(gcu_loop_post(gcu, &stop_op), GCU_LOOP_OK);
+    } else {
+      {
+        std::lock_guard<std::mutex> lk(m);
+        release = true;
+      }
+      cv.notify_all();
+    }
+    th.join();
+    EXPECT_EQ(gnio_server_detach_loop(loop), GNIO_OK);
+    loop = nullptr;
+  }
+};
+
+/* ---- The protocol: echo, with what each test asks of it ----------------------- */
+
+struct Fixture;
+
+struct Peer {
+  Fixture * f = nullptr;
+  GNIO_Conn * conn = nullptr;
+  GNIO_ConnInfo info;
+  GNIO_EndReason end = GNIO_END_OPEN;
+  bool ended = false;
+  bool told_stop = false;
+  bool info_from_conn = false; // gnio_conn_info() gave what on_accept was told
+};
+
+struct Fixture {
+  GNIO_Server * s = nullptr;
+  std::vector<std::unique_ptr<TestLoop>> loops;
+  std::mutex m;
+  std::condition_variable cv;
+  std::vector<std::unique_ptr<Peer>> peers;
+  std::vector<GNIO_ServerEvent> events;
+  bool stopped = false;
+  // What the protocol does.
+  bool refuse = false;           // on_accept declines
+  bool close_on_stop = false;    // on_stop closes the connection
+  uint64_t deadline_ms = 0;      // on_open sets a deadline this far ahead
+  std::string staged_reply;      // on_data answers this and closes in stages
+
+  Fixture() = default;
+  Fixture(const Fixture &) = delete;
+
+  void make(GNIO_ServerConfig * cfg = nullptr) {
+    GNIO_ServerConfig c;
+    if (!cfg) {
+      gnio_server_config_default(&c);
+      cfg = &c;
+    }
+    cfg->ctx = this;
+    cfg->on_event = [](void * ctx, const GNIO_ServerEvent * e) {
+      Fixture * f = static_cast<Fixture *>(ctx);
+      {
+        std::lock_guard<std::mutex> lk(f->m);
+        f->events.push_back(*e);
+      }
+      f->cv.notify_all();
+    };
+    cfg->on_stopped = [](void * ctx) {
+      Fixture * f = static_cast<Fixture *>(ctx);
+      {
+        std::lock_guard<std::mutex> lk(f->m);
+        f->stopped = true;
+      }
+      f->cv.notify_all();
+    };
+    ASSERT_EQ(gnio_server_create(cfg, &s), GNIO_OK);
+  }
+
+  TestLoop * add_loop(bool run = true) {
+    loops.push_back(std::make_unique<TestLoop>());
+    loops.back()->start(s, run);
+    EXPECT_NE(loops.back()->loop, nullptr);
+    return loops.back().get();
+  }
+
+  GNIO_ListenerConfig listener_config() {
+    GNIO_ListenerConfig c;
+    std::memset(&c, 0, sizeof c);
+    c.name = "test";
+    c.on_accept = accept_cb;
+    c.ctx = this;
+    return c;
+  }
+
+  // Listen on 127.0.0.1, port chosen; returns the address.
+  GCU_Socket_Address listen(GNIO_ListenerConfig * c = nullptr) {
+    GNIO_ListenerConfig d = listener_config();
+    if (!c) {
+      c = &d;
+    }
+    GNIO_Listener * l = nullptr;
+    GCU_Socket_Address a = addr("127.0.0.1");
+    EXPECT_EQ(gnio_server_listen(s, &a, c, &l), GNIO_OK);
+    GCU_Socket_Address bound;
+    std::memset(&bound, 0, sizeof bound);
+    if (l) {
+      EXPECT_EQ(gnio_listener_address(l, &bound), GNIO_OK);
+    }
+    return bound;
+  }
+
+  template <class P>
+  bool wait(P pred, std::chrono::milliseconds limit = 5000ms) {
+    std::unique_lock<std::mutex> lk(m);
+    return cv.wait_for(lk, limit, pred);
+  }
+
+  size_t accepted() {
+    std::lock_guard<std::mutex> lk(m);
+    return peers.size();
+  }
+
+  Peer * peer(size_t i) {
+    std::lock_guard<std::mutex> lk(m);
+    return i < peers.size() ? peers[i].get() : nullptr;
+  }
+
+  bool wait_accepted(size_t n, std::chrono::milliseconds limit = 5000ms) {
+    return wait([&] { return peers.size() >= n; }, limit);
+  }
+
+  bool wait_ended(size_t i, std::chrono::milliseconds limit = 5000ms) {
+    return wait([&] { return i < peers.size() && peers[i]->ended; }, limit);
+  }
+
+  ~Fixture() {
+    if (!s) {
+      return;
+    }
+    EXPECT_EQ(gnio_server_stop(s, 0), GNIO_OK);
+    for (auto & l : loops) {
+      l->finish();
+    }
+    size_t outstanding = 0;
+    EXPECT_EQ(gnio_server_destroy(s, &outstanding), GNIO_OK)
+        << outstanding << " outstanding";
+  }
+
+  static GNIO_Result accept_cb(void * ctx, const GNIO_ConnInfo * info,
+      GNIO_ConnHandler * h, void ** conn_ctx) {
+    Fixture * f = static_cast<Fixture *>(ctx);
+    if (f->refuse) {
+      return GNIO_ERR_REFUSED;
+    }
+    auto p = std::make_unique<Peer>();
+    p->f = f;
+    p->info = *info;
+    *conn_ctx = p.get();
+    std::memset(h, 0, sizeof *h);
+    h->on_open = [](GNIO_Conn * c, void * ctx) {
+      Peer * p = static_cast<Peer *>(ctx);
+      p->conn = c;
+      const GNIO_ConnInfo * i = gnio_conn_info(c);
+      p->info_from_conn = i && i->loop == p->info.loop
+          && i->peer.port == p->info.peer.port;
+      if (p->f->deadline_ms) {
+        (void)gnio_conn_set_deadline(c,
+            gnio_conn_now_ms(c) + p->f->deadline_ms);
+      }
+    };
+    h->on_data = [](GNIO_Conn * c, void * ctx, const uint8_t * d, size_t n) {
+      Peer * p = static_cast<Peer *>(ctx);
+      if (!p->f->staged_reply.empty()) {
+        const std::string & r = p->f->staged_reply;
+        (void)gnio_conn_write(c, reinterpret_cast<const uint8_t *>(r.data()),
+            r.size());
+        (void)gnio_conn_close_staged(c, 5000, 1 << 20);
+        return;
+      }
+      (void)gnio_conn_write(c, d, n);
+    };
+    h->on_read_eof = [](GNIO_Conn * c, void *) {
+      (void)gnio_conn_shutdown_write(c);
+    };
+    h->on_end = [](GNIO_Conn *, void * ctx, GNIO_EndReason why) {
+      Peer * p = static_cast<Peer *>(ctx);
+      {
+        std::lock_guard<std::mutex> lk(p->f->m);
+        p->end = why;
+        p->ended = true;
+      }
+      p->f->cv.notify_all();
+    };
+    h->on_stop = [](GNIO_Conn * c, void * ctx) {
+      Peer * p = static_cast<Peer *>(ctx);
+      p->told_stop = true;
+      if (p->f->close_on_stop) {
+        (void)gnio_conn_close(c, GNIO_END_LOCAL);
+      }
+    };
+    {
+      std::lock_guard<std::mutex> lk(f->m);
+      f->peers.push_back(std::move(p));
+    }
+    f->cv.notify_all();
+    return GNIO_OK;
+  }
+};
+
+void expect_echo(Client & c, const std::string & text) {
+  ASSERT_TRUE(c.send_text(text));
+  std::string got;
+  EXPECT_EQ(c.read_exactly(got, text.size()), Got::DATA);
+  EXPECT_EQ(got, text);
+}
+
+} // namespace
+
+/* ---- Serving ----------------------------------------------------------------- */
+
+TEST(Server, EchoesAndEndsCleanly) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GCU_Socket_Address a = f.listen();
+  ASSERT_NE(a.port, 0);
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  expect_echo(c, "hello");
+  c.shut_write();
+  std::string rest;
+  EXPECT_EQ(c.read_to_end(rest), Got::END);
+  ASSERT_TRUE(f.wait_ended(0));
+  EXPECT_EQ(f.peer(0)->end, GNIO_END_CLOSED);
+  EXPECT_TRUE(eventually([&] { return stats_of(f.s).connections == 0; }));
+  GNIO_ServerStats st = stats_of(f.s);
+  EXPECT_EQ(st.accepted, 1u);
+  EXPECT_EQ(st.handoffs, 0u);
+}
+
+TEST(Server, ReportsWhoTheConnectionIsWith) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GCU_Socket_Address a = f.listen();
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  expect_echo(c, "x");
+  Peer * p = f.peer(0);
+  ASSERT_NE(p, nullptr);
+  EXPECT_EQ(p->info.peer.family, GCU_SOCKET_IPV4);
+  EXPECT_EQ(std::memcmp(p->info.peer.bytes, a.bytes, 4), 0);
+  EXPECT_EQ(p->info.local.port, a.port);
+  EXPECT_FALSE(p->info.proxied);
+  EXPECT_STREQ(p->info.listener_name, "test");
+  EXPECT_EQ(p->info.loop, f.loops[0]->loop);
+  EXPECT_TRUE(p->info_from_conn);
+}
+
+TEST(Server, AProtocolThatDeclinesClosesTheConnection) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  f.refuse = true;
+  GCU_Socket_Address a = f.listen();
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  std::string got;
+  EXPECT_EQ(c.read_to_end(got), Got::RESET);
+  EXPECT_TRUE(eventually([&] {
+    GNIO_ServerStats st = stats_of(f.s);
+    return st.refused_by_protocol == 1 && st.connections == 0;
+  }));
+}
+
+/* ---- The hand-off -------------------------------------------------------------- */
+
+// The second connection goes to the second loop, which is the first to use
+// its socket: one the accepting loop had used could not be read there.
+TEST(ServerHandOff, TheLeastLoadedLoopTakesTheNextConnection) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  f.add_loop();
+  GCU_Socket_Address a = f.listen();
+  Client c1;
+  ASSERT_TRUE(c1.connect_to(a));
+  expect_echo(c1, "one");
+  Client c2;
+  ASSERT_TRUE(c2.connect_to(a));
+  expect_echo(c2, "two");
+  ASSERT_EQ(f.accepted(), 2u);
+  EXPECT_EQ(f.peer(0)->info.loop, f.loops[0]->loop);
+  EXPECT_EQ(f.peer(1)->info.loop, f.loops[1]->loop);
+  // With both loaded alike, the next goes to the first again.
+  Client c3;
+  ASSERT_TRUE(c3.connect_to(a));
+  expect_echo(c3, "three");
+  EXPECT_EQ(f.peer(2)->info.loop, f.loops[0]->loop);
+}
+
+// A hand-off queued to a loop that is destroyed before it runs is cancelled:
+// its socket is closed and what it was counted against is returned.
+TEST(ServerHandOff, ACancelledHandOffClosesItsSocketAndReturnsItsCap) {
+  GNIO_ServerConfig cfg;
+  gnio_server_config_default(&cfg);
+  cfg.limits.max_connections_per_address = 2;
+  Fixture f;
+  f.make(&cfg);
+  f.add_loop();                        // accepts, and takes the first
+  TestLoop * idle = f.add_loop(false); // never run
+  GCU_Socket_Address a = f.listen();
+  Client c1;
+  ASSERT_TRUE(c1.connect_to(a));
+  expect_echo(c1, "one");
+  Client c2;
+  ASSERT_TRUE(c2.connect_to(a));
+  ASSERT_TRUE(eventually([&] { return stats_of(f.s).handoffs == 1; }));
+  EXPECT_EQ(stats_of(f.s).connections, 2u);
+  idle->finish(); // destroys the loop with the hand-off still queued
+  GNIO_ServerStats st = stats_of(f.s);
+  EXPECT_EQ(st.handoffs, 0u);
+  EXPECT_EQ(st.connections, 1u);
+  std::string got;
+  EXPECT_EQ(c2.read_to_end(got), Got::RESET);
+  // The cap came back: a second connection from this address is taken.
+  Client c3;
+  ASSERT_TRUE(c3.connect_to(a));
+  expect_echo(c3, "three");
+}
+
+/* ---- Caps ---------------------------------------------------------------------- */
+
+TEST(ServerCaps, TheTotalCapRefusesAndTheListenerGoesOn) {
+  GNIO_ServerConfig cfg;
+  gnio_server_config_default(&cfg);
+  cfg.limits.max_connections = 1;
+  Fixture f;
+  f.make(&cfg);
+  f.add_loop();
+  GCU_Socket_Address a = f.listen();
+  Client c1;
+  ASSERT_TRUE(c1.connect_to(a));
+  expect_echo(c1, "one");
+  Client c2;
+  ASSERT_TRUE(c2.connect_to(a));
+  std::string got;
+  EXPECT_EQ(c2.read_to_end(got), Got::RESET);
+  EXPECT_EQ(stats_of(f.s).refused_total, 1u);
+  EXPECT_EQ(f.accepted(), 1u);
+  // The first ends; the listener is still accepting.
+  c1.shut_write();
+  EXPECT_EQ(c1.read_to_end(got), Got::END);
+  ASSERT_TRUE(eventually([&] { return stats_of(f.s).connections == 0; }));
+  Client c3;
+  ASSERT_TRUE(c3.connect_to(a));
+  expect_echo(c3, "three");
+}
+
+TEST(ServerCaps, ALoweredCapAppliesToNewConnectionsOnly) {
+  GNIO_ServerConfig cfg;
+  gnio_server_config_default(&cfg);
+  cfg.limits.max_connections_per_address = 2;
+  Fixture f;
+  f.make(&cfg);
+  f.add_loop();
+  GCU_Socket_Address a = f.listen();
+  Client c1;
+  Client c2;
+  ASSERT_TRUE(c1.connect_to(a));
+  expect_echo(c1, "one");
+  ASSERT_TRUE(c2.connect_to(a));
+  expect_echo(c2, "two");
+  GNIO_Limits lower = cfg.limits;
+  lower.max_connections_per_address = 1;
+  ASSERT_EQ(gnio_server_set_limits(f.s, &lower), GNIO_OK);
+  // Both stay open and keep working.
+  expect_echo(c1, "still one");
+  expect_echo(c2, "still two");
+  Client c3;
+  ASSERT_TRUE(c3.connect_to(a));
+  std::string got;
+  EXPECT_EQ(c3.read_to_end(got), Got::RESET);
+  EXPECT_EQ(stats_of(f.s).refused_address, 1u);
+  EXPECT_FALSE(f.peer(0)->ended);
+  EXPECT_FALSE(f.peer(1)->ended);
+}
+
+// An IPv4 client is one client whether it reaches an IPv4 listener or a
+// dual-stack IPv6 one, which sees it as ::ffff:a.b.c.d.
+TEST(ServerCaps, AMappedClientCountsAsItsIPv4Address) {
+  GNIO_ServerConfig cfg;
+  gnio_server_config_default(&cfg);
+  cfg.limits.max_connections_per_address = 1;
+  Fixture f;
+  f.make(&cfg);
+  f.add_loop();
+  GCU_Socket_Address v4 = f.listen();
+  GNIO_ListenerConfig lc = f.listener_config();
+  lc.dual_stack = true;
+  GCU_Socket_Address any6 = addr("::");
+  GNIO_Listener * l6 = nullptr;
+  if (gnio_server_listen(f.s, &any6, &lc, &l6) != GNIO_OK) {
+    GTEST_SKIP() << "no IPv6 here";
+  }
+  GCU_Socket_Address bound6;
+  ASSERT_EQ(gnio_listener_address(l6, &bound6), GNIO_OK);
+  Client c1;
+  ASSERT_TRUE(c1.connect_to(v4));
+  expect_echo(c1, "one");
+  GCU_Socket_Address mapped = addr("127.0.0.1", bound6.port);
+  Client c2;
+  ASSERT_TRUE(c2.connect_to(mapped));
+  std::string got;
+  EXPECT_EQ(c2.read_to_end(got), Got::RESET);
+  EXPECT_EQ(stats_of(f.s).refused_address, 1u);
+}
+
+// A forwarding proxy's connections count against the proxy cap, under the
+// proxy's address, not against the per-address cap.
+TEST(ServerCaps, AForwardingProxyHasItsOwnCap) {
+  GNIO_ServerConfig cfg;
+  gnio_server_config_default(&cfg);
+  cfg.limits.max_connections_per_address = 1;
+  cfg.limits.max_connections_per_proxy = 2;
+  Fixture f;
+  f.make(&cfg);
+  f.add_loop();
+  GNIO_AddressPrefix fwd = prefix("127.0.0.0", 8);
+  GNIO_ListenerConfig lc = f.listener_config();
+  lc.forwarding_proxies = &fwd;
+  lc.forwarding_proxy_count = 1;
+  GCU_Socket_Address a = f.listen(&lc);
+  Client c1;
+  Client c2;
+  Client c3;
+  ASSERT_TRUE(c1.connect_to(a));
+  expect_echo(c1, "one");
+  ASSERT_TRUE(c2.connect_to(a));
+  expect_echo(c2, "two");
+  ASSERT_TRUE(c3.connect_to(a));
+  std::string got;
+  EXPECT_EQ(c3.read_to_end(got), Got::RESET);
+  GNIO_ServerStats st = stats_of(f.s);
+  EXPECT_EQ(st.refused_proxy, 1u);
+  EXPECT_EQ(st.refused_address, 0u);
+}
+
+TEST(ServerCaps, TheHandshakeCountIsCappedPerLoop) {
+  GNIO_ServerConfig cfg;
+  gnio_server_config_default(&cfg);
+  cfg.limits.max_handshakes_per_loop = 2;
+  Fixture f;
+  f.make(&cfg);
+  TestLoop * t = f.add_loop();
+  EXPECT_EQ(gnio_loop_handshake_begin(t->loop), GNIO_OK);
+  EXPECT_EQ(gnio_loop_handshake_begin(t->loop), GNIO_OK);
+  EXPECT_EQ(gnio_loop_handshake_begin(t->loop), GNIO_ERR_LIMIT);
+  EXPECT_EQ(stats_of(f.s).handshakes, 2u);
+  gnio_loop_handshake_end(t->loop);
+  EXPECT_EQ(gnio_loop_handshake_begin(t->loop), GNIO_OK);
+  gnio_loop_handshake_end(t->loop);
+  gnio_loop_handshake_end(t->loop);
+  EXPECT_EQ(stats_of(f.s).handshakes, 0u);
+}
+
+/* ---- Accept errors ---------------------------------------------------------------- */
+
+// With no descriptor left, accept fails; the listener pauses, 10 ms and then
+// doubling, and does not retry at once (which would spin), and takes the
+// connection once a descriptor is free.
+TEST(ServerBackoff, AnAcceptOutOfDescriptorsPausesAndDoubles) {
+#ifdef _WIN32
+  GTEST_SKIP() << "TODO(windows): no way here to run Winsock out of sockets";
+#else
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GCU_Socket_Address a = f.listen();
+  Client c;
+  ASSERT_TRUE(c.open(AF_INET)); // its descriptor, before there are none
+  struct rlimit old;
+  ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &old), 0);
+  int probe = dup(0);
+  ASSERT_GE(probe, 0);
+  close(probe);
+  struct rlimit low = old;
+  low.rlim_cur = static_cast<rlim_t>(probe) + 8;
+  ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &low), 0);
+  std::vector<int> fill;
+  for (;;) {
+    int d = dup(0);
+    if (d < 0) {
+      break;
+    }
+    fill.push_back(d);
+  }
+  bool connected = c.connect_to(a);
+  bool paused = f.wait([&] { return f.events.size() >= 3; }, 3000ms);
+  GNIO_ServerStats st = stats_of(f.s);
+  for (int d : fill) {
+    close(d);
+  }
+  ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &old), 0);
+  ASSERT_TRUE(connected);
+  ASSERT_TRUE(paused) << "no backoff reported; accept errors: "
+                      << st.accept_errors;
+  {
+    std::lock_guard<std::mutex> lk(f.m);
+    EXPECT_EQ(f.events[0].kind, GNIO_SERVER_EVENT_ACCEPT_BACKOFF);
+    EXPECT_EQ(f.events[0].os_error, EMFILE);
+    EXPECT_EQ(f.events[0].delay_ms, 10u);
+    EXPECT_EQ(f.events[1].delay_ms, 20u);
+    EXPECT_EQ(f.events[2].delay_ms, 40u);
+    EXPECT_STREQ(f.events[0].listener, "test");
+  }
+  // Every failed accept was followed by a pause, not another accept.
+  EXPECT_LE(st.accept_errors, st.backoffs + 1);
+  expect_echo(c, "after");
+#endif
+}
+
+/* ---- PROXY listeners ------------------------------------------------------------- */
+
+namespace {
+
+GNIO_ListenerConfig proxy_config(Fixture & f, const GNIO_AddressPrefix * src) {
+  GNIO_ListenerConfig lc = f.listener_config();
+  lc.proxy_protocol = true;
+  lc.proxy_sources = src;
+  lc.proxy_source_count = 1;
+  return lc;
+}
+
+} // namespace
+
+TEST(ServerProxy, TheHeaderNamesTheClient) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GNIO_AddressPrefix src = prefix("127.0.0.0", 8);
+  GNIO_ListenerConfig lc = proxy_config(f, &src);
+  GCU_Socket_Address a = f.listen(&lc);
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  ASSERT_TRUE(c.send_text("PROXY TCP4 192.0.2.1 198.51.100.2 5000 80\r\nhi"));
+  std::string got;
+  EXPECT_EQ(c.read_exactly(got, 2), Got::DATA);
+  EXPECT_EQ(got, "hi"); // what followed the header is the protocol's
+  Peer * p = f.peer(0);
+  ASSERT_NE(p, nullptr);
+  EXPECT_TRUE(p->info.proxied);
+  GCU_Socket_Address want_peer = addr("192.0.2.1", 5000);
+  GCU_Socket_Address want_local = addr("198.51.100.2", 80);
+  EXPECT_EQ(p->info.peer.family, GCU_SOCKET_IPV4);
+  EXPECT_EQ(std::memcmp(p->info.peer.bytes, want_peer.bytes, 4), 0);
+  EXPECT_EQ(p->info.peer.port, 5000);
+  EXPECT_EQ(std::memcmp(p->info.local.bytes, want_local.bytes, 4), 0);
+  EXPECT_EQ(p->info.local.port, 80);
+  EXPECT_EQ(std::memcmp(p->info.socket_peer.bytes, a.bytes, 4), 0);
+}
+
+TEST(ServerProxy, TheClientTheHeaderNamesIsWhatIsCounted) {
+  GNIO_ServerConfig cfg;
+  gnio_server_config_default(&cfg);
+  cfg.limits.max_connections_per_address = 1;
+  Fixture f;
+  f.make(&cfg);
+  f.add_loop();
+  GNIO_AddressPrefix src = prefix("127.0.0.0", 8);
+  GNIO_ListenerConfig lc = proxy_config(f, &src);
+  GCU_Socket_Address a = f.listen(&lc);
+  Client c1;
+  Client c2;
+  Client c3;
+  ASSERT_TRUE(c1.connect_to(a));
+  ASSERT_TRUE(c1.send_text("PROXY TCP4 192.0.2.1 198.51.100.2 5000 80\r\n1"));
+  std::string got;
+  EXPECT_EQ(c1.read_exactly(got, 1), Got::DATA);
+  // Another client through the same proxy is taken...
+  ASSERT_TRUE(c2.connect_to(a));
+  ASSERT_TRUE(c2.send_text("PROXY TCP4 192.0.2.2 198.51.100.2 5001 80\r\n2"));
+  got.clear();
+  EXPECT_EQ(c2.read_exactly(got, 1), Got::DATA);
+  // ...and the first client again is not.
+  ASSERT_TRUE(c3.connect_to(a));
+  ASSERT_TRUE(c3.send_text("PROXY TCP4 192.0.2.1 198.51.100.2 5002 80\r\n3"));
+  got.clear();
+  EXPECT_EQ(c3.read_to_end(got), Got::RESET);
+  EXPECT_EQ(stats_of(f.s).refused_address, 1u);
+}
+
+TEST(ServerProxy, ALocalHeaderKeepsTheConnectionsOwnAddresses) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GNIO_AddressPrefix src = prefix("127.0.0.0", 8);
+  GNIO_ListenerConfig lc = proxy_config(f, &src);
+  GCU_Socket_Address a = f.listen(&lc);
+  // Version 2, LOCAL, family UNSPEC, no address block.
+  static const unsigned char local[16] = {0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D,
+      0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A, 0x20, 0x00, 0x00, 0x00};
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  ASSERT_TRUE(c.send_text(std::string(reinterpret_cast<const char *>(local),
+                              sizeof local)
+      + "ok"));
+  std::string got;
+  EXPECT_EQ(c.read_exactly(got, 2), Got::DATA);
+  Peer * p = f.peer(0);
+  ASSERT_NE(p, nullptr);
+  EXPECT_FALSE(p->info.proxied);
+  EXPECT_EQ(std::memcmp(p->info.peer.bytes, a.bytes, 4), 0);
+  EXPECT_EQ(p->info.peer.port, p->info.socket_peer.port);
+}
+
+TEST(ServerProxy, AnUnlistedSourceIsRefused) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GNIO_AddressPrefix src = prefix("10.0.0.0", 8);
+  GNIO_ListenerConfig lc = proxy_config(f, &src);
+  GCU_Socket_Address a = f.listen(&lc);
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  (void)c.send_text("PROXY TCP4 192.0.2.1 198.51.100.2 5000 80\r\nhi");
+  std::string got;
+  EXPECT_EQ(c.read_to_end(got), Got::RESET);
+  EXPECT_EQ(got, "");
+  EXPECT_EQ(stats_of(f.s).refused_source, 1u);
+  EXPECT_EQ(f.accepted(), 0u);
+}
+
+// From a listed source, bytes that are not a header close the connection:
+// they are never taken for a client that sent none.
+TEST(ServerProxy, ANoHeaderConnectionIsRefusedNotGuessed) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GNIO_AddressPrefix src = prefix("127.0.0.0", 8);
+  GNIO_ListenerConfig lc = proxy_config(f, &src);
+  GCU_Socket_Address a = f.listen(&lc);
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  ASSERT_TRUE(c.send_text("GET / HTTP/1.1\r\nHost: x\r\n\r\n"));
+  std::string got;
+  EXPECT_EQ(c.read_to_end(got), Got::RESET);
+  EXPECT_EQ(got, "");
+  EXPECT_EQ(stats_of(f.s).refused_header, 1u);
+  EXPECT_EQ(f.accepted(), 0u);
+}
+
+TEST(ServerProxy, AHeaderNotCompleteInTimeIsRefused) {
+  GNIO_ServerConfig cfg;
+  gnio_server_config_default(&cfg);
+  cfg.timeouts.proxy_header_ms = 100;
+  Fixture f;
+  f.make(&cfg);
+  f.add_loop();
+  GNIO_AddressPrefix src = prefix("127.0.0.0", 8);
+  GNIO_ListenerConfig lc = proxy_config(f, &src);
+  GCU_Socket_Address a = f.listen(&lc);
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  ASSERT_TRUE(c.send_text("PROXY TCP4 192.0.2.1")); // and nothing more
+  auto t0 = std::chrono::steady_clock::now();
+  std::string got;
+  EXPECT_EQ(c.read_to_end(got, 5000), Got::RESET);
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 3000ms);
+  EXPECT_EQ(stats_of(f.s).refused_header, 1u);
+  EXPECT_EQ(f.accepted(), 0u);
+}
+
+TEST(ServerProxy, AListenerWithoutSourcesIsRefused) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GNIO_ListenerConfig lc = f.listener_config();
+  lc.proxy_protocol = true;
+  GCU_Socket_Address a = addr("127.0.0.1");
+  EXPECT_EQ(gnio_server_listen(f.s, &a, &lc, nullptr), GNIO_ERR_INVALID);
+  GNIO_AddressPrefix wide = prefix("127.0.0.0", 33);
+  lc.proxy_sources = &wide;
+  lc.proxy_source_count = 1;
+  EXPECT_EQ(gnio_server_listen(f.s, &a, &lc, nullptr), GNIO_ERR_INVALID);
+}
+
+/* ---- Timers, the staged close ----------------------------------------------------- */
+
+// A connection with a deadline an hour away that ends is freed at once: its
+// timer does not keep it.
+TEST(ServerTimers, AnEndedConnectionLeavesNoTimer) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  f.deadline_ms = 3600 * 1000;
+  GCU_Socket_Address a = f.listen();
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  expect_echo(c, "x");
+  c.shut_write();
+  std::string got;
+  EXPECT_EQ(c.read_to_end(got), Got::END);
+  ASSERT_TRUE(f.wait_ended(0));
+  EXPECT_TRUE(eventually([&] { return stats_of(f.s).connections == 0; },
+      3000ms));
+}
+
+TEST(ServerTimers, TheDeadlineEndsAnIdleConnection) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  f.deadline_ms = 50;
+  GCU_Socket_Address a = f.listen();
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  ASSERT_TRUE(f.wait_ended(0));
+  EXPECT_EQ(f.peer(0)->end, GNIO_END_DEADLINE);
+  std::string got;
+  EXPECT_EQ(c.read_to_end(got), Got::RESET);
+}
+
+TEST(ServerStaged, TheAnswerAndTheEndArriveInOrder) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  f.staged_reply = "bye";
+  GCU_Socket_Address a = f.listen();
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  ASSERT_TRUE(c.send_text("request one"));
+  std::string got;
+  EXPECT_EQ(c.read_exactly(got, 3), Got::DATA);
+  EXPECT_EQ(got, "bye");
+  // More from the client is read and discarded; the stream ends cleanly.
+  ASSERT_TRUE(c.send_text("request two"));
+  got.clear();
+  EXPECT_EQ(c.read_to_end(got), Got::END);
+  EXPECT_EQ(got, "");
+  c.shut_write();
+  ASSERT_TRUE(f.wait_ended(0));
+  EXPECT_EQ(f.peer(0)->end, GNIO_END_CLOSED);
+}
+
+/* ---- Stop and destroy ------------------------------------------------------------ */
+
+TEST(ServerStop, TheDrainTimeEndsEveryConnection) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GCU_Socket_Address a = f.listen();
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  expect_echo(c, "x");
+  ASSERT_EQ(gnio_server_stop(f.s, 100), GNIO_OK);
+  ASSERT_TRUE(f.wait_ended(0, 3000ms));
+  EXPECT_EQ(f.peer(0)->end, GNIO_END_STOPPED);
+  EXPECT_TRUE(f.peer(0)->told_stop);
+  std::string got;
+  EXPECT_EQ(c.read_to_end(got), Got::RESET);
+  EXPECT_TRUE(f.wait([&] { return f.stopped; }, 3000ms));
+  GNIO_ServerStats st = stats_of(f.s);
+  EXPECT_EQ(st.stopped_at_deadline, 1u);
+  EXPECT_EQ(st.connections, 0u);
+  // The listener is closed: nothing more is accepted.
+  Client late;
+  if (late.connect_to(a)) {
+    EXPECT_NE(late.read_to_end(got, 1000), Got::DATA);
+  }
+}
+
+TEST(ServerStop, AProtocolToldOfTheStopFinishesFirst) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  f.close_on_stop = true;
+  GCU_Socket_Address a = f.listen();
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  expect_echo(c, "x");
+  auto t0 = std::chrono::steady_clock::now();
+  ASSERT_EQ(gnio_server_stop(f.s, 60 * 1000), GNIO_OK);
+  ASSERT_TRUE(f.wait_ended(0, 3000ms));
+  EXPECT_EQ(f.peer(0)->end, GNIO_END_LOCAL);
+  EXPECT_TRUE(f.wait([&] { return f.stopped; }, 3000ms));
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 3000ms);
+  EXPECT_EQ(stats_of(f.s).stopped_at_deadline, 0u);
+  EXPECT_EQ(gnio_server_stop(f.s, 0), GNIO_OK); // a second stop does nothing
+}
+
+TEST(ServerStop, AttachingOrListeningAfterAStopIsRefused) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  ASSERT_EQ(gnio_server_stop(f.s, 0), GNIO_OK);
+  GNIO_ListenerConfig lc = f.listener_config();
+  GCU_Socket_Address a = addr("127.0.0.1");
+  EXPECT_EQ(gnio_server_listen(f.s, &a, &lc, nullptr), GNIO_ERR_INVALID);
+  EXPECT_TRUE(f.wait([&] { return f.stopped; }, 3000ms));
+}
+
+TEST(ServerDestroy, IsRefusedWhileTheServerHoldsAnything) {
+  GNIO_Server * s = nullptr;
+  ASSERT_EQ(gnio_server_create(nullptr, &s), GNIO_OK);
+  ASSERT_EQ(gnio_server_run_threads(s, 2), GNIO_OK);
+  GNIO_ListenerConfig lc;
+  std::memset(&lc, 0, sizeof lc);
+  lc.on_accept = Fixture::accept_cb;
+  Fixture f; // only its protocol
+  lc.ctx = &f;
+  GCU_Socket_Address a = addr("127.0.0.1");
+  GNIO_Listener * l = nullptr;
+  ASSERT_EQ(gnio_server_listen(s, &a, &lc, &l), GNIO_OK);
+  GCU_Socket_Address bound;
+  ASSERT_EQ(gnio_listener_address(l, &bound), GNIO_OK);
+  {
+    Client c;
+    ASSERT_TRUE(c.connect_to(bound));
+    expect_echo(c, "threads");
+    size_t outstanding = 0;
+    EXPECT_EQ(gnio_server_destroy(s, &outstanding), GNIO_ERR_REFUSED);
+    // A connection, a listener, two loops and two threads.
+    EXPECT_EQ(outstanding, 6u);
+  }
+  // Returning here, should the connection never be freed, leaves the
+  // threads running rather than waiting on them for ever.
+  ASSERT_TRUE(eventually([&] { return stats_of(s).connections == 0; }));
+  ASSERT_EQ(gnio_server_stop(s, 1000), GNIO_OK);
+  ASSERT_EQ(gnio_server_join(s), GNIO_OK);
+  size_t outstanding = 1;
+  EXPECT_EQ(gnio_server_destroy(s, &outstanding), GNIO_OK);
+  EXPECT_EQ(outstanding, 0u);
+}
+
+TEST(ServerDestroy, NullAndAnEmptyServer) {
+  EXPECT_EQ(gnio_server_destroy(nullptr, nullptr), GNIO_OK);
+  GNIO_Server * s = nullptr;
+  ASSERT_EQ(gnio_server_create(nullptr, &s), GNIO_OK);
+  EXPECT_NE(gnio_server_budget(s), nullptr);
+  EXPECT_EQ(gnio_server_destroy(s, nullptr), GNIO_OK);
+  EXPECT_EQ(gnio_server_create(nullptr, nullptr), GNIO_ERR_INVALID);
+  GNIO_ServerConfig cfg;
+  gnio_server_config_default(&cfg);
+  cfg.limits.hold_bytes = 0;
+  EXPECT_EQ(gnio_server_create(&cfg, &s), GNIO_ERR_INVALID);
+}
+
+/* ---- Adopted listeners ----------------------------------------------------------- */
+
+#ifndef _WIN32
+namespace {
+
+int native_listener(int family, bool listening) {
+  int fd = socket(family, SOCK_STREAM, 0);
+  if (fd < 0) {
+    return -1;
+  }
+  int rc;
+  if (family == AF_INET) {
+    struct sockaddr_in sin;
+    std::memset(&sin, 0, sizeof sin);
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    rc = bind(fd, reinterpret_cast<struct sockaddr *>(&sin), sizeof sin);
+  } else {
+    struct sockaddr_in6 sin6;
+    std::memset(&sin6, 0, sizeof sin6);
+    sin6.sin6_family = AF_INET6;
+    sin6.sin6_addr = in6addr_loopback;
+    rc = bind(fd, reinterpret_cast<struct sockaddr *>(&sin6), sizeof sin6);
+  }
+  if (rc != 0 || (listening && ::listen(fd, 16) != 0)) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+bool still_open(int fd) {
+  return fcntl(fd, F_GETFD) != -1;
+}
+
+} // namespace
+#endif
+
+TEST(ServerAdopt, AnInheritedListenerServes) {
+#ifdef _WIN32
+  GTEST_SKIP() << "TODO(windows): adoption is shown on POSIX descriptors";
+#else
+  Fixture f;
+  f.make();
+  f.add_loop();
+  int fd = native_listener(AF_INET, true);
+  ASSERT_GE(fd, 0);
+  GNIO_ListenerConfig lc = f.listener_config();
+  GNIO_Listener * l = nullptr;
+  ASSERT_EQ(gnio_server_adopt_listener(f.s, fd, GCU_SOCKET_IPV4, &lc, &l),
+      GNIO_OK);
+  GCU_Socket_Address a;
+  ASSERT_EQ(gnio_listener_address(l, &a), GNIO_OK);
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  expect_echo(c, "adopted");
+#endif
+}
+
+TEST(ServerAdopt, AWrongFamilyOrANonListenerIsRefusedAndLeftOpen) {
+#ifdef _WIN32
+  GTEST_SKIP() << "TODO(windows): adoption is shown on POSIX descriptors";
+#else
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GNIO_ListenerConfig lc = f.listener_config();
+  int v6 = native_listener(AF_INET6, true);
+  if (v6 >= 0) {
+    EXPECT_EQ(gnio_server_adopt_listener(f.s, v6, GCU_SOCKET_IPV4, &lc,
+                  nullptr),
+        GNIO_ERR_INVALID);
+    EXPECT_TRUE(still_open(v6));
+    close(v6);
+  }
+  int idle = native_listener(AF_INET, false);
+  ASSERT_GE(idle, 0);
+  EXPECT_EQ(gnio_server_adopt_listener(f.s, idle, GCU_SOCKET_IPV4, &lc,
+                nullptr),
+      GNIO_ERR_INVALID);
+  EXPECT_TRUE(still_open(idle));
+  close(idle);
+  int fd = native_listener(AF_INET, true);
+  ASSERT_GE(fd, 0);
+  lc.on_accept = nullptr; // a configuration refused before the socket is
+  EXPECT_EQ(gnio_server_adopt_listener(f.s, fd,
+                static_cast<GCU_Socket_Family>(0), &lc, nullptr),
+      GNIO_ERR_INVALID);
+  EXPECT_TRUE(still_open(fd));
+  close(fd);
+#endif
+}
+
+int main(int argc, char ** argv) {
+  testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

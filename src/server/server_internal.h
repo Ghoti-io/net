@@ -1,0 +1,204 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io Net.
+ *
+ * Ghoti.io Net is free software: you can redistribute it and/or modify it under
+ * the terms of the GNU Lesser General Public License version 3 as published by
+ * the Free Software Foundation.
+ *
+ * Ghoti.io Net is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+ * FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License for more
+ * details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file
+ *
+ * The server's private structures, shared by the server (loops, listeners,
+ * accept, stop) and the link (a connection's socket transport).
+ *
+ * Threads. The server's mutex guards every field marked (lock): the caps,
+ * the counts, the loop and listener lists, the limits. A loop's own fields
+ * (loop) are touched only on its thread. A link is touched only on its
+ * loop's thread, from the moment the loop takes it; before that it belongs
+ * to the posted record that carries it there.
+ */
+
+#ifndef GHOTI_IO_GNIO_SRC_SERVER_SERVER_INTERNAL_H
+#define GHOTI_IO_GNIO_SRC_SERVER_SERVER_INTERNAL_H
+
+#include <ghoti.io/net/macros.h>
+
+#include <ghoti.io/cutil/loop.h>
+#include <ghoti.io/cutil/mutex.h>
+#include <ghoti.io/cutil/thread.h>
+#include <ghoti.io/net/server.h>
+
+#include "../caps/caps_internal.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct GNIO_Link GNIO_Link;
+
+struct GNIO_Loop {
+  GNIO_Server * server;
+  GCU_Loop * gcu;
+  size_t index;          // order of attaching
+  GNIO_Loop * next;      // (lock) the server's list
+  size_t load;           // (lock) links on it and hand-offs to it
+  size_t incoming;       // (lock) hand-offs posted to it, not yet taken
+  size_t links;          // (lock) links it has taken, not yet freed
+  size_t own_ops;        // (lock) its stop record or drain timer in flight
+  bool helper;           // run by one of the server's threads
+  // (loop)
+  GNIO_Link * link_list; // links it has taken
+  size_t handshakes;     // TLS handshakes in progress
+  bool stopping;
+  bool drained;
+  bool drain_armed;
+  GCU_Loop_Op stop_op;
+  GCU_Loop_Op drain_op;
+};
+
+struct GNIO_Listener {
+  GNIO_Server * server;
+  GNIO_Loop * loop;      // the accepting loop
+  GNIO_Listener * next;  // (lock) the server's list; a listener stays in it
+                         // until the server is destroyed, so a link may keep
+                         // a pointer to the one that made it
+  bool closed;           // (lock) its socket is closed
+  char * name;
+  GNIO_AcceptCallback on_accept;
+  void * ctx;
+  bool proxy;
+  GNIO_AddressPrefix * sources;
+  size_t source_count;
+  GNIO_AddressPrefix * forwarders;
+  size_t forwarder_count;
+  GCU_Socket_Address address;
+  // (loop: the accepting loop's)
+  GCU_Socket * sock;
+  GCU_Loop_Op start_op;
+  GCU_Loop_Op accept_op;
+  GCU_Loop_Op backoff_op;
+  uint64_t backoff_ms;   // the last pause; 0 after a success
+  bool closing;
+};
+
+struct GNIO_Server {
+  GNIO_ServerConfig config;
+  const GNIO_Allocator * base;
+  GNIO_Budget * budget;
+  const GNIO_Allocator * alloc; // the budget's
+  GCU_MUTEX_T lock;
+  // (lock)
+  GNIO_Limits limits;
+  GNIO_Timeouts timeouts;
+  GNIO_CapTable by_address;
+  GNIO_CapTable by_proxy;
+  GNIO_Loop * loops;
+  size_t loop_count;
+  size_t next_index;
+  GNIO_Listener * listeners;
+  size_t listener_count;
+  bool stopping;
+  uint64_t drain_until;  // monotonic ms
+  size_t loops_running;  // attached and not drained
+  bool stopped_reported;
+  GNIO_ServerStats stats;
+  GCU_Thread * threads;
+  size_t thread_count;
+  size_t threads_unjoined;
+};
+
+/* ---- The link (link.c) -------------------------------------------------- */
+
+/** What the accept path hands to the link. */
+typedef struct GNIO_LinkStart {
+  GNIO_Listener * listener;
+  GNIO_Loop * loop;
+  GCU_Socket * sock;
+  GCU_Socket_Address peer;
+  /** The table the connection is counted in at accept (NULL on a PROXY
+   *  listener, which counts it once the header names the client). */
+  GNIO_CapTable * table;
+  GNIO_ClientKey key;
+  size_t hold_bytes;
+  size_t max_output_bytes;
+  uint64_t proxy_header_ms;
+} GNIO_LinkStart;
+
+/** Allocate a link for an accepted socket; NULL for want of memory. */
+GNIO_INTERNAL_API GNIO_Link * gnio_link_create(GNIO_Server * server,
+    const GNIO_LinkStart * start);
+
+/** Free a link that was never posted (its socket is not closed); NULL does
+ *  nothing. */
+GNIO_INTERNAL_API void gnio_link_discard(GNIO_Link * link);
+
+/** Post the link to its loop; on failure it is still the caller's. */
+GNIO_INTERNAL_API GCU_Loop_Result gnio_link_post(GNIO_Link * link);
+
+/** The loop is stopping: tell the link's protocol, or close a link that has
+ *  no protocol yet. On the loop's thread. */
+GNIO_INTERNAL_API void gnio_link_stop(GNIO_Link * link);
+
+/** The drain time is over: end the link. On the loop's thread. */
+GNIO_INTERNAL_API void gnio_link_end(GNIO_Link * link);
+
+/** The next link in its loop's list. */
+GNIO_INTERNAL_API GNIO_Link * gnio_link_next(const GNIO_Link * link);
+
+/* ---- Shared by the two --------------------------------------------------- */
+
+/** Close a socket at once with a reset (`SO_LINGER` 0). */
+GNIO_INTERNAL_API void gnio_server_reset_socket(GCU_Socket * sock);
+
+/** A link is gone: return its counts and its cap. Any thread. */
+GNIO_INTERNAL_API void gnio_server_link_gone(GNIO_Server * server,
+    GNIO_Loop * loop, GNIO_CapTable * table, const GNIO_ClientKey * key,
+    bool taken);
+
+/** A loop took a hand-off: it is a link of the loop's now. */
+GNIO_INTERNAL_API void gnio_server_link_taken(GNIO_Loop * loop);
+
+/** Count against the per-address cap once a PROXY header names the client.
+ *  Returns ::GNIO_ERR_LIMIT or ::GNIO_ERR_OOM (counted as refused) when it
+ *  may not. */
+GNIO_INTERNAL_API GNIO_Result gnio_server_take_client(GNIO_Server * server,
+    const GNIO_ClientKey * key);
+
+/** Count a refusal in the stats; which is the field's offset. */
+GNIO_INTERNAL_API void gnio_server_count(GNIO_Server * server, size_t offset);
+
+/** Whether @p a lies in one of @p list's prefixes (IPv4-mapped addresses
+ *  matching IPv4 prefixes). */
+GNIO_INTERNAL_API bool gnio_prefix_match(const GNIO_AddressPrefix * list,
+    size_t count, const GCU_Socket_Address * a);
+
+/** A loop's link list changed, or its listeners did: see whether a stopping
+ *  loop has drained. On the loop's thread. */
+GNIO_INTERNAL_API void gnio_loop_check_drained(GNIO_Loop * loop);
+
+/** Begin a TLS handshake on @p loop: ::GNIO_ERR_LIMIT when
+ *  `max_handshakes_per_loop` are already in progress there. On the loop's
+ *  thread. */
+GNIO_INTERNAL_API GNIO_Result gnio_loop_handshake_begin(GNIO_Loop * loop);
+
+/** A handshake on @p loop ended. On the loop's thread. */
+GNIO_INTERNAL_API void gnio_loop_handshake_end(GNIO_Loop * loop);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // GHOTI_IO_GNIO_SRC_SERVER_SERVER_INTERNAL_H

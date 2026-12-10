@@ -11,9 +11,9 @@ suite](https://github.com/Ghoti-io/suite).
 ## Status
 
 **In progress.** The first stage is being built: the limits, the memory
-budget, the clocks, connections with their streams, and the scripted transport
-a protocol is tested on. Listening, TLS wrapping, dialing and fibers are not
-implemented yet. No interface is stable until the suite's first release.
+budget, the clocks, connections with their streams, the scripted transport
+a protocol is tested on, and listening. TLS wrapping, dialing and fibers are
+not implemented yet. No interface is stable until the suite's first release.
 
 ## Scope
 
@@ -138,6 +138,14 @@ int main(void) {
 - `proxy.h`: `gnio_proxy_parse`, the PROXY protocol header, versions 1 and
   2, read from the first bytes of a connection: bounded, checked field by
   field (the checksum included), and never guessed at.
+- `server.h`: `GNIO_Server`, listening. Event loops attached by the caller or
+  run on threads of the server's own; listeners bound here or adopted from a
+  parent process; each connection handed to the least-loaded loop; caps in
+  total, per client (an IPv4-mapped address counted as its IPv4 address, IPv6
+  per /64) and per forwarding proxy; a pause on accept errors that mean a
+  resource ran out, 10 ms doubling to 1 s; PROXY listeners that take the
+  header from listed sources only and report the client it names; and a
+  stop that always finishes, with a drain time.
 - `net.h` includes everything.
 
 The design, and the conventions the code to come will follow, are in

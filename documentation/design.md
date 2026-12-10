@@ -87,7 +87,8 @@ datagram endpoints are planned for when the first client library needs them.
 
 ## Dependencies
 
-It depends on `cutil` today, for the allocator. A library is declared as a
+It depends on `cutil` today, for the allocator, the event loop, sockets,
+threads and the monotonic clock. A library is declared as a
 dependency only once code here calls into it, so each of these is added by the
 commit that first does:
 
@@ -130,6 +131,10 @@ this list grows with it.
   line protocol the tests drive through it.
 - The PROXY protocol header parser, `gnio_proxy_parse` (see *The PROXY
   protocol*).
+- The server, `GNIO_Server`: event loops attached or run on threads of its
+  own, listeners (bound here or adopted), accept with its backoff, the
+  hand-off to the least-loaded loop, the caps, PROXY listeners, the socket
+  transport, stop and destroy (see *Listening*).
 - Unit tests of all of the above. The connection's mechanisms are tested
   through the scripted transport with a protocol that records each callback,
   so that a test can assert the exact order of events; the toy line protocol
@@ -206,6 +211,7 @@ does not change shape when the mechanism arrives.
 | Field | Default | Read by | Why this number |
 | --- | --- | --- | --- |
 | `handshake_ms` | 10 s | TLS wrapping | Accept to the end of the handshake, a revocation suspension included: several round trips and retransmissions over a slow, lossy link, plus a revocation fetch, fit; an attacker holding a handshake open costs a connection for at most this long |
+| `proxy_header_ms` | 10 s | PROXY listeners | Accept to the end of a PROXY header. A proxy sends the header at once, in the connection's first segment, so on a working path it takes one round trip; 10 s is the bound a handshake gets, enough for retransmissions on a lossy path between a proxy and this server, and a connection that sends no header holds a cap for no longer than one that stalls a handshake |
 
 The staged (lingering) close is not among these. After a connection closes
 its sending side it may go on reading and discarding what the peer still
@@ -556,7 +562,151 @@ under a secret hash key, which needs an entropy source this library would
 have to reach the operating system for, while a tree's O(log n) holds for
 any keys. A cap of 0 refuses every connection; a cap lowered while
 connections are open refuses new ones until the count is below it and closes
-none (see the listener).
+none (see *Listening*).
+
+## Listening
+
+A server (`GNIO_Server`) holds a memory budget, the event loops its
+connections run on, its listeners and the caps. Everything it allocates (its
+listeners, the per-connection state, each connection and its buffers, the
+sockets it accepts) comes from the budget, so `budget_bytes` bounds it all.
+
+**Loops.** A loop is a cutil event loop, run by one thread. The caller
+attaches loops it runs itself (`gnio_server_attach_loop`), or has the server
+run them (`gnio_server_run_threads`: each thread creates its loop with the
+budget's allocator, runs it until the server's stop has drained it, destroys
+it and detaches it; `gnio_server_join` waits for them). The first loop
+attached also accepts, for every listener; each connection it accepts is
+handed to the loop with the fewest connections (open or on their way there),
+the lowest in order of attaching on a tie, by posting a record to that loop
+(`gcu_loop_post`, the one call any thread may make). The accepting loop never
+uses the socket: a cutil socket is bound to the first loop that starts an
+operation on it, so the loop it is handed to must be the first.
+
+**Ownership of a hand-off.** From the accept to the posted record's callback
+the socket belongs to that record, and every path out of it closes the socket
+and returns what it was counted against: the record runs and the loop takes
+the socket (it is a connection of that loop's from then on); the record runs
+but the server is stopping (the socket is closed, counted as refused while
+stopping); the loop is destroyed first, which completes the record as
+cancelled (the socket is closed on the destroying thread); or the post itself
+fails (closed on the accepting loop). In each case the total count, the
+per-client count and the loop's load are given back under the server's lock.
+
+**Caps at accept.** Under the server's lock, in order: a server that is
+stopping refuses; a PROXY listener refuses a source not on its list; the total
+cap; then the per-client cap (`max_connections_per_address`, or
+`max_connections_per_proxy` for a source on the listener's list of forwarding
+proxies), keyed as *Caps on connections* says. A refused connection is closed
+at once with a reset (`SO_LINGER` 0), so the client is told nothing will be
+served and no `TIME_WAIT` is left here, and it is counted by reason in
+`GNIO_ServerStats`. The listener accepts again whatever happened: a cap never
+stops a listener. `gnio_server_set_limits` changes the caps for connections
+accepted from then on; open ones are not closed.
+
+**Accept errors.** An accept that fails is sorted by what it means, from
+POSIX `accept`, the Linux accept(2) page and Winsock's error codes:
+
+- *A resource ran out* (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`; on Windows
+  `WSAEMFILE`, `WSAENOBUFS` and the out-of-memory codes; or cutil could not
+  allocate the socket): the next accept would fail the same way, so retrying
+  at once would spin. The listener pauses 10 ms, doubling after each failure
+  in a row up to 1 s, and starts again at 10 ms after a success. Each pause is
+  counted (`backoffs`) and reported (`GNIO_SERVER_EVENT_ACCEPT_BACKOFF`, with
+  the error and the pause). 10 ms is long enough that a full descriptor table
+  costs a loop a hundred wakeups a second at most, and short enough that a
+  descriptor freed is used almost at once; 1 s bounds how late a recovered
+  server starts accepting again.
+- *The new connection's own error*: the client aborted it before it was
+  accepted (`ECONNABORTED`; on Windows `WSAECONNRESET`, `WSAECONNABORTED`
+  and `ERROR_NETNAME_DELETED`), a firewall rule refused it (`EPERM`), or
+  Linux passed on a network error pending on it (`ENETDOWN`, `EPROTO`,
+  `ENOPROTOOPT`, `EHOSTDOWN`, `ENONET`, `EHOSTUNREACH`, `EOPNOTSUPP`,
+  `ENETUNREACH`, which the Linux page says to treat like `EAGAIN`, and
+  `ETIMEDOUT`); or a signal (`EINTR`). That connection is gone, and the next
+  is accepted at once.
+- *The listening socket is unusable* (`EBADF`, `ENOTSOCK`, `EINVAL`,
+  `EFAULT`; on Windows `WSAENOTSOCK`, `WSAEINVAL`, `WSAEBADF` and an invalid
+  handle): the listener is closed and `GNIO_SERVER_EVENT_LISTENER_FAILED`
+  reported, since every accept would fail.
+- *Anything else* pauses as a resource does: a pause is never a spin and
+  never gives a listener up.
+
+Every failed accept is counted (`accept_errors`).
+
+**Listeners.** `gnio_server_listen` binds and listens. It sets
+`SO_REUSEADDR`, so that a restarted server can bind while connections of its
+previous run linger in `TIME_WAIT`; on Windows the same option lets another
+socket take a bound port over, and the guard there is `SO_EXCLUSIVEADDRUSE`,
+which cutil does not offer yet, so neither is set on Windows for now.
+`SO_REUSEPORT` is never set: it lets another process bind the same port and
+take a share of its connections. An IPv6 listener takes IPv4 clients too only
+when asked (`dual_stack`, `IPV6_V6ONLY` off). `gnio_server_adopt_listener`
+takes a listening socket this process did not create (one inherited from a
+service manager, or from a parent that passed it on across `exec`):
+cutil's `gcu_socket_adopt` checks that it is a listening TCP socket, and the
+family asked for is checked before anything is changed, so that on any
+failure the handle is still the caller's, open. A listener is closed by the
+stop (or by a fatal accept error) once nothing of it is in flight, and stays
+in the server's list until the server is destroyed, so that a connection may
+keep its name.
+
+**PROXY listeners.** A listener with `proxy_protocol` takes a connection
+only from a source on its list (prefixes; an IPv4 prefix also matches the
+IPv4-mapped form). The header is required: the first bytes are read, under
+`proxy_header_ms`, into a buffer that grows to a version 2 header's stated
+length (at most 16 + 65,535 bytes), and bytes that are not a valid header
+close the connection (`refused_header`). They are never taken for a client
+that sent none, which would let any client on a listed source's path name
+itself. The addresses a header carries become the connection's peer and local
+addresses (`GNIO_ConnInfo.peer`, `.local`, with the socket's own kept as
+`socket_peer` and `socket_local`); a `LOCAL` or `UNKNOWN` header keeps the
+socket's. The per-address cap is taken once the header has named the client,
+keyed by it; until then the connection counts only against the total. The
+bytes after the header are the protocol's first bytes.
+
+**The connection.** On the loop it was handed to, the listener's
+`on_accept` is asked for the protocol (`GNIO_ConnHandler`, with its
+context); a refusal closes the connection with a reset. The `GNIO_Conn` is
+made before `on_accept` is called, so that a protocol that has said yes is
+never left with a connection that could not be made. The socket transport
+under it keeps one read and one write in flight at most, each with a buffer
+of `hold_bytes` (the write's no larger than `max_output_bytes`), reports the
+write in flight as `unsent` so the FIN follows its last byte, and keeps one
+timer at the connection's next wakeup (`gnio_conn_next_wakeup`), which the
+connection tells it of whenever that may have moved. A connection the server
+made belongs to the server: `gnio_conn_destroy` on it closes it, and the
+server frees it, with its socket, once nothing of the socket is in flight.
+The transport's close cancels its read, write and timer, and the state is
+freed from the last of their completions, never from inside a call into the
+connection; one closed with nothing in flight frees itself from a timer of
+its own. `gnio_conn_info` reports who a connection is with.
+
+**TLS handshakes in progress** are counted per loop, against
+`max_handshakes_per_loop`; the TLS wrapping asks before it starts one, and a
+handshake over the cap is refused there.
+
+**Stop.** `gnio_server_stop(drain_ms)`, from any thread, sets the server
+stopping and posts its work to every loop. On each loop it closes the
+listeners accepting there, closes the connections still reading a PROXY
+header, and tells every other connection (`on_stop`, once) so that its
+protocol can finish what it has in hand (an HTTP/1.1 server answers the
+request in progress and closes; an HTTP/2 server sends GOAWAY). Hand-offs that
+arrive after are closed. When the drain time has passed, every connection
+still open is ended with `GNIO_END_STOPPED`, a reset, since whatever it was
+doing was cut short. A loop is drained once it holds no connection, hand-off
+or listener; when the last is, `on_stopped` is called and the server's own
+threads finish. So a stop always finishes: within the drain time, plus the
+time a loop takes to deliver what it has already started. A second call does
+nothing.
+
+**Destroy** frees a server that holds nothing, and otherwise refuses,
+reporting how many things it still holds (connections, listeners, attached
+loops and threads not joined): freeing a server that a loop's callback can
+still reach would be a use after free. A loop is detached
+(`gnio_server_detach_loop`) once nothing runs on it; destroying a cutil loop
+cancels everything on it, which closes its connections and its hand-offs and
+returns their caps, after which it can be detached.
 
 ## The test seam
 
@@ -717,6 +867,15 @@ rules out:
 | `mapped-keyed-separately` | an IPv4-mapped IPv6 address is keyed apart from its IPv4 address | `ClientKey.AnIPv4MappedAddressIsKeyedAsItsIPv4Address` |
 | `ipv6-keyed-per-address` | IPv6 is keyed per address instead of per /64 | `ClientKey.IPv6IsKeyedPerSlash64` |
 | `cap-table-unbalanced` | the count tree's split does not raise a level, so its depth is unbounded | `CapTable.StaysBalancedAndExactUnderManyKeys` |
+| `socket-handed-over-after-use` | the accepting loop starts a read on the socket before handing it over, binding it there | `ServerHandOff.TheLeastLoadedLoopTakesTheNextConnection` |
+| `cancelled-handoff-leaks` | a hand-off cancelled by its loop's destroy neither closes its socket nor returns its counts | `ServerHandOff.ACancelledHandOffClosesItsSocketAndReturnsItsCap` |
+| `total-cap-unenforced` | the total cap lets one more connection in than it says | `ServerCaps.TheTotalCapRefusesAndTheListenerGoesOn` |
+| `listener-stops-on-cap` | a refused connection leaves the listener unarmed | `ServerCaps.TheTotalCapRefusesAndTheListenerGoesOn` |
+| `emfile-spins` | out of descriptors, the listener accepts again at once | `ServerBackoff.AnAcceptOutOfDescriptorsPausesAndDoubles` |
+| `proxy-from-unlisted-source` | a PROXY listener takes a header from a source not on its list | `ServerProxy.AnUnlistedSourceIsRefused` |
+| `proxy-sniffed` | bytes that are not a PROXY header are taken for a client that sent none | `ServerProxy.ANoHeaderConnectionIsRefusedNotGuessed` |
+| `timer-leaked-per-connection` | a closed connection's timer is left running, and holds its state until it fires | `ServerTimers.AnEndedConnectionLeavesNoTimer` |
+| `stop-waits-on-connection` | the drain time passes and no connection is ended | `ServerStop.TheDrainTimeEndsEveryConnection` |
 | `fuzz-output-bound` | as `write-past-output-bound` | `fuzz_net_stream`: output bound |
 | `fuzz-write-after-end` | a write after the end is accepted | `fuzz_net_stream`: use after close |
 | `fuzz-callback-after-end` | the end is reported again by a later call | `fuzz_net_stream`: use after close |
@@ -760,6 +919,11 @@ the text it was written from:
   checksum; 2.2.5, the unique ID (see *The PROXY protocol*).
 - RFC 4291, IPv6 addressing: section 2.2, the text forms of an IPv6 address.
 - RFC 4960, SCTP: appendix B, the CRC32c.
+- POSIX `accept` (XSH, Issue 8, `posix-accept.html`) and the Linux accept(2)
+  page (`linux-accept.2.html`): the accept errors, and Linux passing on a new
+  connection's pending network error (see *Listening*).
+- Winsock's `AcceptEx` page (`winsock-acceptex.html`) and its error codes
+  (`winsock-error-codes.html`): the same on Windows.
 
 ## Conventions the code will follow
 

@@ -428,6 +428,102 @@ plant fuzz-proxy-length-short src/proxy/proxy.c fuzz-replay 'not reparsed' \
   '  *out = h;
   *out_used = total - 1;'
 
+# The server, each over real sockets on the loopback interface.
+
+# The accepting loop uses the socket (a read, cancelled at once) before it
+# hands it over: the socket is then bound to that loop, and the loop it is
+# handed to cannot read it.
+plant socket-handed-over-after-use src/server/server.c testServer \
+  'ServerHandOff.TheLeastLoadedLoopTakesTheNextConnection' \
+  'static bool accept_one(GNIO_Listener * l, GCU_Socket * sock,
+    const GCU_Socket_Address * peer) {
+  GNIO_Server * s = l->server;' \
+  'static void probe_done(GCU_Loop_Op * op, void * ud) {
+  (void)op;
+  (void)ud;
+}
+static GCU_Loop_Op probe_op;
+static uint8_t probe_byte;
+static bool accept_one(GNIO_Listener * l, GCU_Socket * sock,
+    const GCU_Socket_Address * peer) {
+  GNIO_Server * s = l->server;
+  if (!gcu_loop_op_is_pending(&probe_op)) {
+    gcu_loop_op_init(&probe_op, probe_done, NULL);
+    if (gcu_loop_read(l->loop->gcu, &probe_op, sock, &probe_byte, 1)
+        == GCU_LOOP_OK) {
+      (void)gcu_loop_cancel(l->loop->gcu, &probe_op);
+    }
+  }'
+
+# A hand-off cancelled by its loop's destroy forgets its socket and its
+# counts.
+plant cancelled-handoff-leaks src/server/link.c testServer \
+  'ServerHandOff.ACancelledHandOffClosesItsSocketAndReturnsItsCap' \
+  '    gnio_server_reset_socket(link->sock);
+    gnio_server_link_gone(s, link->loop, link->table, &link->key, false);
+    l_free(s, link);' \
+  '    l_free(s, link);'
+
+# The total cap lets one more in than it says.
+plant total-cap-unenforced src/server/server.c testServer \
+  'ServerCaps.TheTotalCapRefusesAndTheListenerGoesOn' \
+  '  } else if (s->stats.connections >= s->limits.max_connections) {' \
+  '  } else if (s->stats.connections > s->limits.max_connections) {'
+
+# A refused connection stops the listener: it is never armed again.
+plant listener-stops-on-cap src/server/server.c testServer \
+  'ServerCaps.TheTotalCapRefusesAndTheListenerGoesOn' \
+  '    accept_one(l, r->accepted, &r->peer);
+    arm_accept(l);' \
+  '    if (!accept_one(l, r->accepted, &r->peer)) {
+      return;
+    }
+    arm_accept(l);'
+
+# Out of descriptors, the listener accepts again at once: a spin.
+plant emfile-spins src/server/server.c testServer \
+  'ServerBackoff.AnAcceptOutOfDescriptorsPausesAndDoubles' \
+  '  case ACCEPT_BACKOFF:
+    backoff(l, e);' \
+  '  case ACCEPT_BACKOFF:
+    arm_accept(l);'
+
+# A PROXY listener takes a header from any source.
+plant proxy-from-unlisted-source src/server/server.c testServer \
+  'ServerProxy.AnUnlistedSourceIsRefused' \
+  '  } else if (l->proxy && !gnio_prefix_match(l->sources, l->source_count, peer)) {' \
+  '  } else if (l->proxy && !gnio_prefix_match(l->sources, l->source_count, peer)
+      && l->source_count > 1) {'
+
+# Bytes that are not a header are taken for a client that sent none.
+plant proxy-sniffed src/server/link.c testServer \
+  'ServerProxy.ANoHeaderConnectionIsRefusedNotGuessed' \
+  '  GNIO_Result r = gnio_proxy_parse(link->rx, link->rx_len, &hdr, &used);
+  if (r != GNIO_OK) {' \
+  '  GNIO_Result r = gnio_proxy_parse(link->rx, link->rx_len, &hdr, &used);
+  if (r == GNIO_ERR_FORMAT) {
+    begin_protocol(link);
+    return;
+  }
+  if (r != GNIO_OK) {'
+
+# A closed link leaves its timer running, and is kept until it fires.
+plant timer-leaked-per-connection src/server/link.c testServer \
+  'ServerTimers.AnEndedConnectionLeavesNoTimer' \
+  '  if (gcu_loop_op_is_pending(&link->timer_op)) {
+    (void)gcu_loop_timer_cancel(gcu, &link->timer_op);
+  }
+  if (link->depth > 0 || busy(link)) {' \
+  '  if (link->depth > 0 || busy(link)) {'
+
+# The drain time passes and nothing is ended: the stop waits on the
+# connection.
+plant stop-waits-on-connection src/server/server.c testServer \
+  'ServerStop.TheDrainTimeEndsEveryConnection' \
+  '      gnio_link_end(link);
+' \
+  ''
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

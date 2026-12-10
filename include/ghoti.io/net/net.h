@@ -37,5 +37,6 @@
 #include <ghoti.io/net/libver.h>
 #include <ghoti.io/net/proxy.h>
 #include <ghoti.io/net/script.h>
+#include <ghoti.io/net/server.h>
 
 #endif // GHOTI_IO_GNIO_NET_H

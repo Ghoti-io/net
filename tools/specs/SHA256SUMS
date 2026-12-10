@@ -24,6 +24,10 @@
 #   header writes IPv6 addresses in.
 # RFC 4960 (SCTP): appendix B, the CRC32c a version 2 PROXY header's checksum
 #   field carries.
+# POSIX accept (XSH, Issue 8) and the Linux accept(2) page: which accept
+#   errors mean a resource ran out, which belong to the new connection, and
+#   which mean the listening socket is unusable.
+# Winsock's AcceptEx page and its list of error codes: the same, on Windows.
 6d9ac8be4b0286f8c3d337addf442b2eb6a9b14e1366594ea7fbc273f93dc2d9	rfc9293.txt	https://www.rfc-editor.org/rfc/rfc9293.txt
 b004a203791a1ca664d39a49d73369f88f5f3870486a6639e3f833df2118e4ac	rfc3207.txt	https://www.rfc-editor.org/rfc/rfc3207.txt
 7d560eddff1b213c17d4e1e5f95005728b2f05bc2b3947f0fcc91717c6707634	rfc5321.txt	https://www.rfc-editor.org/rfc/rfc5321.txt
@@ -34,3 +38,7 @@ a00ef91b64e111a282e77ec66980f5242e77c0bb5e33e0927e3b6757080506de	rfc9113.txt	htt
 66be61883fcad0dafc27af8c73c5c4d9aba6e43039ffe35fd72cf4d07266c98d	proxy-protocol.txt	https://www.haproxy.org/download/3.0/doc/proxy-protocol.txt
 4d58dff6b432d5d524bf3a3b7f0337a4177fa65f92ed72f2a92e97b471de48b2	rfc4291.txt	https://www.rfc-editor.org/rfc/rfc4291.txt
 b99873dae5a67ed1ab8b4f552ef86afbc8783745560130bdbe0efa7c07c76a6c	rfc4960.txt	https://www.rfc-editor.org/rfc/rfc4960.txt
+4d1fe06b6f71257418936ccfd971e3d2b40d043307f21dad699b1151151e2df0	posix-accept.html	https://pubs.opengroup.org/onlinepubs/9799919799/functions/accept.html
+aad6d9901832eb2a796c7ac71ecefac81feb733af9984dba31103f658b09b95b	linux-accept.2.html	https://man7.org/linux/man-pages/man2/accept.2.html
+cc4314aa520295f40a96abb803f6ebbf2524c7642275c6ebc9017e3692b9cbef	winsock-acceptex.html	https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nf-mswsock-acceptex
+f71ac02b51fa493eacbb10b94a458dd4346875b9b4d3becc18c903e8ab8968ba	winsock-error-codes.html	https://learn.microsoft.com/en-us/windows/win32/winsock/windows-sockets-error-codes-2

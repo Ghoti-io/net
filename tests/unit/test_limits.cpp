@@ -18,7 +18,7 @@
 // size and fails to compile here, which is what keeps the next test complete.
 static_assert(sizeof(GNIO_Limits) == 7 * sizeof(uint64_t),
     "GNIO_Limits gained or lost a field: update LimitsDefault below");
-static_assert(sizeof(GNIO_Timeouts) == 1 * sizeof(uint64_t),
+static_assert(sizeof(GNIO_Timeouts) == 2 * sizeof(uint64_t),
     "GNIO_Timeouts gained or lost a field: update TimeoutsDefault below");
 
 // The accepted defaults, each with its reason in documentation/design.md.
@@ -58,6 +58,7 @@ TEST(TimeoutsDefault, EveryFieldHoldsTheAcceptedDefault) {
   std::memset(&timeouts, 0xA5, sizeof timeouts);
   gnio_timeouts_default(&timeouts);
   EXPECT_EQ(timeouts.handshake_ms, 10000u);
+  EXPECT_EQ(timeouts.proxy_header_ms, 10000u);
 }
 
 TEST(TimeoutsDefault, SetsEveryFieldWhateverTheStructHeldBefore) {

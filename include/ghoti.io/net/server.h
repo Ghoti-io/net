@@ -1,0 +1,430 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io Net.
+ *
+ * Ghoti.io Net is free software: you can redistribute it and/or modify it under
+ * the terms of the GNU Lesser General Public License version 3 as published by
+ * the Free Software Foundation.
+ *
+ * Ghoti.io Net is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+ * FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License for more
+ * details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file server.h
+ *
+ * Listening: a server, the event loops it runs connections on, its
+ * listeners, the caps on what it accepts, and stopping it.
+ *
+ * A server owns a memory budget, a set of cutil event loops (each run by one
+ * thread), and listeners. Each listener accepts on the first loop attached,
+ * and hands every connection it accepts to the least-loaded loop, which
+ * then owns it for its whole life: a socket is used by one loop only, and is
+ * not touched before the loop it is handed to takes it. On that loop the
+ * listener's `on_accept` chooses the protocol, and a ::GNIO_Conn runs it
+ * over the socket.
+ *
+ * Every accepted connection is counted against the total
+ * (`max_connections`) and against its client (`max_connections_per_address`,
+ * an IPv4-mapped IPv6 address counted as its IPv4 address and IPv6 per /64;
+ * or `max_connections_per_proxy` for a listed forwarding proxy). A
+ * connection past a cap is closed at once, by a reset, and counted; the
+ * listener goes on accepting. A lowered cap applies to new connections.
+ *
+ * Accept errors that mean the process or the system is out of a resource
+ * (descriptors, buffers, memory) pause the listener, 10 ms at first and
+ * doubling to 1 s, rather than spin; each is counted and reported.
+ *
+ * Stopping always finishes: listeners close, every connection is told
+ * (`on_stop`), and when the drain time passes every one still open is ended
+ * (::GNIO_END_STOPPED).
+ */
+
+#ifndef GHOTI_IO_GNIO_SERVER_H
+#define GHOTI_IO_GNIO_SERVER_H
+
+#include <ghoti.io/net/macros.h>
+
+#include <ghoti.io/cutil/loop.h>
+#include <ghoti.io/cutil/socket.h>
+#include <ghoti.io/net/allocator.h>
+#include <ghoti.io/net/budget.h>
+#include <ghoti.io/net/conn.h>
+#include <ghoti.io/net/core.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** A server: its budget, loops, listeners and caps. */
+typedef struct GNIO_Server GNIO_Server;
+
+/** An event loop attached to a server. */
+typedef struct GNIO_Loop GNIO_Loop;
+
+/** A listening socket of a server. */
+typedef struct GNIO_Listener GNIO_Listener;
+
+/**
+ * @brief An address prefix: `bits` leading bits of `address` (its port is
+ *        ignored). An IPv4 prefix also matches the IPv4-mapped IPv6 form of
+ *        its addresses.
+ */
+typedef struct GNIO_AddressPrefix {
+  GCU_Socket_Address address; ///< The family and the leading bits.
+  unsigned bits;              ///< 0 to 32 for IPv4, 0 to 128 for IPv6.
+} GNIO_AddressPrefix;
+
+/** @brief Who a connection is with, as `on_accept` and gnio_conn_info()
+ *         report it. */
+typedef struct GNIO_ConnInfo {
+  /** The client: from the PROXY header on a listener that takes one, else
+   *  the socket's peer. */
+  GCU_Socket_Address peer;
+  /** The address the client connected to: from the PROXY header on a
+   *  listener that takes one, else the socket's own. */
+  GCU_Socket_Address local;
+  /** The socket's peer: the proxy, on a PROXY listener. */
+  GCU_Socket_Address socket_peer;
+  /** The socket's own address. */
+  GCU_Socket_Address socket_local;
+  /** A PROXY header named `peer` and `local`. False for a header that
+   *  keeps the connection's own (a health check's `LOCAL`, `UNKNOWN`). */
+  bool proxied;
+  /** The listener's name, as configured. */
+  const char * listener_name;
+  /** The loop the connection runs on. */
+  GNIO_Loop * loop;
+} GNIO_ConnInfo;
+
+/**
+ * @brief A listener's choice of protocol for a new connection, called on
+ *        the loop the connection was handed to, before it starts.
+ *
+ * @param ctx The listener's `ctx`.
+ * @param info Who the connection is with; valid for the connection's life.
+ * @param out_handler Receives the protocol's callbacks (`on_data`
+ *        required).
+ * @param out_conn_ctx Receives the context passed to them.
+ * @return ::GNIO_OK to take the connection; anything else closes it (a
+ *         reset) and counts it as refused by the protocol.
+ */
+typedef GNIO_Result (*GNIO_AcceptCallback)(void * ctx,
+    const GNIO_ConnInfo * info, GNIO_ConnHandler * out_handler,
+    void ** out_conn_ctx);
+
+/** @brief How a listener accepts. */
+typedef struct GNIO_ListenerConfig {
+  /** A name for logs and `GNIO_ConnInfo`; copied. NULL is "". */
+  const char * name;
+  /** The backlog passed to listen; 0 or less lets the system choose. */
+  int backlog;
+  /** An IPv6 listener also takes IPv4 clients, as IPv4-mapped addresses
+   *  (`IPV6_V6ONLY` off). Ignored for IPv4 and for an adopted socket. */
+  bool dual_stack;
+  /** Required. */
+  GNIO_AcceptCallback on_accept;
+  /** Passed to `on_accept`. */
+  void * ctx;
+  /**
+   * Every connection must begin with a PROXY header (versions 1 and 2, see
+   * `proxy.h`), from a source in `proxy_sources`. A connection from any
+   * other source is closed at accept; one whose bytes are not a valid
+   * header, or whose header is not complete within
+   * `GNIO_Timeouts.proxy_header_ms`, is closed. The header is never guessed
+   * at: a connection without one is not taken for a direct client.
+   */
+  bool proxy_protocol;
+  /** The sources a PROXY header is accepted from; copied. At least one
+   *  when `proxy_protocol` is set. */
+  const GNIO_AddressPrefix * proxy_sources;
+  /** How many. */
+  size_t proxy_source_count;
+  /**
+   * Proxies whose clients are named only inside the protocol (a forwarding
+   * HTTP proxy): a connection from one is counted against
+   * `max_connections_per_proxy` under the proxy's address, instead of
+   * against `max_connections_per_address`. Copied. Not used on a PROXY
+   * listener, whose connections are counted under the client the header
+   * names.
+   */
+  const GNIO_AddressPrefix * forwarding_proxies;
+  /** How many. */
+  size_t forwarding_proxy_count;
+} GNIO_ListenerConfig;
+
+/** @brief What a server reports through `on_event`. */
+typedef enum GNIO_ServerEventKind {
+  /** An accept failed for want of a resource; the listener pauses
+   *  `delay_ms` before the next. */
+  GNIO_SERVER_EVENT_ACCEPT_BACKOFF = 1,
+  /** An accept failed in a way that means the listening socket itself is
+   *  unusable; the listener is closed. */
+  GNIO_SERVER_EVENT_LISTENER_FAILED,
+} GNIO_ServerEventKind;
+
+/** @brief An event, valid during the `on_event` call. */
+typedef struct GNIO_ServerEvent {
+  GNIO_ServerEventKind kind; ///< What happened.
+  const char * listener;     ///< The listener's name.
+  int os_error;              ///< The system's error code; 0 for memory.
+  uint64_t delay_ms;         ///< The pause, for a backoff.
+} GNIO_ServerEvent;
+
+/** @brief A server's configuration. */
+typedef struct GNIO_ServerConfig {
+  /** The caps, the connection buffers and the budget. */
+  GNIO_Limits limits;
+  /** The timeouts. */
+  GNIO_Timeouts timeouts;
+  /** Where the budget allocates from; NULL is gnio_allocator_default(). It
+   *  is used from every loop's thread at once, so it must be safe to. */
+  const GNIO_Allocator * allocator;
+  /** Called on a loop's thread for each event; may be NULL. Must not
+   *  block. */
+  void (*on_event)(void * ctx, const GNIO_ServerEvent * event);
+  /** Called once, on the thread of the last loop to drain, when a stop has
+   *  finished; may be NULL. */
+  void (*on_stopped)(void * ctx);
+  /** Passed to `on_event` and `on_stopped`. */
+  void * ctx;
+} GNIO_ServerConfig;
+
+/** @brief Counts kept by a server; see gnio_server_stats(). */
+typedef struct GNIO_ServerStats {
+  uint64_t connections;          ///< Open now: handed off or running.
+  uint64_t handoffs;             ///< Handed to a loop that has not taken them.
+  uint64_t accepted;             ///< Accepted and counted, in all.
+  uint64_t refused_total;        ///< Closed past `max_connections`.
+  uint64_t refused_address;      ///< Closed past `max_connections_per_address`.
+  uint64_t refused_proxy;        ///< Closed past `max_connections_per_proxy`.
+  uint64_t refused_memory;       ///< Closed for want of memory.
+  uint64_t refused_source;       ///< PROXY listener: closed, from an unlisted source.
+  uint64_t refused_header;       ///< PROXY listener: no valid header in time.
+  uint64_t refused_by_protocol;  ///< Closed because `on_accept` declined.
+  uint64_t refused_stopping;     ///< Closed because the server was stopping.
+  uint64_t accept_errors;        ///< Accepts that failed.
+  uint64_t backoffs;             ///< Pauses after an accept failed.
+  uint64_t stopped_at_deadline;  ///< Ended by a stop's drain time.
+  uint64_t handshakes;           ///< TLS handshakes in progress, all loops.
+} GNIO_ServerStats;
+
+/**
+ * @brief Set every field of @p config to its default: the limits and
+ *        timeouts of gnio_limits_default() and gnio_timeouts_default(), the
+ *        default allocator, and no callbacks.
+ *
+ * @param config The struct to fill; NULL does nothing.
+ */
+GNIO_API void gnio_server_config_default(GNIO_ServerConfig * config);
+
+/**
+ * @brief Create a server, with a budget of `limits.budget_bytes`.
+ *
+ * @param config The configuration, copied; NULL is the default.
+ * @param out_server Receives the server.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for a NULL @p out_server or a
+ *         `hold_bytes` or `max_output_bytes` of zero; ::GNIO_ERR_OOM.
+ */
+GNIO_API GNIO_Result gnio_server_create(const GNIO_ServerConfig * config,
+    GNIO_Server ** out_server);
+
+/**
+ * @brief Attach a loop: the server will hand it connections. The first
+ *        loop attached also accepts, for every listener.
+ *
+ * The loop's thread must go on running it (gcu_loop_run()) until the
+ * server has stopped. If accepted sockets reach this loop from another,
+ * the loop's allocator frees them; the accepting loop's allocator, which
+ * allocated them, must therefore be safe to use from every loop's thread.
+ *
+ * @param server The server.
+ * @param loop The loop.
+ * @param out_loop Receives the server's handle for it.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL, or a server stopping;
+ *         ::GNIO_ERR_OOM.
+ */
+GNIO_API GNIO_Result gnio_server_attach_loop(GNIO_Server * server,
+    GCU_Loop * loop, GNIO_Loop ** out_loop);
+
+/**
+ * @brief Detach a loop. Uses nothing of the cutil loop, so it may be called
+ *        before or after the loop is destroyed (destroying the loop first
+ *        cancels the hand-offs still queued to it, which closes their
+ *        sockets and returns their caps).
+ *
+ * @param loop The loop; NULL does nothing.
+ * @return ::GNIO_OK, @p loop freed; ::GNIO_ERR_REFUSED while connections
+ *         run on it, hand-offs are queued to it, listeners accept on it, or
+ *         a stop's work posted to it has not run (destroy the cutil loop,
+ *         or let it finish).
+ */
+GNIO_API GNIO_Result gnio_server_detach_loop(GNIO_Loop * loop);
+
+/**
+ * @brief Run @p count loops on threads of the server's own, each created
+ *        with the budget's allocator, attached, and run until the server's
+ *        stop has drained it; then each is destroyed and detached.
+ *        gnio_server_join() waits for them.
+ *
+ * @param server The server.
+ * @param count How many; at least 1.
+ * @return ::GNIO_OK once every loop is attached; ::GNIO_ERR_INVALID;
+ *         ::GNIO_ERR_OOM; ::GNIO_ERR_IO when a thread or loop could not be
+ *         started (those already started keep running: stop and join).
+ */
+GNIO_API GNIO_Result gnio_server_run_threads(GNIO_Server * server,
+    size_t count);
+
+/**
+ * @brief Wait for the server's threads to finish, which they do once a stop
+ *        has drained their loops. Not from one of those threads.
+ *
+ * @param server The server.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL.
+ */
+GNIO_API GNIO_Result gnio_server_join(GNIO_Server * server);
+
+/**
+ * @brief Listen on @p address and accept with @p config.
+ *
+ * The socket is bound with `SO_REUSEADDR` (so that a restarted server can
+ * bind while old connections linger in `TIME_WAIT`) and listens at once;
+ * accepting starts on the accepting loop. Callable from any thread, once a
+ * loop is attached.
+ *
+ * @param server The server.
+ * @param address Where; port 0 lets the system choose
+ *        (gnio_listener_address() reports it).
+ * @param config How to accept; copied.
+ * @param out_listener Receives the listener; may be NULL.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL, no `on_accept`, a PROXY
+ *         listener with no sources, a prefix out of range, no loop
+ *         attached, or a server stopping; ::GNIO_ERR_IO when the system
+ *         refused (an address in use, say; gcu_error_last() has its code);
+ *         ::GNIO_ERR_OOM.
+ */
+GNIO_API GNIO_Result gnio_server_listen(GNIO_Server * server,
+    const GCU_Socket_Address * address, const GNIO_ListenerConfig * config,
+    GNIO_Listener ** out_listener);
+
+/**
+ * @brief Accept on a listening socket this process did not create: one
+ *        inherited (gnio_inherited_from_environment(), or a descriptor a
+ *        parent passed on), checked by cutil's gcu_socket_adopt() to be a
+ *        listening TCP socket, and here to be of @p family.
+ *
+ * @param server The server.
+ * @param native The socket. It becomes the server's on success; on failure
+ *        it is still the caller's, open.
+ * @param family ::GCU_SOCKET_IPV4 or ::GCU_SOCKET_IPV6: the family it must
+ *        be; 0 takes either.
+ * @param config As for gnio_server_listen(); `dual_stack` is ignored.
+ * @param out_listener Receives the listener; may be NULL.
+ * @return As gnio_server_listen(), with ::GNIO_ERR_INVALID also for a
+ *         handle that is not a listening stream socket, or is of another
+ *         family, and ::GNIO_ERR_UNSUPPORTED for a socket of a family or
+ *         protocol cutil cannot represent.
+ */
+GNIO_API GNIO_Result gnio_server_adopt_listener(GNIO_Server * server,
+    GCU_Socket_Native native, GCU_Socket_Family family,
+    const GNIO_ListenerConfig * config, GNIO_Listener ** out_listener);
+
+/**
+ * @brief The address a listener is bound to (its port, when the system
+ *        chose it).
+ *
+ * @param listener The listener.
+ * @param out Receives the address.
+ * @return ::GNIO_OK, or ::GNIO_ERR_INVALID for NULL.
+ */
+GNIO_API GNIO_Result gnio_listener_address(const GNIO_Listener * listener,
+    GCU_Socket_Address * out);
+
+/**
+ * @brief Change the server's limits. The caps apply to connections accepted
+ *        from now on, and a lowered cap closes none that are open; the
+ *        buffer sizes apply to new connections; the budget's limit changes
+ *        at once (gnio_budget_set_limit()). Callable from any thread.
+ *
+ * @param server The server.
+ * @param limits The new limits; copied.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL or a `hold_bytes` or
+ *         `max_output_bytes` of zero.
+ */
+GNIO_API GNIO_Result gnio_server_set_limits(GNIO_Server * server,
+    const GNIO_Limits * limits);
+
+/**
+ * @brief Stop: close every listener, tell every connection (`on_stop`),
+ *        and once @p drain_ms has passed end each one still open
+ *        (::GNIO_END_STOPPED). Hand-offs not yet taken are closed. Each
+ *        loop is drained when it holds nothing more; when every loop is,
+ *        `on_stopped` is called and the server's own threads finish.
+ *        Callable from any thread; a second call does nothing.
+ *
+ * @param server The server.
+ * @param drain_ms How long open connections have to finish.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL.
+ */
+GNIO_API GNIO_Result gnio_server_stop(GNIO_Server * server, uint64_t drain_ms);
+
+/**
+ * @brief Destroy a server that holds nothing.
+ *
+ * @param server The server; NULL does nothing.
+ * @param out_outstanding Receives, when refused, how many things it still
+ *        holds: connections, hand-offs, listeners, attached loops and
+ *        threads not joined. May be NULL.
+ * @return ::GNIO_OK, freed; ::GNIO_ERR_REFUSED while it holds anything
+ *         (stop it, let its loops drain, detach them and join its threads).
+ */
+GNIO_API GNIO_Result gnio_server_destroy(GNIO_Server * server,
+    size_t * out_outstanding);
+
+/**
+ * @brief Read the server's counts.
+ *
+ * @param server The server.
+ * @param out Receives them.
+ * @return ::GNIO_OK, or ::GNIO_ERR_INVALID for NULL.
+ */
+GNIO_API GNIO_Result gnio_server_stats(GNIO_Server * server,
+    GNIO_ServerStats * out);
+
+/**
+ * @brief The budget everything the server holds is allocated from.
+ *
+ * @param server The server.
+ * @return The budget, or NULL for NULL.
+ */
+GNIO_API GNIO_Budget * gnio_server_budget(GNIO_Server * server);
+
+/**
+ * @brief Who a connection a listener made is with.
+ *
+ * A connection a listener made belongs to the server: gnio_conn_destroy() on
+ * it closes it (::GNIO_END_LOCAL, after which `on_end` is called), and the
+ * server frees it once its socket is released.
+ *
+ * @param conn The connection.
+ * @return Its information, or NULL for a connection no listener made.
+ */
+GNIO_API const GNIO_ConnInfo * gnio_conn_info(const GNIO_Conn * conn);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // GHOTI_IO_GNIO_SERVER_H

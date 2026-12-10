@@ -33,6 +33,9 @@
 #include <ghoti.io/net/macros.h>
 
 #include <ghoti.io/net/conn.h>
+
+#include "conn_internal.h"
+
 #include <string.h>
 
 /*
@@ -104,6 +107,11 @@ struct GNIO_Conn {
 
   unsigned depth;    // calls into this connection in progress
   bool destroy_pending;
+
+  // Set by the driver that owns the connection (a listener's): told when
+  // the next wakeup may have moved, and gnio_conn_destroy() is a close.
+  GNIO_ConnDriver driver;
+  bool driven;
 };
 
 const char * gnio_end_reason_string(GNIO_EndReason reason) {
@@ -136,6 +144,8 @@ const char * gnio_end_reason_string(GNIO_EndReason reason) {
     return "staged close timed out";
   case GNIO_END_LINGER_LIMIT:
     return "staged close limit exceeded";
+  case GNIO_END_STOPPED:
+    return "server stopped";
   case GNIO_END_COUNT:
     break;
   }
@@ -320,7 +330,7 @@ static void end_conn(GNIO_Conn * c, GNIO_EndReason reason) {
   // 3.6.1).
   bool orderly = c->write_shut && c->out_len == 0 && c->held == 0
       && reason != GNIO_END_RESET && reason != GNIO_END_IO
-      && reason != GNIO_END_LINGER_LIMIT;
+      && reason != GNIO_END_LINGER_LIMIT && reason != GNIO_END_STOPPED;
   c->ended = true;
   c->reason = reason;
   c->held = 0;
@@ -588,6 +598,14 @@ static void free_conn(GNIO_Conn * c) {
   alloc->free_fn(alloc->ctx, c);
 }
 
+/* The next wakeup may have moved: a driver that keeps a timer for it
+ * re-reads it. */
+static void notify_driver(GNIO_Conn * c) {
+  if (c->driven && c->driver.wakeup_changed) {
+    c->driver.wakeup_changed(c->driver.ctx);
+  }
+}
+
 static void enter(GNIO_Conn * c) {
   if (c->depth == 0) {
     c->fired = 0;
@@ -611,6 +629,9 @@ static bool leave(GNIO_Conn * c) {
   if (c->depth == 0 && c->destroy_pending) {
     free_conn(c);
     return true;
+  }
+  if (c->depth == 0) {
+    notify_driver(c);
   }
   return false;
 }
@@ -656,6 +677,16 @@ GNIO_Result gnio_conn_create(const GNIO_Allocator * allocator,
 
 void gnio_conn_destroy(GNIO_Conn * c) {
   if (!c) {
+    return;
+  }
+  if (c->driven) {
+    // The driver frees it once its transport is released; for the protocol
+    // this is a close.
+    if (!c->ended) {
+      enter(c);
+      end_conn(c, GNIO_END_LOCAL);
+      leave(c);
+    }
     return;
   }
   c->destroy_pending = true;
@@ -782,6 +813,9 @@ GNIO_Result gnio_conn_pause_read(GNIO_Conn * c) {
   }
   c->paused = true;
   sync_trackers(c);
+  if (c->depth == 0) {
+    notify_driver(c);
+  }
   return GNIO_OK;
 }
 
@@ -808,6 +842,9 @@ GNIO_Result gnio_conn_set_deadline(GNIO_Conn * c, uint64_t at_ms) {
     return GNIO_ERR_INVALID;
   }
   c->deadline = at_ms;
+  if (c->depth == 0) {
+    notify_driver(c);
+  }
   return GNIO_OK;
 }
 
@@ -833,6 +870,9 @@ static GNIO_Result set_progress(GNIO_Conn * c, Tracker * t,
   t->armed = true;
   t->grace_until = sat_add(now, rule->grace_ms);
   sync_trackers(c);
+  if (c->depth == 0) {
+    notify_driver(c);
+  }
   return GNIO_OK;
 }
 
@@ -906,4 +946,27 @@ bool gnio_conn_is_paused(const GNIO_Conn * c) {
 
 GNIO_EndReason gnio_conn_end_reason(const GNIO_Conn * c) {
   return c ? c->reason : GNIO_END_OPEN;
+}
+
+void gnio_conn_set_driver(GNIO_Conn * c, const GNIO_ConnDriver * driver) {
+  c->driver = *driver;
+  c->driven = true;
+}
+
+const GNIO_ConnDriver * gnio_conn_driver(const GNIO_Conn * c) {
+  return c && c->driven ? &c->driver : NULL;
+}
+
+void gnio_conn_set_handler(GNIO_Conn * c, const GNIO_ConnHandler * handler,
+    void * ctx) {
+  c->h = *handler;
+  c->ctx = ctx;
+}
+
+void gnio_conn_release(GNIO_Conn * c) {
+  if (!c) {
+    return;
+  }
+  c->driven = false;
+  gnio_conn_destroy(c);
 }
