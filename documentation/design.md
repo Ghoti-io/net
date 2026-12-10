@@ -1,9 +1,10 @@
 # Net: design
 
-**Status:** in progress. Streams, memory, deadlines, the test seam and the
+**Status:** in progress. Streams, memory, deadlines, the test seam, the
 server (listening, the hand-off to event loops, the caps, the PROXY protocol,
-stop and destroy) are built; *What exists* lists them. Everything else here
-(TLS wrapping, dialing, fibers) is design, built in later stages.
+stop and destroy) and TLS in the server role are built; *What exists* lists
+them. Everything else here (dialing, with TLS in the client role, and fibers)
+is design, built in later stages.
 
 ## Purpose
 
@@ -87,15 +88,18 @@ datagram endpoints are planned for when the first client library needs them.
 
 ## Dependencies
 
-It depends on `cutil` today, for the allocator, the event loop, sockets,
-threads and the monotonic clock. A library is declared as a
-dependency only once code here calls into it, so each of these is added by the
-commit that first does:
+It depends on:
 
-- `tls`, for TLS wrapping, implicit and mid-stream.
+- `cutil`, for the allocator, the event loop, sockets, threads and the
+  monotonic clock;
+- `tls`, for TLS wrapping, from the first byte and mid-stream;
+- `security`, for wiping ticket keys dropped from the keyring (`gsec_wipe`).
 
-`certificate` is not among them: nothing here calls one of its functions;
-certificates reach `net` only inside `tls`.
+A library is declared as a dependency only once code here calls into it.
+`certificate` is not among them: nothing here calls one of its functions. Its
+types reach a caller through `tls`'s interface (a `GTLS_Identity` holds a
+`GCERT_Key`), so a program that loads keys or builds a trust store uses it
+through `tls`.
 
 `make check-edges` enforces the declared list: an `#include` of another
 Ghoti.io library, or a `NEEDED` entry for one, that is not declared fails the
@@ -137,12 +141,18 @@ on top of them. This list grows as the rest is built.
   transport, stop and destroy (see *Listening*).
 - Inherited listening sockets, `gnio_inherited_from_environment` (see
   *Listening*).
+- TLS in the server role (see *TLS*): from the first byte, on a connection or
+  a listener, and mid-stream; the handshake deadline and the per-loop count;
+  suspension for revocation evidence and the fetcher interface, with a
+  scripted fetcher for tests; strict server names, ALPN from the protocol and
+  the NIST preset; endpoints whose contexts are swapped and counted,
+  borrowed objects held by refs, and ticket-key rotation.
 - Unit tests of all of the above. The connection's mechanisms are tested
   through the scripted transport with a protocol that records each callback,
   so that a test can assert the exact order of events; the toy line protocol
   then runs whole sessions over the same mechanisms, the way a real protocol
-  drives them. The fuzz harnesses `fuzz_net_stream` and `fuzz_net_proxy`
-  (see *Fuzzing*); the gates
+  drives them. The fuzz harnesses `fuzz_net_stream`, `fuzz_net_proxy` and
+  `fuzz_net_tls` (see *Fuzzing*); the gates
   `make test` runs, among them `check-defects` (see *Plants*) and
   `fuzz-replay`; and `tools/specs/fetch.sh`, which downloads the texts cited
   here and checks them against their pins (see *Sources*).
@@ -868,8 +878,10 @@ connection; one closed with nothing in flight frees itself from a timer of
 its own. `gnio_conn_info` reports who a connection is with.
 
 **TLS handshakes in progress** are counted per loop, against
-`max_handshakes_per_loop`; the TLS wrapping asks before it starts one, and a
-handshake over the cap is refused there.
+`max_handshakes_per_loop`; a connection asks before it starts one, and a
+handshake over the cap is refused there (see *TLS*). A stop ends a connection
+still in its handshake at once (`GNIO_END_STOPPED`): its protocol has not
+opened, so there is nothing for it to finish.
 
 **Stop.** `gnio_server_stop(drain_ms)`, from any thread, sets the server
 stopping and posts its work to every loop. On each loop it closes the
@@ -906,6 +918,262 @@ destroying anything, so a caller can wait for it to reach zero. A loop is detach
 runs on it; destroying a cutil loop cancels everything on it, which closes
 its connections and its hand-offs and returns their caps, after which it can
 be detached.
+
+## TLS
+
+A connection runs TLS through `tls`, in the server role: the record layer
+and the handshake are `tls`'s, and this library moves bytes between it, the
+transport and the protocol, keeps the handshake's time and count, and owns
+the contexts. The client role arrives with dialing; until then
+`GNIO_TlsEndpointConfig.role` other than the server is
+`GNIO_ERR_UNSUPPORTED`. The headers are `tls.h` (settings, endpoints, refs,
+the fetcher interface) and `conn.h` (starting TLS, resuming, the
+accessors).
+
+**Starting it.** `gnio_conn_start_tls(conn, endpoint, start)` takes a
+reference to the endpoint's current context and starts a `tls` connection
+under it.
+
+- *From the first byte*: on a connection not yet started. The handshake runs
+  first and `on_open` comes when it completes. A connection whose handshake
+  fails or runs out of time ends with `on_end` alone: the protocol was never
+  opened. A listener with `GNIO_ListenerConfig.tls` set does this for every
+  connection it accepts, with the handshake's time running from the accept.
+- *As an upgrade*: on a started connection, from the protocol's upgrade
+  command. Plaintext the protocol queued before the call goes out first, as
+  it is; every byte after it is TLS. `on_tls_ready` reports the end of the
+  handshake. The protocol may close or destroy the connection inside it; the
+  call that ran it then returns `GNIO_ERR_CANCELLED` only when the
+  connection was destroyed.
+- A second start on a connection already in TLS is `GNIO_ERR_INVALID`.
+
+**Plaintext never crosses the upgrade** (RFC 3207, section 4.2: bytes
+received before the TLS negotiation completes must be discarded, since an
+attacker could have injected them). The bytes of the delivery past the
+command (`GNIO_TlsStart.trailing`), or bytes held while the protocol had
+paused reading, make the upgrade `GNIO_ERR_REFUSED`, and the connection ends
+at once, abortively, with `GNIO_END_TLS_INJECTED`. No byte read before the
+upgrade is ever given to `tls`, and none is delivered after it.
+
+**Until the handshake completes** nothing is delivered, and
+`gnio_conn_write` is `GNIO_ERR_INVALID`. The transport is read and fed to
+`tls` whatever the protocol's pause, so that a protocol paused before its
+greeting cannot stall its own handshake; when `tls` takes fewer bytes than
+offered, the rest is kept and the transport is not read again until `tls`
+takes more. After the handshake the protocol's pause applies again: nothing
+more is read out of `tls`, and feeding stops once `tls` holds its own
+application-data bound.
+
+**The output bound under TLS.** A write is admitted when what is buffered -
+plaintext not yet sealed and ciphertext `tls` holds, together - plus the
+write fits in `max_output_bytes`, and is refused whole otherwise, as on a
+plain connection. `gnio_conn_output_buffered` reports that same sum, which
+can pass the bound by what sealing adds: at most 256 bytes of expansion and
+a 5-byte header per record of up to 2^14 bytes (RFC 8446, section 5.2), and
+`tls`'s own messages (the handshake flight, session tickets). That overage is
+`tls`'s, bounded by its limits; the bound on what a protocol may queue is
+exact.
+
+**The end of the peer's stream.** On transport EOF every plaintext byte
+`tls` holds is read out and delivered first (counted as held, with
+`on_hangup`, while the protocol is paused); only then is `tls` told the
+stream ended. A `close_notify` received becomes `on_read_eof`. A stream that
+ended without one ends the connection with `GNIO_END_TLS_TRUNCATED`, never
+`on_read_eof`: RFC 8446, section 6.1, has an end of data indicated only by
+`close_notify`, so a truncated stream must not reach the protocol as a
+complete one. The protocol has every byte by then, so it loses nothing it
+could use.
+
+**`close_notify`.** `gnio_conn_shutdown_write` and `gnio_conn_close_staged`
+send it after every plaintext byte the protocol queued has been sealed, and
+before the FIN. Should `tls` have no room for it (`GTLS_ERR_LIMIT`), it is
+asked for again once the transport has taken output, never dropped; `tls`
+keeps room for one after any application data, so this does not happen
+today, and the retry is there because `tls`'s interface allows it. An
+abortive end (`gnio_conn_close`, a reset, a deadline) sends no alert.
+
+**Failure.** A handshake or record failure ends the connection with
+`GNIO_END_TLS_FAILED`, after the alert `tls` queued goes out if the transport
+takes it now (nothing waits on a peer that does not read); plaintext not yet
+sealed is dropped. `gnio_conn_tls_failure` and `gnio_conn_tls_alert` say
+why. `tls` running out of memory is the connection's want of memory, and ends
+it with `GNIO_END_OOM`.
+
+**The accessors** - `gnio_conn_is_tls`, `gnio_conn_tls_alpn`,
+`_server_name`, `_version`, `_suite`, `_identity`, `_peer_chain`,
+`_revocation`, `_failure` and `_alert` - pass through to `tls`'s own. A
+plaintext connection answers `GNIO_ERR_INVALID` (or 0); what they return is
+valid until `on_end` returns.
+
+**A suspended handshake.** `tls` can pause a handshake to wait for
+revocation evidence (a server checking a client certificate with
+`revocation_fetch` on). While it waits:
+
+- received bytes are still fed; `tls` holds them, bounded by its limits;
+- nothing `tls` forbids while suspended is called: neither its end of
+  stream nor its close. A peer EOF ends the connection with
+  `GNIO_END_CLOSED` instead, and a protocol's shutdown or staged close is
+  deferred to the resume;
+- the fetcher (`GNIO_TlsFetcher`) is told: its `start` gets the connection
+  and the `tls` connection, and it answers through `tls`
+  (`gtls_conn_revocation_answer` or `_unavailable`) on the connection's loop
+  thread, then calls `gnio_conn_tls_resume`, which resumes `tls` with the
+  clock's Unix second. A resume with nothing suspended is
+  `GNIO_ERR_INVALID`;
+- a connection that ends while suspended calls the fetcher's `cancel`
+  exactly once, on the loop thread, before `on_end`; after it returns the
+  fetcher never touches either object again. What `start` was given is
+  valid until `cancel` or the resume.
+
+An answer `tls` cannot take for want of memory leaves the want open; the
+fetcher's contract is then to call `_unavailable`, so a want never hangs. A
+fetcher that does not is caught by the handshake deadline. Settings that turn
+`revocation_fetch` on without a fetcher are refused. The HTTP fetcher is not
+here: it belongs to the HTTP library, which can make the request. The scripted
+fetcher in `script.h` answers, reports the evidence unavailable, or never
+answers, for tests.
+
+**Server names** (RFC 6066, section 3; RFC 9325, section 3.7).
+`GNIO_TlsSettings.strict_server_name` is `GNIO_SNI_STRICT_AUTO` by default,
+or `_ON` or `_OFF`. Strict, a client asking for a name no identity carries is
+refused with a fatal `unrecognized_name` alert, as RFC 9325 asks of a server
+(it updates RFC 6066, which allowed going on), so that a connection meant for
+one virtual server is never answered by another. AUTO means on when at least
+one identity has a name and off otherwise, resolved when a context is built
+(`gnio_tls_strict_in_effect`): a server with one certificate and no names
+then serves every client, rather than refusing them all. ON with no named
+identity is refused when the endpoint is made; give the identity its names,
+or use AUTO or OFF. `serve_absent_name` (true by default) serves a client
+that sends no name with the default identity, as a client reaching the
+server by its address does; false refuses it (`missing_extension` under TLS
+1.3, `handshake_failure` under TLS 1.2, which has no such alert). These are
+the listener's decisions, so a `GTLS_ContextConfig` that sets `tls`'s own
+`strict_server_name` or `require_server_name` is refused.
+
+**ALPN** (RFC 7301, section 3.2; RFC 9325, section 3.8). The protocol's
+list comes through `GNIO_TlsSettings.alpn`; a server selects the first of its
+own protocols the client offered and refuses a client that offers none of
+them (`no_application_protocol`). A `GTLS_ContextConfig` that sets `alpn`
+itself is refused, since the choice is the protocol's.
+
+**The NIST preset.** `gnio_tls_nist_preset` sets a configuration's suites
+and groups to NIST SP 800-52 Rev. 2's and changes nothing else: for TLS 1.3,
+`TLS_AES_128_GCM_SHA256` and `TLS_AES_256_GCM_SHA384` (section 3.3.1.2); for
+TLS 1.2, the four ECDHE suites with AES-GCM (section 3.3.1.1), set only when
+the configuration enables TLS 1.2, because `tls` refuses a TLS 1.2 list on a
+context without it; groups P-256 and P-384 (section 3.4.2.2). No
+ChaCha20-Poly1305 and no X25519, which the guideline does not list. The lists
+are static, so nothing is allocated.
+
+**The handshake deadline** is `GNIO_Timeouts.handshake_ms`, 10 s by default
+(see *Limits and timeouts*), from `GNIO_TlsStart.start_ms`: the accept, for
+a listener's connection, and the call otherwise. It runs until the handshake
+completes, a suspension included, since an attacker could otherwise hold a
+handshake open by never letting a fetch finish. When it fires, the
+connection ends with `GNIO_END_HANDSHAKE_DEADLINE`: queued TLS output is
+discarded and no alert is sent, as there is no reliable record to send it in,
+and the close is orderly, because nothing the peer could take for complete
+data was cut short. It is a timer of the connection's own, folded into
+`gnio_conn_next_wakeup` and independent of the protocol's deadline. One armed
+for a time already past fires at the next call, never inside the call that
+armed it, so a loop driving the connection always gets control back.
+
+**The per-loop count.** A handshake is counted against
+`GNIO_Limits.max_handshakes_per_loop` (256) on its loop, through
+`GNIO_TlsStart.counter` (the loop's own, for a listener's connection).
+A handshake past the count is never started: the connection ends at once
+with `GNIO_END_LIMIT`, abortively, and the server counts it in
+`GNIO_ServerStats.refused_handshakes`. The count is returned on every path a
+handshake can end: completed, failed, out of time, the peer's close, a reset,
+the protocol's close, a stop, and memory running out. It is taken only once
+nothing else refuses the start, so a refused upgrade never holds one. A
+lowered limit applies to handshakes not yet started.
+
+**Endpoints.** `GNIO_TlsEndpoint` holds the current context, the settings it
+was built from, the server's stores and the ticket keyring. Each connection
+takes a reference to the context current at its start and releases it at its
+end. `gnio_tls_endpoint_swap` builds a new context from new settings and makes
+it current for new connections; the old one is freed when its last connection
+ends, never before. `gnio_tls_endpoint_destroy` is refused
+(`GNIO_ERR_REFUSED`, with the count of what is outstanding) while any context
+it built is held, and while a listener serves it. Contexts and `tls`
+connections are allocated with the endpoint's allocator; given the server's
+budget allocator (`gnio_budget_allocator(gnio_server_budget(server))`), TLS
+state is counted with everything else the server holds.
+
+A listener holds its endpoint while it can accept, and each connection it
+accepts holds it from the accept, before it has a context. The listener lets
+go when it closes, so the endpoint of a server that has stopped can be
+destroyed before the server is - which an endpoint allocated from the
+server's budget must be, since the server's destroy is refused while its
+budget holds anything. The order is: stop, join (or detach the loops),
+destroy the endpoint, destroy the server.
+
+**Borrowed objects.** What a configuration borrows - the trust store, the
+locally trusted responders, the status store, the revocation store, and the
+user data of its callbacks - is wrapped in a `GNIO_TlsRef` with a release
+callback. Each context built holds a reference to each ref it uses. The
+callback runs exactly once, at the last release, on the thread that made it:
+the thread the last connection holding the context ended on, which can be a
+loop thread; it must not call into the endpoint. Releasing the owner's
+reference twice is `GNIO_ERR_INVALID` and changes nothing.
+
+**The server's stores** are given to the endpoint once, as refs, and passed
+into every context it builds, so that no swap can lose or replace one. The
+status store goes into every context. The revocation store goes into those
+that check a client's certificate (`client_auth` or `post_handshake_auth`
+set): it is evidence only for that check, and `tls` refuses revocation
+settings on a server that checks no client. Settings for a swap that name a
+store of their own are refused. The trust store and the responders belong to
+the settings, and may change at a swap. A configuration that sets a trust
+store, responders or a store itself, rather than through a ref, is refused,
+since the endpoint could not then hold it.
+
+**Ticket keys** (RFC 9325, section 3.4: ticket keys changed regularly, and
+old ones destroyed at the end of their validity).
+`gnio_tls_endpoint_rotate_ticket_key(endpoint, key, now_unix)` builds a
+new keyring and swaps a context in with it, leaving the rest of the settings
+as they are. The new keyring is the new key, and every old key with
+`not_after > now_unix`, its `not_after` cut to `min(not_after, s +
+ticket_lifetime)`, where `s` is the second the new key starts sealing,
+`max(key->not_before, now_unix)`. `tls` seals with the newest valid key and
+opens with every unexpired one, and refuses a ticket whose age has reached its
+lifetime; so a ticket sealed under an old key just before `s` opens for its
+whole lifetime, and no longer, and the cut needs no second added. Keys
+dropped are wiped (`gsec_wipe`), here; `tls` wipes its own copy when a
+context is freed. A keyring past `GTLS_TICKET_KEYS_MAX` (8) is refused
+(`GNIO_ERR_LIMIT`) and nothing changes; a key whose name is already in it is
+`GNIO_ERR_INVALID`, since `tls` picks the key to open a ticket by its name. Until a key is given, no tickets are sealed: the key material is the
+caller's to make and keep.
+
+**Defaults, and why:**
+
+| Setting | Default | Why |
+| --- | --- | --- |
+| `strict_server_name` | `GNIO_SNI_STRICT_AUTO` | RFC 9325, section 3.7, asks a server to refuse a name it does not recognize; AUTO does that whenever names exist to recognize, and serves everyone when none do, so the simplest server still starts |
+| `serve_absent_name` | true | A client that reaches the server by its address sends no name; refusing it is a choice a deployment makes, not a safe default |
+| `handshake_ms` | 10 s | See *Limits and timeouts* |
+| `max_handshakes_per_loop` | 256 | See *Limits and timeouts* |
+| the ticket keyring | empty | No tickets until a key is given: key material is the caller's |
+| the NIST preset | not applied | It drops ChaCha20-Poly1305 and X25519, which a client without AES hardware or with X25519 alone wants; it is for deployments held to the guideline |
+
+**Decisions this library took where its sources left a choice:**
+
+- `tls` running out of memory ends the connection with `GNIO_END_OOM`, the
+  reason every other want of memory gives, not `GNIO_END_TLS_FAILED`.
+- The output bound admits writes against plaintext and ciphertext together,
+  and the overage sealing adds is reported, not hidden (see above).
+- `on_tls_ready` returns `GNIO_ERR_CANCELLED` to its caller only when the
+  connection was destroyed inside it; a close inside it is an ordinary end.
+- The revocation store goes only into contexts that check a client, since
+  `tls` refuses it elsewhere.
+- The NIST preset sets the TLS 1.2 list only when TLS 1.2 is enabled, since
+  `tls` refuses it otherwise.
+- The ticket cut is `s + ticket_lifetime`, because `tls` already refuses a
+  ticket whose age equals its lifetime.
+- A connection accepted for an endpoint holds it from the accept, and a
+  listener only until it closes, so that the endpoint can be destroyed before
+  the server whose budget it was allocated from.
 
 ## The test seam
 
@@ -955,14 +1223,27 @@ scripted-peer tests on it, against its real engine, without sockets and
 without real time. That is why it is installed and why its behavior is
 specified here rather than left to the tests that use it.
 
+**TLS under the seam.** The scripted transport gains nothing for TLS. The
+peer in the TLS tests is `tls` itself in the client role, whose output the
+test sends as the scripted peer's bytes and whose input is what the peer
+received, so a test can cut records anywhere, hold the peer's reads, and step
+both sides one call at a time. `tls`'s want of memory is reached through the
+endpoint's allocator: a test allocator fails the next allocation on request,
+at the start of a connection, in each round of a handshake, in sealing a
+write and in a revocation answer. The scripted fetcher (`script.h`,
+`gnio_script_fetcher_*`) answers a revocation want with evidence the test
+gives, reports it unavailable, or never answers, after a delay on the
+script's clock, and counts its starts, cancels, answers and resumes.
+
 **The toy line protocol** (`tests/toy_line.h`) is this library's own test
 subject: a few commands, replies shaped like SMTP's (RFC 5321, section 4.2) so
-that an SMTP-speaking client can drive it once TLS wrapping exists, a line
-limit enforced by ending the connection rather than truncating, and
-backpressure both ways (a reply the output bound refuses pauses reading until
-`on_drain`). Its `STARTTLS` answers 454 until TLS wrapping exists; it is
-reserved for exercising the mid-stream upgrade, including the refusal of
-plaintext sent after the command (RFC 3207, section 4.2). The tests run whole
+that an SMTP-speaking client can drive it, a line limit enforced by ending
+the connection rather than truncating, and backpressure both ways (a reply
+the output bound refuses pauses reading until `on_drain`). With TLS
+configured, `EHLO` answers `250-toy` and `250 STARTTLS`, and `STARTTLS`
+answers `220 ready` in the clear and then upgrades, so it exercises the
+mid-stream upgrade, including the refusal of plaintext sent after the command
+(RFC 3207, section 4.2); without, `STARTTLS` answers 454. The tests run whole
 sessions through it under every cut size and every two-way split of the input,
 and require the same replies each time.
 
@@ -1051,6 +1332,42 @@ printed as `fuzz_net_proxy: invariant: <name>`:
 Its corpus, `tests/fuzz/corpus/net_proxy/`, comes from the same script:
 headers a real sender wrote, each form of each version, and the malformed
 input each invariant is about.
+
+`tests/fuzz/fuzz_net_tls.cpp` runs a connection serving TLS from the start
+against `tls` in the client role, over the scripted transport. Its first byte
+chooses whether the handshake is suspended for revocation evidence and how
+the scripted fetcher answers (evidence, unavailable, or never), the output
+bound (256 bytes to 64 KiB), whether the protocol pauses before the handshake,
+whether the peer reads only when told, and a 1-second handshake deadline. The
+rest are actions: the client's next flight in chosen cuts, raw bytes, time
+passing, the peer reading, its FIN and its reset, the protocol pausing,
+resuming, writing, shutting its side, closing, and destroying the connection
+from its next callback, the client's close_notify and writes, the fetcher
+finishing, and one byte of the client's next output flipped. Its invariants
+are measured from outside the connection - its callbacks, the scripted peer,
+the handshake counter, the endpoint's refusal to be destroyed, and a count of
+the calls `tls` forbids while suspended - and a broken one is printed as
+`fuzz_net_tls: invariant: <name>`:
+
+- **plaintext before the handshake**: nothing is delivered before `on_open`;
+- **end once**: `on_end` comes at most once, and nothing after it;
+- **handshake count**: the count never passes 1, and is 0 once the
+  connection has ended;
+- **context released**: once the connection is gone, the endpoint can be
+  destroyed with nothing outstanding;
+- **forbidden call while suspended**: neither `tls`'s end of stream nor its
+  close is called on a suspended handshake;
+- **output bound**: a write is admitted only when it fits beside what is
+  buffered, and once the handshake is done the buffered count passes the
+  bound by no more than the record framing of a bound's worth of records.
+
+Its corpus, `tests/fuzz/corpus/net_tls/`, holds a seed for each path: a
+handshake and echo, records in cuts, each fetch outcome and each end of a
+fetch that never answers (the deadline, a reset, a close, a destroy), a
+paused protocol meeting a truncated stream and a close_notify, the output
+bound at small and large sizes and with ciphertext still held, garbage, a flipped byte, a destroy from a
+callback, and a close, a shutdown, the deadline and an EOF during the
+handshake.
 
 ## Plants
 
@@ -1151,6 +1468,56 @@ rules out:
 | `loop-cutil-wrong-loop` | the cutil loop handed back is the first loop's, whichever was asked | `ServerLoops.TheCutilLoopOfARunThreadsLoopRunsWorkOnItsThread` |
 | `outstanding-counts-connections-only` | the outstanding count leaves out listeners and loops | `ServerDestroy.OutstandingIsTheCountDestroyRefusesWith` |
 | `proxy-unspec-family-discards` | an `UNSPEC` family's bytes that are not fields are discarded, so a family byte changed to `UNSPEC` hides the checksum that would refuse it | `ProxyV2.AChangedCommandFamilyOrLengthBitIsNeverTaken` |
+| `upgrade-carries-plaintext` | bytes after STARTTLS go on to the handshake | `TlsUpgrade.PlaintextAfterTheCommandIsRefusedAndTheConnectionEnds` |
+| `upgrade-ignores-held` | bytes held while paused do not refuse the upgrade | `TlsUpgrade.HeldBytesRefuseTheUpgrade` |
+| `upgrade-twice` | a second start on a connection in TLS is taken | `TlsUpgrade.SecondUpgradeIsRefused` |
+| `write-before-handshake` | plaintext is taken before the handshake completes | `TlsWrap.WriteBeforeTheHandshakeIsRefused` |
+| `no-close-notify` | the shutdown sends its FIN without a close_notify | `TlsWrap.ShutdownSendsCloseNotifyBeforeFin` |
+| `close-notify-before-the-data` | the close_notify is queued before every plaintext byte is sealed | `TlsWrap.CloseNotifyComesAfterAFullOutput` |
+| `eof-with-plaintext-unread` | `tls` is told of the peer's end before its plaintext is read out | `TlsWrap.PeerEofDeliversEveryPlaintextByteFirst` |
+| `truncation-as-eof` | a stream without a close_notify is reported as a clean end | `TlsWrap.TruncatedStreamEndsWithoutReadEof` |
+| `tls-stalled-by-backpressure` | the transport is read only while the protocol reads, the handshake too | `TlsWrap.HandshakeCompletesWhileTheProtocolIsPaused` |
+| `oom-ends-tls-failed` | `tls` running out of memory ends the connection as a TLS failure | `TlsHandshake.CountReturnsOnOom` |
+| `deadline-skips-suspension` | the handshake deadline waits while a fetch is open | `TlsHandshake.DeadlineCoversASuspension` |
+| `deadline-rearm-now-fires-inline` | a deadline already passed fires inside the call that armed it | `TlsHandshake.DeadlineArmedForNowFiresAtTheNextCall` |
+| `handshake-cap-not-enforced` | the per-loop count's refusal is not heeded | `TlsHandshake.PastTheLoopCapEndsAtOnce` |
+| `handshake-count-leak-on-completion`, `-failure`, `-deadline`, `-peer-close`, `-reset`, `-close`, `-oom` | the count is not given back on that path | `TlsHandshake.CountReturnsOn<Path>` |
+| `eof-while-suspended` | a peer EOF during a fetch tells `tls`, which forbids it then | `TlsSuspension.PeerEofEndsWithoutStreamEof` |
+| `feeding-stopped-while-suspended` | nothing is read while a fetch is open | `TlsSuspension.BytesKeepBeingFedWhileSuspended` |
+| `resume-unsuspended` | a resume with nothing suspended goes on to `tls`; its own refusal shadows this guard, so the plant removes both | `TlsSuspension.ResumeWithoutSuspensionIsRefused` |
+| `fetcher-cancel-twice` | the fetcher is told to cancel at the end and again at the destroy | `TlsSuspension.FetcherCancelRunsOnce` |
+| `oom-want-hangs` | the scripted fetcher leaves a want open after `tls` ran out of memory | `TlsSuspension.OomAnswerEndsByTheHandshakeDeadline` |
+| `alpn-by-hand-accepted` | ALPN set in the configuration is taken | `TlsSettings.AlpnSetByHandIsRefused` |
+| `sni-fields-by-hand-accepted` | `tls`'s own server-name fields set in the configuration are taken | `TlsSettings.TlsOwnSniFieldsAreRefused` |
+| `strict-unnamed-accepted` | strict ON with no named identity is taken | `TlsSettings.StrictWithNoNamedIdentityIsRefused` |
+| `auto-unnamed-turns-strict-on` | AUTO turns strict on with no named identity, refusing every name | `TlsSettings.AutoWithUnnamedIdentityServesEveryName` |
+| `strict-sni-default-off` | AUTO turns strict off when an identity has a name | `TlsSettings.StrictSniIsOnByDefault` |
+| `nist-with-chacha` | the preset lists ChaCha20-Poly1305 | `TlsSettings.NistPresetHasNoChaChaAndNoX25519` |
+| `nist-tls12-list-without-tls12` | the preset sets a TLS 1.2 list on a context without TLS 1.2 | `TlsSettings.NistPresetHasNoChaChaAndNoX25519` |
+| `fetch-without-fetcher` | settings that fetch with no fetcher are taken | `TlsSettings.FetchWithoutFetcherIsRefused` |
+| `trust-by-hand-accepted`, `responders-by-hand-accepted` | a trust store or responders set in the configuration, which the endpoint would not hold, are taken | `TlsSettings.BorrowedObjectsSetByHandAreRefused` |
+| `swap-replaces-store` | a store named by a swap's configuration is taken | `TlsEndpoint.SwapNamingAStoreIsRefused` |
+| `stores-lost-on-swap` | contexts after the first are built without the endpoint's stores | `TlsEndpoint.StoresAreTheSameAcrossSwaps` |
+| `revocation-store-in-every-context` | the revocation store goes into a context that checks no client | `TlsEndpoint.StoresAreTheSameAcrossSwaps` |
+| `old-context-freed-early` | a swap frees the old context under its connections | `TlsEndpoint.OldContextLivesUntilItsLastConnectionEnds` |
+| `destroy-ignores-references` | the endpoint is destroyed while a connection holds a context | `TlsEndpoint.DestroyIsRefusedWhileAConnectionHoldsAContext` |
+| `ref-released-twice` | a ref's release callback runs at every release, not the last | `TlsRef.ReleaseCallbackRunsOnceAtTheLastRelease` |
+| `ref-release-past-zero` | the owner can release its reference twice | `TlsRef.ReleasePastZeroIsRefused` |
+| `overlap-ticket-refused` | a rotation drops every old key | `TicketRotation.OldTicketOpensInsideTheOverlap` |
+| `expired-key-kept` | a rotation keeps keys past their `not_after` | `TicketRotation.ExpiredKeyIsDroppedAndWiped` |
+| `expired-key-not-wiped` | a dropped key's bytes stay in the endpoint | `TicketRotation.ExpiredKeyIsDroppedAndWiped` |
+| `rotation-past-max` | a ninth key pushes the oldest out instead of being refused | `TicketRotation.PastEightKeysIsRefusedAndChangesNothing` |
+| `refused-handshake-not-counted` | the per-loop count's refusal is not counted | `ServerCaps.TheHandshakeCountIsCappedPerLoop` |
+| `listener-endpoint-not-held` | a listener does not hold its endpoint, which can be destroyed under it | `ServerTls.AListenerServesTlsFromTheStart` |
+| `listener-holds-endpoint-past-close` | a closed listener keeps holding its endpoint, which then cannot go before the server | `ServerTls.AStoppedServersEndpointCanGoFirst` |
+| `link-not-holding-endpoint` | a connection does not hold the endpoint it was accepted for | `ServerTls.AStoppedServersEndpointCanGoFirst` |
+| `stop-tells-a-handshaking-protocol` | a stop asks a protocol that has not opened to finish | `ServerTls.AStopEndsAHandshakeAtOnce` |
+| `fuzz-tls-plaintext-early` | a read before the handshake is delivered as plaintext | `fuzz_net_tls`: plaintext before the handshake |
+| `fuzz-tls-end-twice` | the end of a TLS connection is reported twice | `fuzz_net_tls`: end once |
+| `fuzz-tls-count-leak` | the handshake count is never given back | `fuzz_net_tls`: handshake count |
+| `fuzz-tls-context-leak` | a connection's context reference is never released | `fuzz_net_tls`: context released |
+| `fuzz-tls-forbidden-call` | as `eof-while-suspended` | `fuzz_net_tls`: forbidden call while suspended |
+| `fuzz-tls-output-bound` | a write is admitted against the plaintext alone | `fuzz_net_tls`: output bound |
 
 ## Sources
 
@@ -1188,6 +1555,16 @@ the text it was written from:
   (`winsock-error-codes.html`): the same on Windows.
 - sd_listen_fds(3) (`sd_listen_fds.html`): the variables a service manager
   passes listening sockets in (see *Listening*).
+- RFC 8446, TLS 1.3, again: section 6.1, an end of data indicated only by
+  `close_notify` (see *TLS*).
+- RFC 9325, recommendations for TLS: section 3.4, ticket keys changed
+  regularly and old ones destroyed; section 3.7, a fatal `unrecognized_name`
+  for a name the server does not recognize; section 3.8, ALPN enforced.
+- RFC 6066, TLS extensions: section 3, `server_name` and `unrecognized_name`.
+- RFC 7301, ALPN: section 3.2, the server's selection and
+  `no_application_protocol`.
+- NIST SP 800-52 Rev. 2 (`sp800-52r2.pdf`): sections 3.3.1.1 and 3.3.1.2, the
+  suites, and 3.4.2.2, the groups, of the NIST preset.
 
 ## Conventions the code will follow
 

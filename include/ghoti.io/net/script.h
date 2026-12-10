@@ -327,6 +327,118 @@ GNIO_API bool gnio_script_closed(const GNIO_Script * script);
  */
 GNIO_API bool gnio_script_closed_abortively(const GNIO_Script * script);
 
+/**
+ * @name The scripted fetcher
+ *
+ * A ::GNIO_TlsFetcher for tests: what it does with a suspended handshake's
+ * wants is chosen when it is made, and it finishes the fetch as a script
+ * action, so that the time a fetch takes is the script's to say.
+ * @{
+ */
+
+/** @brief What the scripted fetcher does with each want. */
+typedef enum GNIO_ScriptFetchMode {
+  /**
+   * Hand in the answer set by gnio_script_fetcher_set_answer() for every
+   * want. An answer that fails with `GTLS_ERR_OOM` leaves the want open, as
+   * `tls` documents, so that want is then marked unavailable: a want is
+   * never left open, and the handshake always resumes.
+   */
+  GNIO_SCRIPT_FETCH_ANSWER = 0,
+  /** Mark every want unavailable: what a fetcher that timed out does. */
+  GNIO_SCRIPT_FETCH_UNAVAILABLE,
+  /** Never finish: the handshake stays suspended until something ends it. */
+  GNIO_SCRIPT_FETCH_NEVER,
+} GNIO_ScriptFetchMode;
+
+/** @brief A scripted fetcher. */
+typedef struct GNIO_ScriptFetcher GNIO_ScriptFetcher;
+
+/** The most suspended connections one scripted fetcher serves at a time. */
+#define GNIO_SCRIPT_FETCHER_MAX 16
+
+/**
+ * @brief Create a scripted fetcher.
+ *
+ * Each suspension it is told of is finished by actions appended to
+ * @p script when the fetch starts: "advance @p delay_ms" (when nonzero) and
+ * then a call that answers, marks unavailable, and resumes the connection
+ * with gnio_conn_tls_resume(). They run in the gnio_script_run() that
+ * suspended the handshake, after the actions already in the script. With a
+ * NULL @p script nothing is appended, and gnio_script_fetcher_finish() does
+ * the same when the test says.
+ *
+ * @param allocator Where it is allocated; NULL means gnio_allocator_default().
+ * @param script The script its actions go in, borrowed; NULL for none.
+ * @param mode What it does with each want.
+ * @param delay_ms How long a fetch takes, in the script's time.
+ * @param out Receives the fetcher.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for a NULL @p out or an unknown
+ *         @p mode; ::GNIO_ERR_OOM.
+ */
+GNIO_API GNIO_Result gnio_script_fetcher_create(
+    const GNIO_Allocator * allocator, GNIO_Script * script,
+    GNIO_ScriptFetchMode mode, uint64_t delay_ms, GNIO_ScriptFetcher ** out);
+
+/**
+ * @brief Free a scripted fetcher. Every connection it served must have
+ *        ended first.
+ *
+ * @param fetcher The fetcher, or NULL.
+ */
+GNIO_API void gnio_script_fetcher_destroy(GNIO_ScriptFetcher * fetcher);
+
+/**
+ * @brief The ::GNIO_TlsFetcher to put in ::GNIO_TlsSettings::fetcher.
+ *
+ * @param fetcher The fetcher.
+ * @return Valid until the fetcher is destroyed; NULL for a NULL @p fetcher.
+ */
+GNIO_API const GNIO_TlsFetcher * gnio_script_fetcher_fetcher(
+    GNIO_ScriptFetcher * fetcher);
+
+/**
+ * @brief Set the answer ::GNIO_SCRIPT_FETCH_ANSWER hands in.
+ *
+ * @param fetcher The fetcher.
+ * @param kind The evidence kind `tls` takes (an OCSP response or a CRL).
+ * @param der The bytes, copied.
+ * @param len Their length, at least 1.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID; ::GNIO_ERR_OOM.
+ */
+GNIO_API GNIO_Result gnio_script_fetcher_set_answer(
+    GNIO_ScriptFetcher * fetcher, unsigned kind, const void * der, size_t len);
+
+/**
+ * @brief Finish every fetch now: what the appended call does.
+ *
+ * @param fetcher The fetcher.
+ * @return How many connections were resumed.
+ */
+GNIO_API size_t gnio_script_fetcher_finish(GNIO_ScriptFetcher * fetcher);
+
+/** @brief The counts a test reads. */
+typedef struct GNIO_ScriptFetcherCounts {
+  size_t starts;      ///< Fetches started.
+  size_t cancels;     ///< Fetches cancelled.
+  size_t answers;     ///< Answers `tls` took.
+  size_t oom;         ///< Answers `tls` refused for want of memory.
+  size_t unavailable; ///< Wants marked unavailable.
+  size_t resumes;     ///< Connections resumed.
+  size_t pending;     ///< Fetches started and neither finished nor cancelled.
+} GNIO_ScriptFetcherCounts;
+
+/**
+ * @brief Read the fetcher's counts.
+ *
+ * @param fetcher The fetcher.
+ * @return Its counts; all zero for a NULL @p fetcher.
+ */
+GNIO_API GNIO_ScriptFetcherCounts gnio_script_fetcher_counts(
+    const GNIO_ScriptFetcher * fetcher);
+
+/** @} */
+
 #ifdef __cplusplus
 }
 #endif

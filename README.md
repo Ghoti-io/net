@@ -10,10 +10,11 @@ suite](https://github.com/Ghoti-io/suite).
 
 ## Status
 
-**In progress.** The first stage is being built: the limits, the memory
-budget, the clocks, connections with their streams, the scripted transport
-a protocol is tested on, and listening. TLS wrapping, dialing and fibers are
-not implemented yet. No interface is stable until the suite's first release.
+**In progress.** Built so far: the limits, the memory budget, the clocks,
+connections with their streams, the scripted transport a protocol is tested
+on, listening, and TLS in the server role. Dialing (with TLS in the client
+role) and fibers are not implemented yet. No interface is stable until the
+suite's first release.
 
 ## Scope
 
@@ -79,14 +80,13 @@ and no codec except `tls`, whose connections it wraps around a socket.
 
 ## Dependencies
 
-It depends on `cutil` today, for the allocator. A library is declared as a
-dependency only once code here calls into it, so each of these is added by the
-commit that first does:
-
-- `tls`, for TLS wrapping, implicit and mid-stream.
-
-`certificate` is not among them: nothing here calls one of its functions;
-certificates reach `net` only inside `tls`.
+It depends on [cutil](https://github.com/Ghoti-io/cutil), for the allocator,
+the event loop, sockets and threads; [tls](https://github.com/Ghoti-io/tls),
+for TLS wrapping; and [security](https://github.com/Ghoti-io/security), for
+wiping ticket keys. A library is declared as a dependency only once code here
+calls into it. `certificate` is not among them: nothing here calls one of its
+functions, and its types (keys, trust stores) reach a caller through `tls`'s
+interface.
 
 pkg-config is the only way the library finds another; a dependency it cannot
 find is a hard error naming the fix.
@@ -132,9 +132,24 @@ int main(void) {
   a deadline and read and write progress rules (`GNIO_Progress`) on the
   monotonic clock, with `gnio_conn_next_wakeup` and `gnio_conn_tick` for the
   driver.
+- `tls.h`: TLS under a connection. `GNIO_TlsSettings` (the `tls`
+  configuration, the protocol's ALPN list, strict server names - on by
+  default whenever an identity has a name - and whether a client that names
+  nothing is served); `GNIO_TlsEndpoint`, whose context is swapped for new
+  connections while old ones finish on theirs, with ticket-key rotation;
+  `GNIO_TlsRef`, a borrowed object released once at its last use;
+  `GNIO_TlsFetcher`, the interface a handshake suspended for revocation
+  evidence is answered through; and `gnio_tls_nist_preset`, NIST SP 800-52
+  Rev. 2's suites and groups. In `conn.h`, `gnio_conn_start_tls` starts TLS
+  from the first byte or as an upgrade, refusing plaintext read past the
+  upgrade command (RFC 3207, section 4.2); a stream that ends without
+  `close_notify` is reported as truncated, never as a clean end; the
+  handshake has its own deadline and per-loop count; and the
+  `gnio_conn_tls_*` accessors report what was negotiated.
 - `script.h`: `GNIO_Script`, the scripted transport: a peer that sends bytes
   in chosen cuts, reads output, lets virtual time pass, closes and resets, so
-  that a protocol is tested without sockets or real time.
+  that a protocol is tested without sockets or real time; and a scripted
+  revocation fetcher.
 - `proxy.h`: `gnio_proxy_parse`, the PROXY protocol header, versions 1 and
   2, read from the first bytes of a connection: bounded, checked field by
   field (the checksum included), and never guessed at.
@@ -144,8 +159,9 @@ int main(void) {
   total, per client (an IPv4-mapped address counted as its IPv4 address, IPv6
   per /64) and per forwarding proxy; a pause on accept errors that mean a
   resource ran out, 10 ms doubling to 1 s; PROXY listeners that take the
-  header from listed sources only and report the client it names; and a
-  stop that always finishes, with a drain time.
+  header from listed sources only and report the client it names; listeners
+  that serve TLS from the first byte; and a stop that always finishes, with
+  a drain time.
 - `inherit.h`: `gnio_inherited_from_environment`, the listening sockets a
   service manager passed (`LISTEN_FDS`, `LISTEN_FDNAMES`), taken only when
   `LISTEN_PID` (and, on Linux, `LISTEN_PIDFDID`) names this process.
@@ -171,9 +187,11 @@ the version namespace (`check-symbols`), strict-aliasing warnings are armed
 (`check-aliasing`), every compile rule records its flags (`check-stamps`), the
 library includes and links nothing but its declared dependencies
 (`check-edges`), the examples build, and the ASan+UBSan test programs build
-(`check-sanitizer-build`). `make test-asan` and `make test-valgrind` run the
-tests under the sanitizers and Valgrind, and `make fuzz` runs the fuzz
-harnesses (it needs clang). `make help` lists every target.
+(`check-sanitizer-build`), each fuzz harness replays its corpus
+(`fuzz-replay`), and each planted defect turns the tests red
+(`check-defects`). `make test-asan` and `make test-valgrind` run the tests
+under the sanitizers and Valgrind, and `make fuzz` runs the fuzz harnesses (it
+needs clang). `make help` lists every target.
 
 ## License
 

@@ -54,6 +54,7 @@
 #include <ghoti.io/net/allocator.h>
 #include <ghoti.io/net/clock.h>
 #include <ghoti.io/net/core.h>
+#include <ghoti.io/net/tls.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -165,6 +166,30 @@ typedef enum {
    * it was doing was cut short.
    */
   GNIO_END_STOPPED,
+  /**
+   * TLS failed: the peer's records or handshake were refused, or it sent a
+   * fatal alert. gnio_conn_tls_failure() and gnio_conn_tls_alert() say how;
+   * neither ever carries a secret. The alert queued for the peer was sent if
+   * the transport took it at once.
+   */
+  GNIO_END_TLS_FAILED,
+  /**
+   * The peer's stream ended without a close_notify, after every plaintext
+   * byte it carried had been delivered. Never reported as `on_read_eof`:
+   * the data may have been cut short (RFC 8446 section 6.1).
+   */
+  GNIO_END_TLS_TRUNCATED,
+  /**
+   * Plaintext had been read past a protocol's TLS upgrade command, and the
+   * upgrade was refused (RFC 3207 section 4.2); the connection was reset.
+   */
+  GNIO_END_TLS_INJECTED,
+  /**
+   * The TLS handshake did not complete within its deadline
+   * (`GNIO_Timeouts.handshake_ms`, a revocation suspension included). The
+   * connection was closed with a FIN and no alert.
+   */
+  GNIO_END_HANDSHAKE_DEADLINE,
   GNIO_END_COUNT     ///< Number of reasons; not itself one.
 } GNIO_EndReason;
 
@@ -229,7 +254,10 @@ typedef struct GNIO_Conn GNIO_Conn;
 typedef struct GNIO_ConnHandler {
   /**
    * The connection has started (gnio_conn_start()); the protocol may write
-   * its greeting. May be NULL.
+   * its greeting. On a connection started with TLS from the first byte
+   * (gnio_conn_start_tls()), this comes when the handshake completes; one
+   * whose handshake fails or runs out of time ends without it, and gets
+   * only `on_end`. May be NULL.
    */
   void (*on_open)(GNIO_Conn * conn, void * ctx);
   /**
@@ -266,7 +294,8 @@ typedef struct GNIO_ConnHandler {
    * The connection has ended, for @p reason; its buffers are released and
    * its transport closed. The last callback. Not called for a connection
    * that was never started: closing or destroying one only releases it.
-   * May be NULL.
+   * Called without `on_open` before it for a connection whose TLS handshake
+   * did not complete. May be NULL.
    */
   void (*on_end)(GNIO_Conn * conn, void * ctx, GNIO_EndReason reason);
   /**
@@ -285,6 +314,15 @@ typedef struct GNIO_ConnHandler {
    * does.
    */
   void (*on_stop)(GNIO_Conn * conn, void * ctx);
+  /**
+   * A TLS upgrade (gnio_conn_start_tls() on a started connection) completed
+   * its handshake: plaintext flows again, now over TLS. Runs on the loop
+   * thread; the protocol may close or destroy the connection inside it, and
+   * if it destroys it the call that ran it returns ::GNIO_ERR_CANCELLED, as
+   * for every callback. For TLS from the
+   * start, `on_open` is this event. May be NULL.
+   */
+  void (*on_tls_ready)(GNIO_Conn * conn, void * ctx);
 } GNIO_ConnHandler;
 
 /**
@@ -593,8 +631,17 @@ GNIO_API uint64_t gnio_conn_now_ms(const GNIO_Conn * conn);
 /**
  * @brief Bytes queued for the peer and not yet taken by the transport.
  *
+ * Over TLS, the plaintext queued and the ciphertext `tls` holds, together.
+ * gnio_conn_write() admits a write only when this plus its length fits in
+ * `max_output_bytes`, so over plaintext the count never passes the bound.
+ * Over TLS it can, by what `tls` adds on its own: the record framing of what
+ * was admitted (at most 256 bytes and a 5-byte header for each record of up
+ * to 16 KiB, RFC 8446 section 5.2), and its own messages (the handshake's,
+ * alerts, tickets, key updates), which `tls` bounds with its own
+ * `GTLS_Limits.max_output_bytes`.
+ *
  * @param conn The connection; NULL gives 0.
- * @return The count, never above `max_output_bytes`.
+ * @return The count.
  */
 GNIO_API size_t gnio_conn_output_buffered(const GNIO_Conn * conn);
 
@@ -635,6 +682,113 @@ GNIO_API bool gnio_conn_is_paused(const GNIO_Conn * conn);
  * @return The reason.
  */
 GNIO_API GNIO_EndReason gnio_conn_end_reason(const GNIO_Conn * conn);
+
+/**
+ * @brief Run the connection over TLS, from the start or as an upgrade.
+ *
+ * **From the start.** On a connection not yet started, this starts it with
+ * TLS under the protocol: the handshake runs first, and `on_open` is called
+ * when it completes, not before. Until then nothing is delivered, and
+ * gnio_conn_write() is ::GNIO_ERR_INVALID. A handshake that fails or runs
+ * out of time ends the connection with `on_end` alone: the protocol was
+ * never opened. On a listener that serves TLS the server calls this itself.
+ *
+ * **As an upgrade.** On a started connection, from the protocol's upgrade
+ * command (STARTTLS): plaintext the protocol queued before the call is sent
+ * first, as it is, and every byte after it is TLS. `on_tls_ready` reports
+ * the end of the handshake; until then nothing is delivered and writes are
+ * ::GNIO_ERR_INVALID. Plaintext already read past the command - the bytes
+ * of this delivery after it (@p start `trailing`), or bytes held while
+ * paused - cannot be trusted (RFC 3207 section 4.2): the upgrade is refused
+ * with ::GNIO_ERR_REFUSED and the connection ends at once, abortively, with
+ * ::GNIO_END_TLS_INJECTED. No byte read before the upgrade is ever given to
+ * TLS, and none is delivered after it.
+ *
+ * Either way, until the handshake completes the transport is read and TLS
+ * fed whatever the protocol's pause (`documentation/design.md`, *TLS*). The
+ * handshake must complete within its deadline, counted from @p start
+ * `start_ms` (::GNIO_END_HANDSHAKE_DEADLINE), and is counted against the
+ * loop's handshake cap; past the cap the connection ends at once with
+ * ::GNIO_END_LIMIT. Afterwards pause, resume, the output bound, deadlines,
+ * progress rules and the staged close keep their meaning over plaintext;
+ * the output bound counts plaintext queued and ciphertext not yet taken by
+ * the transport (gnio_conn_output_buffered()). gnio_conn_shutdown_write() and gnio_conn_close_staged()
+ * send a close_notify after the last plaintext byte and before the FIN; an
+ * abortive end sends no alert. The end of the peer's stream is reported as
+ * `on_read_eof` only after its close_notify: without one the connection
+ * ends with ::GNIO_END_TLS_TRUNCATED, after every plaintext byte has been
+ * delivered.
+ *
+ * The connection takes a reference to @p endpoint's current context and
+ * gives it back when it ends. The server role only.
+ *
+ * May call the protocol back.
+ *
+ * @param conn The connection.
+ * @param endpoint What TLS is served with.
+ * @param start How; NULL for all defaults.
+ * @return ::GNIO_OK; ::GNIO_ERR_REFUSED (an upgrade with plaintext past it;
+ *         the connection has ended); ::GNIO_ERR_LIMIT (past the handshake
+ *         cap; the connection has ended); ::GNIO_ERR_OOM (the connection
+ *         has ended); ::GNIO_ERR_INVALID (a NULL argument, an ended or
+ *         half-closed connection, one already over TLS, or a `host` given);
+ *         ::GNIO_ERR_CANCELLED.
+ */
+GNIO_API GNIO_Result gnio_conn_start_tls(GNIO_Conn * conn,
+    GNIO_TlsEndpoint * endpoint, const GNIO_TlsStart * start);
+
+/**
+ * @brief Resume a handshake suspended for revocation evidence, once the
+ *        fetcher has answered every want (`gtls_conn_revocation_answer()`)
+ *        or marked it unavailable.
+ *
+ * Calls `gtls_conn_revocation_resume()` with the clock's Unix second and goes
+ * on. On the connection's loop thread. May call the protocol back.
+ *
+ * @param conn The connection.
+ * @return ::GNIO_OK (the handshake went on, or failed and the connection
+ *         ended with ::GNIO_END_TLS_FAILED); ::GNIO_ERR_INVALID (no
+ *         suspension is open, or a want is still open: nothing changed);
+ *         ::GNIO_ERR_CANCELLED.
+ */
+GNIO_API GNIO_Result gnio_conn_tls_resume(GNIO_Conn * conn);
+
+/** @brief Whether gnio_conn_start_tls() took the connection. NULL gives
+ *         false. */
+GNIO_API bool gnio_conn_is_tls(const GNIO_Conn * conn);
+
+/*
+ * The accessors below pass through to the `gtls_conn_*` accessor of the same
+ * name, documented in `tls`'s headers. A connection that is not over TLS, or
+ * has ended and been reported, gives `GTLS_ERR_INVALID` (or 0). Pointers they
+ * return are valid until `on_end` returns.
+ */
+
+/** @brief The application protocol selected (`gtls_conn_alpn()`). */
+GNIO_API GTLS_Result gnio_conn_tls_alpn(const GNIO_Conn * conn,
+    const unsigned char ** protocol, size_t * len);
+/** @brief The name the client sent (`gtls_conn_server_name()`); readable
+ *         after a refusal for it, to log. */
+GNIO_API GTLS_Result gnio_conn_tls_server_name(const GNIO_Conn * conn,
+    const unsigned char ** name, size_t * len);
+/** @brief The protocol version (`gtls_conn_version()`); 0 for none. */
+GNIO_API uint16_t gnio_conn_tls_version(const GNIO_Conn * conn);
+/** @brief The cipher suite (`gtls_conn_suite()`); 0 for none. */
+GNIO_API uint16_t gnio_conn_tls_suite(const GNIO_Conn * conn);
+/** @brief The identity served (`gtls_conn_identity()`). */
+GNIO_API GTLS_Result gnio_conn_tls_identity(const GNIO_Conn * conn,
+    size_t * index);
+/** @brief The client's certificate chain (`gtls_conn_peer_chain()`). */
+GNIO_API GTLS_Result gnio_conn_tls_peer_chain(const GNIO_Conn * conn,
+    GTLS_PeerChain * out);
+/** @brief The revocation check's report (`gtls_conn_revocation()`). */
+GNIO_API GTLS_Result gnio_conn_tls_revocation(const GNIO_Conn * conn,
+    GTLS_RevocationReport * out);
+/** @brief Why TLS failed (`gtls_conn_failure()`). */
+GNIO_API GTLS_Result gnio_conn_tls_failure(const GNIO_Conn * conn);
+/** @brief The alert this end sent when it failed (`gtls_conn_alert()`); 0 for
+ *         none. */
+GNIO_API unsigned gnio_conn_tls_alert(const GNIO_Conn * conn);
 
 #ifdef __cplusplus
 }

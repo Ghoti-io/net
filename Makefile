@@ -11,14 +11,15 @@ PROJECT := net
 # error when it is not.  A library is listed only once this one uses a symbol
 # from it, so the list grows with the code: the commit that first calls into a
 # library adds it here, to EDGES_ALLOWED and to the suite manifest together.
-# Planned:
+#   security - gsec_wipe, for the endpoint's copy of the ticket keyring.
 #   tls - TLS wrapping, implicit and mid-stream.
-# certificate is not listed: nothing here calls one of its functions.
-DEPS := cutil
+# certificate is not listed: nothing here calls one of its functions (its
+# types reach net's headers only through tls's).
+DEPS := cutil security tls
 
 # The Ghoti libraries this one may include or link (check-edges): exactly DEPS,
 # so an edge is allowed only once the suite manifest declares it.
-EDGES_ALLOWED := cutil
+EDGES_ALLOWED := cutil|security|tls
 
 BUILD ?= release
 # BUILD as given, before the platform rewrite below prefixes it; a nested

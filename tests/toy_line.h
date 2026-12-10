@@ -58,6 +58,15 @@ struct ToyLine {
   GNIO_EndReason end_reason = GNIO_END_OPEN;
   size_t callbacks_after_end = 0;
 
+  // TLS: the endpoint STARTTLS upgrades under (EHLO advertises it when
+  // set), and the per-loop count the upgrade's handshake is under.
+  GNIO_TlsEndpoint * tls = nullptr;
+  GNIO_HandshakeCounter * counter = nullptr;
+  bool in_tls = false;
+  bool want_upgrade = false;
+  GNIO_Result upgrade_result = GNIO_OK;
+  size_t tls_ready_calls = 0;
+
   std::string line;
   std::deque<std::string> pending; // replies the output bound refused
   bool paused_for_output = false;
@@ -71,6 +80,7 @@ struct ToyLine {
     h.on_hangup = on_hangup;
     h.on_drain = on_drain;
     h.on_end = on_end;
+    h.on_tls_ready = on_tls_ready;
     return h;
   }
 
@@ -139,7 +149,12 @@ struct ToyLine {
     std::string verb = l.substr(0, l.find(' '));
     std::string arg = l.find(' ') == std::string::npos ? "" : l.substr(l.find(' ') + 1);
     if (verb == "EHLO") {
-      reply("250 toy");
+      if (tls && !in_tls) {
+        reply("250-toy");
+        reply("250 STARTTLS");
+      } else {
+        reply("250 toy");
+      }
     } else if (verb == "NOOP") {
       reply("250 ok");
     } else if (verb == "ECHO") {
@@ -152,7 +167,14 @@ struct ToyLine {
         reply("250 " + std::string(static_cast<size_t>(n), 'x'));
       }
     } else if (verb == "STARTTLS") {
-      reply("454 TLS not available");
+      if (!tls || in_tls) {
+        reply("454 TLS not available");
+      } else {
+        // The reply goes first, in the clear; the upgrade follows it as soon
+        // as the command's line has been taken (on_data).
+        reply("220 ready");
+        want_upgrade = pending.empty();
+      }
     } else if (verb == "QUIT") {
       quit = true;
       reply("221 bye");
@@ -186,6 +208,16 @@ struct ToyLine {
         if (gnio_conn_end_reason(t->conn) != GNIO_END_OPEN) {
           return;
         }
+        if (t->want_upgrade) {
+          // Whatever followed the command in this delivery came before the
+          // handshake, and is refused (RFC 3207 section 4.2).
+          t->want_upgrade = false;
+          GNIO_TlsStart st{};
+          st.trailing = len - i - 1;
+          st.counter = t->counter;
+          t->upgrade_result = gnio_conn_start_tls(t->conn, t->tls, &st);
+          return;
+        }
       } else if (t->line.size() >= t->max_line) {
         gnio_conn_close(t->conn, GNIO_END_LIMIT);
         return;
@@ -209,6 +241,13 @@ struct ToyLine {
     t->note_callback();
     t->hangups++;
     t->last_hangup_held = held;
+  }
+
+  static void on_tls_ready(GNIO_Conn *, void * ctx) {
+    ToyLine * t = self(ctx);
+    t->note_callback();
+    t->in_tls = true;
+    t->tls_ready_calls++;
   }
 
   static void on_drain(GNIO_Conn *, void * ctx) {

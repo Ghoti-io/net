@@ -38,6 +38,10 @@
 #   GHOTI_CHECK_JOBS      the nested makes' -j; `make check-defects` passes
 #                         the outer make's own -j, so that nesting never runs
 #                         more jobs than the caller asked for. Capped at 4.
+#   GHOTI_PLANT_ONLY      an extended regular expression: only the plants
+#                         whose names match it are run (the control always
+#                         is), and the run says that it was partial. For
+#                         working on a few plants; the gate runs them all.
 #   GHOTI_PLANT_TIMEOUT   seconds one run (the control, or one plant) may
 #                         take; default 900. A run that takes longer is a
 #                         failure of this gate, never a pass: a plant that
@@ -126,9 +130,15 @@ printf 'check-defects: control passes\n'
 # program is run: `make test` stops at the first executable that fails, so a
 # defect that breaks an earlier one as well would otherwise never reach the
 # test named for it.
+skipped=0
 plant() {
   name=$1 file=$2 exe=$3 expect=$4
   shift 4
+  if [ -n "${GHOTI_PLANT_ONLY:-}" ] \
+      && ! printf '%s\n' "$name" | grep -Eq -- "$GHOTI_PLANT_ONLY"; then
+    skipped=$((skipped + 1))
+    return
+  fi
   dir="$SCRATCH/$name"
   cp -a "$SCRATCH/control" "$dir"
   python3 - "$dir/$file" "$@" <<'PY'
@@ -222,8 +232,8 @@ plant free-not-counted src/memory/budget.c testBudget \
 # peer that does not read can make the connection hold without limit.
 plant write-past-output-bound src/conn/conn.c testConn \
   'Conn.AWritePastTheOutputBoundIsRefusedWhole' \
-  '  if (len > c->out_max - c->out_len) {' \
-  '  if (len > c->out_max) {'
+  '  if (buffered > c->out_max || len > c->out_max - buffered) {' \
+  '  if ((void)buffered, len > c->out_max) {'
 
 # Closing the sending side stops reading too: nothing more is read once the
 # protocol has asked for the half-close, so what the peer sends afterwards is
@@ -407,8 +417,8 @@ plant cap-table-unbalanced src/caps/caps.c testCaps \
 
 # The fuzz harness's invariants, each seen to fail on the committed corpus.
 plant fuzz-output-bound src/conn/conn.c fuzz-replay 'output bound' \
-  '  if (len > c->out_max - c->out_len) {' \
-  '  if (len > c->out_max) {'
+  '  if (buffered > c->out_max || len > c->out_max - buffered) {' \
+  '  if ((void)buffered, len > c->out_max) {'
 
 plant fuzz-write-after-end src/conn/conn.c fuzz-replay 'use after close' \
   '  if (!c->started || c->ended || c->shut_requested) {' \
@@ -873,8 +883,446 @@ plant outstanding-counts-connections-only src/server/server.c testServer \
   unlock(s);
   return outstanding;'
 
+# ---- TLS (each with the test that catches it) ------------------------------
+
+# An upgrade carries on with bytes that came after the command.
+plant upgrade-carries-plaintext src/conn/conn.c testTls_upgrade \
+  'TlsUpgrade.PlaintextAfterTheCommandIsRefusedAndTheConnectionEnds' \
+  '    if (start->trailing > 0 || c->held > 0) {' \
+  '    if (c->held > 0) {'
+
+# ...or with bytes held while the protocol had paused reading.
+plant upgrade-ignores-held src/conn/conn.c testTls_upgrade \
+  'TlsUpgrade.HeldBytesRefuseTheUpgrade' \
+  '    if (start->trailing > 0 || c->held > 0) {' \
+  '    if (start->trailing > 0) {'
+
+# A second start of TLS on a connection already in it is taken.
+plant upgrade-twice src/conn/conn.c testTls_upgrade \
+  'TlsUpgrade.SecondUpgradeIsRefused' \
+  '  if (!c || !endpoint || c->ended || c->tls_on || start->host' \
+  '  if (!c || !endpoint || c->ended || start->host'
+
+# Plaintext is taken before the handshake has completed.
+plant write-before-handshake src/conn/conn.c testTls_wrap \
+  'TlsWrap.WriteBeforeTheHandshakeIsRefused' \
+  '  if (c->tls && !c->tls_ready) {
+    return GNIO_ERR_INVALID;
+  }
+  if (len == 0) {' \
+  '  if (len == 0) {'
+
+# The shutdown sends its FIN without a close_notify.
+plant no-close-notify src/conn/conn.c testTls_wrap \
+  'TlsWrap.ShutdownSendsCloseNotifyBeforeFin' \
+  '    GTLS_Result r = tls_close(c);
+    if (r == GTLS_OK) {' \
+  '    GTLS_Result r = GTLS_OK;
+    if (r == GTLS_OK) {'
+
+# The close_notify is queued before every plaintext byte is sealed, so tls
+# refuses the rest. (A close_notify tls has no room for cannot be produced:
+# tls keeps room for one after any application data.)
+plant close-notify-before-the-data src/conn/conn.c testTls_wrap \
+  'TlsWrap.CloseNotifyComesAfterAFullOutput' \
+  '  if (c->shut_requested && c->out_len == 0 && !c->notify_sent' \
+  '  if (c->shut_requested && !c->notify_sent'
+
+# tls is told of the peer end of stream before its plaintext is read out.
+plant eof-with-plaintext-unread src/conn/conn.c testTls_wrap \
+  'TlsWrap.PeerEofDeliversEveryPlaintextByteFirst' \
+  '  for (;;) {
+    if (c->held == c->phold_cap && !phold_grow(c)) {' \
+  '  for (; false;) {
+    if (c->held == c->phold_cap && !phold_grow(c)) {'
+
+# A stream that ended without a close_notify is reported as a clean end.
+plant truncation-as-eof src/conn/conn.c testTls_wrap \
+  'TlsWrap.TruncatedStreamEndsWithoutReadEof' \
+  '  } else if (r == GTLS_ERR_TRUNCATED) {
+    c->truncated = true;' \
+  '  } else if (r == GTLS_ERR_TRUNCATED) {
+    c->eof_pending = true;'
+
+# The transport is read only while the protocol reads, the handshake too.
+plant tls-stalled-by-backpressure src/conn/conn.c testTls_wrap \
+  'TlsWrap.HandshakeCompletesWhileTheProtocolIsPaused' \
+  '  if (c->may_read && !c->t_eof && !c->eof_pending && !c->read_eof) {
+    size_t n = 0;
+    GNIO_IoStatus st;
+    if (discarding) {' \
+  '  if (c->may_read && !c->paused && !c->t_eof && !c->eof_pending
+      && !c->read_eof) {
+    size_t n = 0;
+    GNIO_IoStatus st;
+    if (discarding) {'
+
+# tls running out of memory is reported as a TLS failure.
+plant oom-ends-tls-failed src/conn/conn.c testTls_handshake \
+  'TlsHandshake.CountReturnsOnOom' \
+  '  end_conn(c, r == GTLS_ERR_OOM ? GNIO_END_OOM : GNIO_END_TLS_FAILED);' \
+  '  (void)r;
+  end_conn(c, GNIO_END_TLS_FAILED);'
+
+# The handshake deadline waits while a revocation fetch is open.
+plant deadline-skips-suspension src/conn/conn.c testTls_handshake \
+  'TlsHandshake.DeadlineCoversASuspension' \
+  '  if (c->tls && !c->tls_ready && !c->hs_armed_now && now >= c->hs_deadline) {' \
+  '  if (c->tls && !c->tls_ready && !c->hs_armed_now && !c->suspended
+      && now >= c->hs_deadline) {'
+
+# A deadline already passed when it is armed fires inside the arming call.
+plant deadline-rearm-now-fires-inline src/conn/conn.c testTls_handshake \
+  'TlsHandshake.DeadlineArmedForNowFiresAtTheNextCall' \
+  '  if (c->tls && !c->tls_ready && !c->hs_armed_now && now >= c->hs_deadline) {' \
+  '  if (c->tls && !c->tls_ready && now >= c->hs_deadline) {'
+
+# The per-loop cap's refusal is not heeded.
+plant handshake-cap-not-enforced src/conn/conn.c testTls_handshake \
+  'TlsHandshake.PastTheLoopCapEndsAtOnce' \
+  '  if (c->counter.begin && c->counter.begin(c->counter.ctx) != GNIO_OK) {' \
+  '  if (c->counter.begin && c->counter.begin(c->counter.ctx) != GNIO_OK
+      && false) {'
+
+# The handshake count is not given back on one path; one plant per path.
+plant handshake-count-leak-on-completion src/conn/conn.c testTls_handshake \
+  'TlsHandshake.CountReturnsOnCompletion' \
+  '    c->tls_ready = true;
+    hs_release(c);' \
+  '    c->tls_ready = true;'
+plant handshake-count-leak-on-failure src/conn/conn.c testTls_handshake \
+  'TlsHandshake.CountReturnsOnFailure' \
+  '  c->tls_failed = true;
+  hs_release(c);' \
+  '  c->tls_failed = true;' \
+  '  hs_release(c);
+  c->ended = true;' \
+  '  if (reason != GNIO_END_TLS_FAILED) {
+    hs_release(c);
+  }
+  c->ended = true;'
+for path in deadline:HANDSHAKE_DEADLINE:Deadline peer-close:CLOSED:PeerClose \
+    reset:RESET:Reset close:LOCAL:Close oom:OOM:Oom; do
+  p=${path%%:*} rest=${path#*:}
+  reason=${rest%%:*} test=${rest#*:}
+  plant "handshake-count-leak-on-$p" src/conn/conn.c testTls_handshake \
+    "TlsHandshake.CountReturnsOn$test" \
+    '  hs_release(c);
+  c->ended = true;' \
+    "  if (reason != GNIO_END_$reason) {
+    hs_release(c);
+  }
+  c->ended = true;"
+done
+
+# Peer EOF during a suspension tells tls, which forbids it then.
+plant eof-while-suspended src/conn/conn.c testTls_suspension \
+  'TlsSuspension.PeerEofEndsWithoutStreamEof' \
+  '  if (c->suspended || !c->tls_ready) {
+    end_conn(c, GNIO_END_CLOSED);' \
+  '  if (c->suspended) {
+    (void)tls_stream_eof(c);
+  }
+  if (c->suspended || !c->tls_ready) {
+    end_conn(c, GNIO_END_CLOSED);'
+
+# Nothing is read while a revocation fetch is open.
+plant feeding-stopped-while-suspended src/conn/conn.c testTls_suspension \
+  'TlsSuspension.BytesKeepBeingFedWhileSuspended' \
+  '  // Discarding, in a staged close, once nothing needs tls to read on.' \
+  '  if (c->suspended) {
+    return false;
+  }
+  // Discarding, in a staged close, once nothing needs tls to read on.'
+
+# A resume with nothing suspended goes to tls. Its own refusal of that is
+# the same as the connection'"'"'s, so this guard alone is shadowed: the plant
+# removes it and the mapping of the refusal both.
+plant resume-unsuspended src/conn/conn.c testTls_suspension \
+  'TlsSuspension.ResumeWithoutSuspensionIsRefused' \
+  '  if (!c || c->ended || !c->tls || !c->suspended) {' \
+  '  if (!c || c->ended || !c->tls) {' \
+  '  if (r == GTLS_ERR_INVALID) {
+    // A want is still open: nothing changed.' \
+  '  if (r == GTLS_ERR_INVALID && c->suspended) {
+    // A want is still open: nothing changed.'
+
+# The fetcher is told to cancel at the end and again at the destroy.
+plant fetcher-cancel-twice src/conn/conn.c testTls_suspension \
+  'TlsSuspension.FetcherCancelRunsOnce' \
+  '  if (c->suspended) {
+    c->suspended = false;
+    if (c->fetcher.cancel) {' \
+  '  if (c->suspended) {
+    if (c->fetcher.cancel) {' \
+  '  conn_free(c, c->phold);
+  tls_free(c);
+  const GNIO_Allocator * alloc = c->alloc;' \
+  '  conn_free(c, c->phold);
+  if (c->suspended && c->fetcher.cancel) {
+    c->fetcher.cancel(c->fetcher.ctx, c, c->tls);
+  }
+  tls_free(c);
+  const GNIO_Allocator * alloc = c->alloc;'
+
+# The scripted fetcher leaves a want open after tls ran out of memory.
+plant oom-want-hangs src/script/fetcher.c testTls_suspension \
+  'TlsSuspension.OomAnswerEndsByTheHandshakeDeadline' \
+  '      if (r == GTLS_ERR_OOM) {
+        f->counts.oom++;
+      }' \
+  '      if (r == GTLS_ERR_OOM) {
+        f->counts.oom++;
+        continue;
+      }'
+
+# Settings: ALPN in the configuration is taken.
+plant alpn-by-hand-accepted src/tls/endpoint.c testTls_settings \
+  'TlsSettings.AlpnSetByHandIsRefused' \
+  '  if (c->alpn || c->alpn_count) {' \
+  '  if (false) {'
+
+plant sni-fields-by-hand-accepted src/tls/endpoint.c testTls_settings \
+  'TlsSettings.TlsOwnSniFieldsAreRefused' \
+  '  if (c->strict_server_name || c->require_server_name) {' \
+  '  if (false) {'
+
+plant strict-unnamed-accepted src/tls/endpoint.c testTls_settings \
+  'TlsSettings.StrictWithNoNamedIdentityIsRefused' \
+  '  if (s->strict_server_name == GNIO_SNI_STRICT_ON && !has_named_identity(c)) {' \
+  '  if (false) {'
+
+# AUTO turns strict on even when no identity has a name.
+plant auto-unnamed-turns-strict-on src/tls/endpoint.c testTls_settings \
+  'TlsSettings.AutoWithUnnamedIdentityServesEveryName' \
+  '  default:
+    return has_named_identity(s->config);' \
+  '  default:
+    return true;'
+
+# AUTO turns strict off when an identity has a name.
+plant strict-sni-default-off src/tls/endpoint.c testTls_settings \
+  'TlsSettings.StrictSniIsOnByDefault' \
+  '  default:
+    return has_named_identity(s->config);' \
+  '  default:
+    return false;'
+
+plant nist-with-chacha src/tls/endpoint.c testTls_settings \
+  'TlsSettings.NistPresetHasNoChaChaAndNoX25519' \
+  '    GTLS_SUITE_AES_256_GCM_SHA384,
+};' \
+  '    GTLS_SUITE_AES_256_GCM_SHA384,
+    GTLS_SUITE_CHACHA20_POLY1305_SHA256,
+};'
+
+# The preset sets a TLS 1.2 list on a context without TLS 1.2.
+plant nist-tls12-list-without-tls12 src/tls/endpoint.c testTls_settings \
+  'TlsSettings.NistPresetHasNoChaChaAndNoX25519' \
+  '  if (config->versions & GTLS_VERSION_TLS12) {' \
+  '  if (true) {'
+
+plant fetch-without-fetcher src/tls/endpoint.c testTls_settings \
+  'TlsSettings.FetchWithoutFetcherIsRefused' \
+  '  if (c->revocation_fetch != GTLS_REVOCATION_FETCH_OFF
+      && (!s->fetcher || !s->fetcher->start)) {' \
+  '  if (false) {'
+
+# A trust store or local responders set in the configuration, which the
+# endpoint would then not hold, are taken.
+plant trust-by-hand-accepted src/tls/endpoint.c testTls_settings \
+  'TlsSettings.BorrowedObjectsSetByHandAreRefused' \
+  '  if (c->trust) {' \
+  '  if (false) {'
+plant responders-by-hand-accepted src/tls/endpoint.c testTls_settings \
+  'TlsSettings.BorrowedObjectsSetByHandAreRefused' \
+  '  if (c->revocation_responders) {' \
+  '  if (false) {'
+
+# Endpoint: a store named by a swap's configuration is taken.
+plant swap-replaces-store src/tls/endpoint.c testTls_endpoint \
+  'TlsEndpoint.SwapNamingAStoreIsRefused' \
+  '  if (c->status_store || c->revocation_store) {' \
+  '  if (false) {'
+
+# Contexts after the first are built without the endpoint's stores.
+plant stores-lost-on-swap src/tls/endpoint.c testTls_endpoint \
+  'TlsEndpoint.StoresAreTheSameAcrossSwaps' \
+  '  void * status = ep->status_store ? ep->status_store->object : NULL;' \
+  '  void * status =
+      ep->status_store && !ep->current ? ep->status_store->object : NULL;'
+
+# The revocation store goes into a context that checks no client, which
+# tls refuses.
+plant revocation-store-in-every-context src/tls/endpoint.c testTls_endpoint \
+  'TlsEndpoint.StoresAreTheSameAcrossSwaps' \
+  '  cfg->revocation_store = checks_client ? revocation_store : NULL;' \
+  '  (void)checks_client;
+  cfg->revocation_store = revocation_store;'
+
+# A swap frees the old context at once, under its connections.
+plant old-context-freed-early src/tls/endpoint.c testTls_endpoint \
+  'TlsEndpoint.OldContextLivesUntilItsLastConnectionEnds' \
+  '    if (old->users == 0) {' \
+  '    if (true) {'
+
+plant destroy-ignores-references src/tls/endpoint.c testTls_endpoint \
+  'TlsEndpoint.DestroyIsRefusedWhileAConnectionHoldsAContext' \
+  '  if (n > 0) {
+    if (out_outstanding) {' \
+  '  if (n > 0 && false) {
+    if (out_outstanding) {'
+
+# A ref's release callback runs at every release, not the last.
+plant ref-released-twice src/tls/endpoint.c testTls_endpoint \
+  'TlsRef.ReleaseCallbackRunsOnceAtTheLastRelease' \
+  '  if (gcu_atomic_size_fetch_sub(&r->count, 1) == 1) {
+    if (r->release) {' \
+  '  if (r->release) {
+    r->release(r->user, r->object);
+  }
+  if (gcu_atomic_size_fetch_sub(&r->count, 1) == 1) {
+    if (false) {'
+
+# The owner can release its reference twice, past zero.
+plant ref-release-past-zero src/tls/endpoint.c testTls_endpoint \
+  'TlsRef.ReleasePastZeroIsRefused' \
+  '  if (!gcu_atomic_size_compare_exchange(&r->owner_released, &expected, 1)) {
+    return GNIO_ERR_INVALID;
+  }' \
+  '  (void)gcu_atomic_size_compare_exchange(&r->owner_released, &expected, 1);'
+
+# Ticket rotation: every old key is dropped, so tickets sealed under them
+# stop opening at once.
+plant overlap-ticket-refused src/tls/endpoint.c testTicket_rotation \
+  'TicketRotation.OldTicketOpensInsideTheOverlap' \
+  '    if (old->not_after <= now_unix) {' \
+  '    if (true) {'
+
+plant expired-key-kept src/tls/endpoint.c testTicket_rotation \
+  'TicketRotation.ExpiredKeyIsDroppedAndWiped' \
+  '    if (old->not_after <= now_unix) {' \
+  '    if (false) {'
+
+# A dropped key's bytes stay in the endpoint.
+plant expired-key-not-wiped src/tls/endpoint.c testTicket_rotation \
+  'TicketRotation.ExpiredKeyIsDroppedAndWiped' \
+  '  (void)gsec_wipe(ep->keys, sizeof ep->keys);
+  if (count) {' \
+  '  if (count) {'
+
+# A ninth key pushes the oldest out instead of being refused.
+plant rotation-past-max src/tls/endpoint.c testTicket_rotation \
+  'TicketRotation.PastEightKeysIsRefusedAndChangesNothing' \
+  '    if (n == GTLS_TICKET_KEYS_MAX) {
+      r = GNIO_ERR_LIMIT;
+      break;
+    }' \
+  '    if (n == GTLS_TICKET_KEYS_MAX) {
+      break;
+    }'
+
+# Server: the cap's refusal is not counted.
+plant refused-handshake-not-counted src/server/server.c testServer \
+  'ServerCaps.TheHandshakeCountIsCappedPerLoop' \
+  '    COUNT_FIELD(s, refused_handshakes);' \
+  ''
+
+# A listener does not hold its endpoint, which can then be destroyed under
+# it.
+plant listener-endpoint-not-held src/server/server.c testServer \
+  'ServerTls.AListenerServesTlsFromTheStart' \
+  '  if (l->tls) {
+    gnio_tls_endpoint_hold(l->tls);
+  }' \
+  '' \
+  '  if (l->tls) {
+    gnio_tls_endpoint_unhold(l->tls);
+  }' \
+  ''
+
+# A stop during a handshake asks a protocol that has not opened to finish.
+plant stop-tells-a-handshaking-protocol src/server/link.c testServer \
+  'ServerTls.AStopEndsAHandshakeAtOnce' \
+  '    if (gnio_conn_tls_handshaking(link->conn)) {' \
+  '    if (false) {'
+
+# A closed listener keeps holding its endpoint, which then cannot be
+# destroyed before the server whose budget it was allocated from.
+plant listener-holds-endpoint-past-close src/server/server.c testServer \
+  'ServerTls.AStoppedServersEndpointCanGoFirst' \
+  '  if (l->tls) {
+    gnio_tls_endpoint_unhold(l->tls);
+    l->tls = NULL;
+  }' \
+  ''
+
+# A connection does not hold the endpoint it was accepted for, so its end
+# gives back the listener's hold.
+plant link-not-holding-endpoint src/server/link.c testServer \
+  'ServerTls.AStoppedServersEndpointCanGoFirst' \
+  '  link->tls = st->listener->tls;
+  if (link->tls) {
+    gnio_tls_endpoint_hold(link->tls);
+  }' \
+  '  link->tls = st->listener->tls;'
+
+# ---- fuzz_net_tls: one plant per invariant ----------------------------------
+
+plant fuzz-tls-plaintext-early src/conn/conn.c fuzz-replay \
+  'plaintext before the handshake' \
+  '      if (st == GNIO_IO_OK && n > 0 && n <= space) {
+        c->cin += n;
+        return true;' \
+  '      if (st == GNIO_IO_OK && n > 0 && n <= space) {
+        c->cin += n;
+        if (!c->tls_ready) {
+          c->h.on_data(c, c->ctx, c->hold + c->cin - n, n);
+        }
+        return true;'
+
+plant fuzz-tls-end-twice src/conn/conn.c fuzz-replay 'end once' \
+  '    c->h.on_end(c, c->ctx, c->reason);
+  }' \
+  '    c->h.on_end(c, c->ctx, c->reason);
+    if (c->tls_on) {
+      c->h.on_end(c, c->ctx, c->reason);
+    }
+  }'
+
+plant fuzz-tls-count-leak src/conn/conn.c fuzz-replay 'handshake count' \
+  '    if (c->counter.end) {
+      c->counter.end(c->counter.ctx);
+    }' \
+  ''
+
+plant fuzz-tls-context-leak src/conn/conn.c fuzz-replay 'context released' \
+  '    gnio_tls_ctx_release(t);' \
+  '    (void)t;'
+
+plant fuzz-tls-forbidden-call src/conn/conn.c fuzz-replay \
+  'forbidden call while suspended' \
+  '  if (c->suspended || !c->tls_ready) {
+    end_conn(c, GNIO_END_CLOSED);' \
+  '  if (c->suspended) {
+    (void)tls_stream_eof(c);
+  }
+  if (c->suspended || !c->tls_ready) {
+    end_conn(c, GNIO_END_CLOSED);'
+
+plant fuzz-tls-output-bound src/conn/conn.c fuzz-replay 'output bound' \
+  '  size_t buffered = c->out_len + tls_out(c);
+  if (buffered > c->out_max' \
+  '  size_t buffered = c->out_len;
+  if (buffered > c->out_max'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1
+fi
+if [ $skipped -gt 0 ]; then
+  printf 'check-defects: a partial run: %d plants did not match GHOTI_PLANT_ONLY\n' \
+    "$skipped"
+  exit 0
 fi
 printf '\033[0;32mEvery planted defect turns the tests red.\033[0m\n'

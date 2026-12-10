@@ -45,6 +45,12 @@ typedef struct GNIO_ConnDriver {
   void * ctx;
   /** What gnio_conn_info() reports. */
   const void * info;
+  /** The loop's handshake count, which gnio_conn_start_tls() uses when it
+   *  is given none; NULL for none. */
+  const GNIO_HandshakeCounter * handshakes;
+  /** The handshake deadline gnio_conn_start_tls() uses when it is given
+   *  none; 0 for the default. */
+  uint64_t handshake_ms;
 } GNIO_ConnDriver;
 
 /**
@@ -66,6 +72,13 @@ GNIO_INTERNAL_API void gnio_conn_set_handler(GNIO_Conn * conn,
 /** Free a connection the driver owns; it must have ended, or not started,
  *  and no call into it may be in progress. */
 GNIO_INTERNAL_API void gnio_conn_release(GNIO_Conn * conn);
+
+/** True while a TLS handshake is in progress on @p conn. */
+GNIO_INTERNAL_API bool gnio_conn_tls_handshaking(const GNIO_Conn * conn);
+
+/** Calls of gtls_conn_stream_eof() and gtls_conn_close() made while a
+ *  revocation suspension was open, over every connection and thread. */
+GNIO_INTERNAL_API size_t gnio_conn_tls_forbidden_calls(void);
 
 #ifdef __cplusplus
 }

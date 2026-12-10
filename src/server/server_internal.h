@@ -67,6 +67,7 @@ struct GNIO_Loop {
   // (loop)
   GNIO_Link * link_list; // links it has taken
   size_t handshakes;     // TLS handshakes in progress
+  GNIO_HandshakeCounter counter; // begin and end on this loop's count
   bool stopping;
   bool drain_armed;
   GCU_Loop_Op stop_op;
@@ -89,6 +90,7 @@ struct GNIO_Listener {
   GNIO_AcceptCallback on_accept;
   void * ctx;
   bool proxy;
+  GNIO_TlsEndpoint * tls; // held (gnio_tls_endpoint_hold) until closed
   GNIO_AddressPrefix * sources;
   size_t source_count;
   GNIO_AddressPrefix * forwarders;
@@ -156,6 +158,7 @@ typedef struct GNIO_LinkStart {
   size_t hold_bytes;
   size_t max_output_bytes;
   uint64_t proxy_header_ms;
+  uint64_t handshake_ms;
 } GNIO_LinkStart;
 
 /** Allocate a link for an accepted socket; NULL for want of memory. */

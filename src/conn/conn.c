@@ -35,7 +35,10 @@
 #include <ghoti.io/net/conn.h>
 
 #include "conn_internal.h"
+#include "../tls/tls_internal.h"
 
+#include <ghoti.io/cutil/atomic.h>
+#include <ghoti.io/tls/tls.h>
 #include <string.h>
 
 /*
@@ -116,6 +119,37 @@ struct GNIO_Conn {
   // the next wakeup may have moved, and gnio_conn_destroy() is a close.
   GNIO_ConnDriver driver;
   bool driven;
+
+  // TLS (gnio_conn_start_tls()). In TLS mode `hold` holds ciphertext read
+  // from the transport and not yet taken by tls (cin bytes), `pbuf` receives
+  // the plaintext tls gives back, and `out` holds plaintext the protocol
+  // wrote that tls has not yet sealed, after the first raw_len bytes, which
+  // were queued before an upgrade and go out as they are, ahead of every TLS
+  // byte. `held` and `phold` are plaintext: what was drained from tls when
+  // the peer closed while the protocol had paused reading.
+  GNIO_TlsCtx * tls_ctx; // the context held, released at the end
+  GTLS_Conn * tls;
+  bool tls_on;           // gnio_conn_start_tls() took the connection
+  bool tls_implicit;     // started at gnio_conn_start_tls(): on_open waits
+  bool tls_ready;        // the handshake completed and was reported
+  bool tls_failed;       // tls failed the connection
+  size_t raw_len;
+  size_t cin;
+  uint8_t * pbuf;
+  uint8_t * phold;
+  size_t phold_cap;
+  bool t_eof;            // the transport reported the end of its stream
+  bool t_eof_done;       // ... and tls was told (gtls_conn_stream_eof())
+  bool truncated;        // ... without a close_notify
+  bool hangup_told;      // on_hangup made for the drained plaintext
+  bool notify_sent;      // gtls_conn_close() accepted the close_notify
+  bool suspended;        // a revocation suspension is open
+  GNIO_TlsFetcher fetcher;
+  bool has_fetcher;
+  GNIO_HandshakeCounter counter;
+  bool hs_counted;       // counter.begin() succeeded, end() not yet called
+  uint64_t hs_deadline;  // monotonic ms; GNIO_NEVER once the handshake ends
+  bool hs_armed_now;     // armed in this outermost call: not due before the next
 };
 
 const char * gnio_end_reason_string(GNIO_EndReason reason) {
@@ -150,6 +184,14 @@ const char * gnio_end_reason_string(GNIO_EndReason reason) {
     return "staged close limit exceeded";
   case GNIO_END_STOPPED:
     return "server stopped";
+  case GNIO_END_TLS_FAILED:
+    return "TLS failed";
+  case GNIO_END_TLS_TRUNCATED:
+    return "TLS stream truncated";
+  case GNIO_END_TLS_INJECTED:
+    return "plaintext past the TLS upgrade";
+  case GNIO_END_HANDSHAKE_DEADLINE:
+    return "TLS handshake deadline passed";
   case GNIO_END_COUNT:
     break;
   }
@@ -218,8 +260,21 @@ static bool protocol_closed(const GNIO_Conn * c) {
 
 /* Output not yet passed on: queued here, or taken and held by the
  * transport. */
+/* The ciphertext tls holds that the transport has not taken. */
+static size_t tls_out(const GNIO_Conn * c) {
+  if (!c->tls) {
+    return 0;
+  }
+  const unsigned char * p = NULL;
+  size_t n = 0;
+  // Only reads the output: gtls_conn_stream_output() turns queued handshake
+  // messages into records, which changes no count the caller sees.
+  (void)gtls_conn_stream_output(c->tls, &p, &n);
+  return n;
+}
+
 static bool output_waiting(const GNIO_Conn * c) {
-  return c->out_len > 0 || unsent(c) > 0;
+  return c->out_len > 0 || tls_out(c) > 0 || unsent(c) > 0;
 }
 
 /* Start measuring at @p now: a fresh window, and the stall counted from it. */
@@ -352,6 +407,17 @@ static void conn_free(GNIO_Conn * c, void * p) {
  * outermost call into the connection is about to return, because a callback
  * that closed the connection may still be reading the bytes it was given.
  */
+/* The handshake is over, however it ended: give its place back. */
+static void hs_release(GNIO_Conn * c) {
+  c->hs_deadline = GNIO_NEVER;
+  if (c->hs_counted) {
+    c->hs_counted = false;
+    if (c->counter.end) {
+      c->counter.end(c->counter.ctx);
+    }
+  }
+}
+
 static void end_conn(GNIO_Conn * c, GNIO_EndReason reason) {
   if (c->ended) {
     return;
@@ -363,13 +429,33 @@ static void end_conn(GNIO_Conn * c, GNIO_EndReason reason) {
   // 3.6.1).
   bool orderly = c->write_shut && c->out_len == 0 && c->held == 0
       && reason != GNIO_END_RESET && reason != GNIO_END_IO
-      && reason != GNIO_END_LINGER_LIMIT && reason != GNIO_END_STOPPED;
+      && reason != GNIO_END_LINGER_LIMIT && reason != GNIO_END_STOPPED
+      && reason != GNIO_END_TLS_INJECTED;
+  // The handshake deadline closes with a FIN and no alert: there is no
+  // reliable record to send, and nothing the peer could take for complete
+  // data was cut short (no plaintext has crossed yet).
+  if (reason == GNIO_END_HANDSHAKE_DEADLINE) {
+    orderly = true;
+  }
+  hs_release(c);
   c->ended = true;
   c->reason = reason;
   c->held = 0;
   c->out_len = 0;
   c->out_start = 0;
   c->transport.close(c->transport.ctx, !orderly);
+}
+
+static void tls_free(GNIO_Conn * c) {
+  if (c->tls) {
+    gtls_conn_free(c->tls);
+    c->tls = NULL;
+  }
+  if (c->tls_ctx) {
+    GNIO_TlsCtx * t = c->tls_ctx;
+    c->tls_ctx = NULL;
+    gnio_tls_ctx_release(t);
+  }
 }
 
 static void finalize(GNIO_Conn * c) {
@@ -382,11 +468,27 @@ static void finalize(GNIO_Conn * c) {
   conn_free(c, c->out);
   c->out = NULL;
   c->out_alloc = 0;
+  conn_free(c, c->pbuf);
+  c->pbuf = NULL;
+  conn_free(c, c->phold);
+  c->phold = NULL;
+  c->phold_cap = 0;
+  // A fetcher still working on a suspension is told before the protocol
+  // learns of the end, once; after it returns it touches neither object.
+  if (c->suspended) {
+    c->suspended = false;
+    if (c->fetcher.cancel) {
+      c->fetcher.cancel(c->fetcher.ctx, c, c->tls);
+    }
+  }
   // A connection never started has told the protocol nothing, so it is not
   // told of the end either: destroying or closing it only releases it.
   if (c->started && c->h.on_end) {
     c->h.on_end(c, c->ctx, c->reason);
   }
+  // The accessors' pointers are into the tls connection, valid until on_end
+  // returns; the context goes back after the connection that used it.
+  tls_free(c);
 }
 
 /*
@@ -433,6 +535,13 @@ static bool run_timers(GNIO_Conn * c) {
     return false;
   }
   uint64_t now = now_ms(c);
+  // The handshake's bound is the connection's own too, and runs through a
+  // revocation suspension. One armed in this outermost call is due at the
+  // next, never inside the call that armed it.
+  if (c->tls && !c->tls_ready && !c->hs_armed_now && now >= c->hs_deadline) {
+    end_conn(c, GNIO_END_HANDSHAKE_DEADLINE);
+    return true;
+  }
   // The staged close's time bound is the connection's own: it ends the
   // connection rather than asking the protocol, which has closed.
   if (c->lingering && c->ack_waiting && now >= c->ack_poll_at) {
@@ -481,25 +590,172 @@ static void end_for(GNIO_Conn * c, GNIO_IoStatus st) {
 }
 
 /* Send what the transport takes. True if anything changed. */
+static int64_t unix_now(const GNIO_Conn * c) {
+  return c->clock.unix_s(c->clock.ctx);
+}
+
+/*
+ * What `tls` forbids while a revocation suspension is open is counted if it
+ * is ever called, so that a harness can show that it never is.
+ */
+static GCU_Atomic_Size forbidden_calls;
+
+size_t gnio_conn_tls_forbidden_calls(void) {
+  return gcu_atomic_size_load(&forbidden_calls);
+}
+
+static GTLS_Result tls_close(GNIO_Conn * c) {
+  if (c->suspended) {
+    gcu_atomic_size_fetch_add(&forbidden_calls, 1);
+  }
+  return gtls_conn_close(c->tls);
+}
+
+static GTLS_Result tls_stream_eof(GNIO_Conn * c) {
+  if (c->suspended) {
+    gcu_atomic_size_fetch_add(&forbidden_calls, 1);
+  }
+  return gtls_conn_stream_eof(c->tls);
+}
+
+/*
+ * tls failed the connection. The alert it queued goes out if the transport
+ * takes it now, followed by a FIN; nothing waits on a peer that does not
+ * read. Plaintext not yet sealed is dropped: the alert tells the peer the
+ * stream did not end cleanly.
+ */
+static void tls_fail(GNIO_Conn * c, GTLS_Result r) {
+  if (c->ended) {
+    return;
+  }
+  c->tls_failed = true;
+  hs_release(c);
+  c->out_len = c->raw_len;
+  const unsigned char * p = NULL;
+  size_t len = 0;
+  bool sent = c->raw_len == 0;
+  while (sent && c->may_write) {
+    (void)gtls_conn_stream_output(c->tls, &p, &len);
+    if (len == 0) {
+      break;
+    }
+    size_t n = 0;
+    GNIO_IoStatus st = c->transport.write(c->transport.ctx, p, len, &n);
+    if (st != GNIO_IO_OK || n == 0 || n > len) {
+      sent = false;
+      break;
+    }
+    (void)gtls_conn_stream_consume(c->tls, n);
+  }
+  (void)gtls_conn_stream_output(c->tls, &p, &len);
+  if (sent && len == 0 && !c->write_shut
+      && c->transport.shutdown_write(c->transport.ctx) == GNIO_IO_OK) {
+    c->write_shut = true;
+    c->out_len = 0;
+  }
+  // tls's own allocation failing is the connection's want of memory.
+  end_conn(c, r == GTLS_ERR_OOM ? GNIO_END_OOM : GNIO_END_TLS_FAILED);
+}
+
+/*
+ * Seal the protocol's plaintext into records, and once it is all sealed and
+ * the protocol has asked to close, queue the close_notify (RFC 8446 section
+ * 6.1). Not while a suspension is open, when tls refuses the close.
+ */
+static bool tls_seal(GNIO_Conn * c) {
+  if (c->tls_failed || !c->tls_ready || c->truncated) {
+    return false;
+  }
+  bool progressed = false;
+  if (c->out_len > 0 && !c->notify_sent) {
+    size_t w = 0;
+    GTLS_Result r = gtls_conn_write(c->tls, c->out + c->out_start, c->out_len,
+        &w);
+    if (w > c->out_len) {
+      w = c->out_len;
+    }
+    if (w > 0) {
+      c->out_start += w;
+      c->out_len -= w;
+      if (c->out_len == 0) {
+        c->out_start = 0;
+      }
+      progressed = true;
+    }
+    if (r != GTLS_OK) {
+      tls_fail(c, r);
+      return true;
+    }
+  }
+  if (c->shut_requested && c->out_len == 0 && !c->notify_sent
+      && !c->suspended) {
+    GTLS_Result r = tls_close(c);
+    if (r == GTLS_OK) {
+      c->notify_sent = true;
+      progressed = true;
+    } else if (r != GTLS_ERR_LIMIT) {
+      tls_fail(c, r);
+      return true;
+    }
+    // GTLS_ERR_LIMIT: no room for the alert yet. It is asked for again once
+    // the transport has taken output, never dropped.
+  }
+  return progressed;
+}
+
 static bool flush(GNIO_Conn * c) {
   bool progressed = false;
-  while (!c->ended && c->out_len > 0 && c->may_write) {
+  for (;;) {
+    if (c->ended) {
+      return true;
+    }
+    if (c->tls && c->raw_len == 0 && tls_seal(c)) {
+      progressed = true;
+      if (c->ended) {
+        return true;
+      }
+    }
+    if (!c->may_write) {
+      break;
+    }
+    const uint8_t * p;
+    size_t len = 0;
+    bool from_tls = c->tls && c->raw_len == 0;
+    if (from_tls) {
+      const unsigned char * q = NULL;
+      (void)gtls_conn_stream_output(c->tls, &q, &len);
+      p = q;
+    } else {
+      // Plaintext, or what was queued before an upgrade: it goes out as it
+      // is, ahead of every TLS byte.
+      p = c->out + c->out_start;
+      len = c->tls ? c->raw_len : c->out_len;
+    }
+    if (len == 0) {
+      break;
+    }
     size_t n = 0;
-    GNIO_IoStatus st = c->transport.write(c->transport.ctx,
-        c->out + c->out_start, c->out_len, &n);
+    GNIO_IoStatus st = c->transport.write(c->transport.ctx, p, len, &n);
     if (st == GNIO_IO_WOULD_BLOCK) {
       c->may_write = false;
       break;
     }
-    if (st != GNIO_IO_OK || n == 0 || n > c->out_len) {
+    if (st != GNIO_IO_OK || n == 0 || n > len) {
       end_for(c, st == GNIO_IO_OK ? GNIO_IO_ERROR : st);
       return true;
     }
     tracker_bytes(&c->wr, now_ms(c), n);
-    c->out_start += n;
-    c->out_len -= n;
-    if (c->out_len == 0) {
-      c->out_start = 0;
+    if (from_tls) {
+      (void)gtls_conn_stream_consume(c->tls, n);
+    } else {
+      c->out_start += n;
+      c->out_len -= n;
+      if (c->tls) {
+        c->raw_len -= n;
+      }
+      if (c->out_len == 0) {
+        c->out_start = 0;
+      }
     }
     progressed = true;
   }
@@ -517,7 +773,8 @@ static bool flush(GNIO_Conn * c) {
     }
     return true;
   }
-  if (c->shut_requested && !c->write_shut) {
+  // Over TLS the FIN follows the close_notify.
+  if (c->shut_requested && !c->write_shut && (!c->tls || c->notify_sent)) {
     c->write_shut = true;
     GNIO_IoStatus st = c->transport.shutdown_write(c->transport.ctx);
     if (st != GNIO_IO_OK) {
@@ -533,7 +790,6 @@ static bool flush(GNIO_Conn * c) {
   return progressed;
 }
 
-/* One read from the transport. True if anything changed. */
 static bool read_once(GNIO_Conn * c) {
   if (c->read_eof || c->eof_pending) {
     return false;
@@ -607,6 +863,213 @@ static bool read_once(GNIO_Conn * c) {
  * input and a held end of stream to the protocol, then fresh input. Runs only
  * at the outermost call into the connection, so callbacks are never nested.
  */
+/* Make room in phold for at least one more byte. */
+static bool phold_grow(GNIO_Conn * c) {
+  size_t cap = c->phold_cap ? c->phold_cap : c->hold_cap;
+  if (c->phold_cap) {
+    cap = cap > SIZE_MAX / 2 ? SIZE_MAX : cap * 2;
+  }
+  uint8_t * grown = c->alloc->realloc_fn(c->alloc->ctx, c->phold, cap);
+  if (!grown) {
+    return false;
+  }
+  c->phold = grown;
+  c->phold_cap = cap;
+  return true;
+}
+
+/*
+ * The transport's stream has ended and tls has taken every byte read. Every
+ * plaintext byte tls holds is read out first, into phold (`held`), and only
+ * then is tls told: a failed connection discards what it held. A
+ * close_notify makes it the end of data; its absence makes it a truncated
+ * stream, which never reaches the protocol as a complete one (RFC 8446
+ * section 6.1). While a suspension is open, or before the handshake has
+ * completed, nothing has been delivered and tls is not told at all.
+ */
+static bool tls_peer_eof(GNIO_Conn * c) {
+  c->t_eof_done = true;
+  if (c->suspended || !c->tls_ready) {
+    end_conn(c, GNIO_END_CLOSED);
+    return true;
+  }
+  for (;;) {
+    if (c->held == c->phold_cap && !phold_grow(c)) {
+      end_conn(c, GNIO_END_OOM);
+      return true;
+    }
+    size_t n = 0;
+    GTLS_Result r = gtls_conn_read(c->tls, c->phold + c->held,
+        c->phold_cap - c->held, &n);
+    if (r == GTLS_OK && n > 0 && n <= c->phold_cap - c->held) {
+      c->held += n;
+      continue;
+    }
+    if (r != GTLS_OK && r != GTLS_ERR_CLOSED) {
+      tls_fail(c, r);
+      return true;
+    }
+    // tls holds no more plaintext: ciphertext it could not take while its
+    // buffer was full goes in now.
+    size_t k = 0;
+    if (c->cin > 0) {
+      r = gtls_conn_stream_feed(c->tls, c->hold, c->cin, unix_now(c), &k);
+      if (k > c->cin) {
+        k = c->cin;
+      }
+      memmove(c->hold, c->hold + k, c->cin - k);
+      c->cin -= k;
+      if (r != GTLS_OK) {
+        tls_fail(c, r);
+        return true;
+      }
+    }
+    if (k == 0) {
+      break;
+    }
+  }
+  GTLS_Result r = tls_stream_eof(c);
+  if (r == GTLS_OK) {
+    c->eof_pending = true;
+  } else if (r == GTLS_ERR_TRUNCATED) {
+    c->truncated = true;
+  } else {
+    tls_fail(c, r);
+    return true;
+  }
+  if (c->paused && !c->lingering && c->h.on_hangup) {
+    c->h.on_hangup(c, c->ctx, c->held);
+  }
+  check_finish(c);
+  return true;
+}
+
+/*
+ * Reading over TLS. Until the handshake completes the transport is read and
+ * tls fed whatever the protocol's pause, so that the handshake makes
+ * progress under backpressure; plaintext that arrives meanwhile waits in
+ * tls. After it, the pause applies: plaintext is not read, and tls stops
+ * taking ciphertext once its application buffer is full, which leaves the
+ * rest in `hold` (the holding read, now of ciphertext). Bytes keep being fed
+ * while a revocation suspension is open; tls holds them.
+ */
+static bool tls_in(GNIO_Conn * c) {
+  if (!c->suspended) {
+    const GTLS_RevocationWant * w = NULL;
+    size_t wants = 0;
+    (void)gtls_conn_revocation_wanted(c->tls, &w, &wants);
+    if (wants > 0) {
+      c->suspended = true;
+      if (c->fetcher.start) {
+        c->fetcher.start(c->fetcher.ctx, c, c->tls);
+      }
+      return true;
+    }
+  }
+  if (!c->tls_ready && gtls_conn_is_connected(c->tls)) {
+    c->tls_ready = true;
+    hs_release(c);
+    if (c->tls_implicit) {
+      if (c->h.on_open) {
+        c->h.on_open(c, c->ctx);
+      }
+    } else if (c->h.on_tls_ready) {
+      c->h.on_tls_ready(c, c->ctx);
+    }
+    return true;
+  }
+  // Discarding, in a staged close, once nothing needs tls to read on.
+  bool discarding = c->lingering && c->tls_ready && !c->suspended;
+  if (c->tls_ready && !c->paused && !discarding && !c->eof_pending
+      && !c->read_eof && !c->truncated) {
+    size_t n = 0;
+    GTLS_Result r = gtls_conn_read(c->tls, c->pbuf, c->hold_cap, &n);
+    if (r == GTLS_OK && n > 0 && n <= c->hold_cap) {
+      tracker_bytes(&c->rd, now_ms(c), n);
+      c->h.on_data(c, c->ctx, c->pbuf, n);
+      return true;
+    }
+    if (r == GTLS_ERR_CLOSED) {
+      // The peer's close_notify, after everything it sent before.
+      c->eof_pending = true;
+      return true;
+    }
+    if (r != GTLS_OK) {
+      tls_fail(c, r);
+      return true;
+    }
+  }
+  if (c->cin > 0 && !discarding) {
+    size_t k = 0;
+    GTLS_Result r = gtls_conn_stream_feed(c->tls, c->hold, c->cin,
+        unix_now(c), &k);
+    if (k > c->cin) {
+      k = c->cin;
+    }
+    if (k > 0) {
+      memmove(c->hold, c->hold + k, c->cin - k);
+      c->cin -= k;
+    }
+    if (r != GTLS_OK) {
+      tls_fail(c, r);
+      return true;
+    }
+    if (k > 0) {
+      return true;
+    }
+  }
+  if (c->may_read && !c->t_eof && !c->eof_pending && !c->read_eof) {
+    size_t n = 0;
+    GNIO_IoStatus st;
+    if (discarding) {
+      c->cin = 0;
+      st = c->transport.read(c->transport.ctx, c->hold, c->hold_cap, &n);
+      if (st == GNIO_IO_OK && n > 0 && n <= c->hold_cap) {
+        c->linger_seen = sat_add(c->linger_seen, n);
+        if (c->linger_seen > c->linger_bytes) {
+          end_conn(c, GNIO_END_LINGER_LIMIT);
+        }
+        return true;
+      }
+    } else if (c->cin < c->hold_cap) {
+      size_t space = c->hold_cap - c->cin;
+      st = c->transport.read(c->transport.ctx, c->hold + c->cin, space, &n);
+      if (st == GNIO_IO_OK && n > 0 && n <= space) {
+        c->cin += n;
+        return true;
+      }
+    } else {
+      return false;
+    }
+    switch (st) {
+    case GNIO_IO_WOULD_BLOCK:
+      c->may_read = false;
+      break;
+    case GNIO_IO_EOF:
+      if (discarding) {
+        c->eof_pending = true;
+        check_finish(c);
+      } else {
+        c->t_eof = true;
+      }
+      return true;
+    case GNIO_IO_OK:
+      end_conn(c, GNIO_END_IO);
+      return true;
+    default:
+      end_for(c, st);
+      return true;
+    }
+  }
+  // The end of the stream, once tls has had every byte - or, while the
+  // protocol has paused reading, at once: the plaintext is drained to make
+  // room for the rest, so that the protocol learns of the close.
+  if (c->t_eof && !c->t_eof_done && (c->cin == 0 || c->paused)) {
+    return tls_peer_eof(c);
+  }
+  return false;
+}
+
 static void pump(GNIO_Conn * c) {
   while (!c->ended) {
     bool progressed = flush(c);
@@ -616,8 +1079,14 @@ static void pump(GNIO_Conn * c) {
     if (!c->paused && c->held > 0) {
       size_t n = c->held;
       c->held = 0;
-      c->h.on_data(c, c->ctx, c->hold, n);
+      c->h.on_data(c, c->ctx, c->tls ? c->phold : c->hold, n);
       continue;
+    }
+    if (c->truncated && c->held == 0) {
+      // Every byte has been delivered; the stream was cut short, and the
+      // protocol never hears it ended cleanly.
+      end_conn(c, GNIO_END_TLS_TRUNCATED);
+      break;
     }
     if (!c->paused && !c->lingering && c->eof_pending) {
       c->eof_pending = false;
@@ -628,7 +1097,7 @@ static void pump(GNIO_Conn * c) {
       check_finish(c);
       continue;
     }
-    if (c->may_read && read_once(c)) {
+    if (c->tls ? tls_in(c) : (c->may_read && read_once(c))) {
       continue;
     }
     if (!progressed) {
@@ -640,6 +1109,9 @@ static void pump(GNIO_Conn * c) {
 static void free_conn(GNIO_Conn * c) {
   conn_free(c, c->hold);
   conn_free(c, c->out);
+  conn_free(c, c->pbuf);
+  conn_free(c, c->phold);
+  tls_free(c);
   const GNIO_Allocator * alloc = c->alloc;
   alloc->free_fn(alloc->ctx, c);
 }
@@ -655,6 +1127,7 @@ static void notify_driver(GNIO_Conn * c) {
 static void enter(GNIO_Conn * c) {
   if (c->depth == 0) {
     c->fired = 0;
+    c->hs_armed_now = false;
   }
   c->depth++;
 }
@@ -780,11 +1253,17 @@ GNIO_Result gnio_conn_write(GNIO_Conn * c, const uint8_t * data, size_t len) {
   if (!c->started || c->ended || c->shut_requested) {
     return GNIO_ERR_INVALID;
   }
+  // Over TLS no plaintext is taken before the handshake has completed.
+  if (c->tls && !c->tls_ready) {
+    return GNIO_ERR_INVALID;
+  }
   if (len == 0) {
     return GNIO_OK;
   }
-  // The output bound: refused whole, never truncated.
-  if (len > c->out_max - c->out_len) {
+  // The output bound, over plaintext queued and ciphertext not yet taken by
+  // the transport: refused whole, never truncated.
+  size_t buffered = c->out_len + tls_out(c);
+  if (buffered > c->out_max || len > c->out_max - buffered) {
     return GNIO_ERR_LIMIT;
   }
   size_t need = c->out_len + len;
@@ -840,6 +1319,11 @@ GNIO_Result gnio_conn_close_staged(GNIO_Conn * c, uint64_t linger_ms,
   // counted, as every byte from here on is.
   c->linger_seen = c->held;
   c->held = 0;
+  if (c->tls && c->tls_ready && !c->suspended) {
+    // Ciphertext not yet fed is discarded with the rest.
+    c->linger_seen = sat_add(c->linger_seen, c->cin);
+    c->cin = 0;
+  }
   c->linger_until = GNIO_NEVER;
   c->ack_waiting = false;
   c->ack_poll_at = GNIO_NEVER;
@@ -947,6 +1431,9 @@ uint64_t gnio_conn_next_wakeup(const GNIO_Conn * c) {
     return GNIO_NEVER;
   }
   uint64_t wake = protocol_closed(c) ? GNIO_NEVER : c->deadline;
+  if (c->tls && !c->tls_ready && c->hs_deadline < wake) {
+    wake = c->hs_deadline;
+  }
   if (c->lingering && c->linger_until < wake) {
     wake = c->linger_until;
   }
@@ -980,14 +1467,16 @@ uint64_t gnio_conn_now_ms(const GNIO_Conn * c) {
 }
 
 size_t gnio_conn_output_buffered(const GNIO_Conn * c) {
-  return c ? c->out_len : 0;
+  return c ? c->out_len + tls_out(c) : 0;
 }
 
 size_t gnio_conn_output_room(const GNIO_Conn * c) {
-  if (!c || !c->started || c->ended || c->shut_requested) {
+  if (!c || !c->started || c->ended || c->shut_requested
+      || (c->tls && !c->tls_ready)) {
     return 0;
   }
-  return c->out_max - c->out_len;
+  size_t buffered = c->out_len + tls_out(c);
+  return buffered >= c->out_max ? 0 : c->out_max - buffered;
 }
 
 size_t gnio_conn_held(const GNIO_Conn * c) {
@@ -1023,4 +1512,171 @@ void gnio_conn_release(GNIO_Conn * c) {
   }
   c->driven = false;
   gnio_conn_destroy(c);
+}
+
+/* ---- TLS ------------------------------------------------------------------ */
+
+GNIO_Result gnio_conn_start_tls(GNIO_Conn * c, GNIO_TlsEndpoint * endpoint,
+    const GNIO_TlsStart * start) {
+  GNIO_TlsStart none;
+  if (!start) {
+    memset(&none, 0, sizeof none);
+    start = &none;
+  }
+  if (!c || !endpoint || c->ended || c->tls_on || start->host
+      || start->host_len) {
+    return GNIO_ERR_INVALID;
+  }
+  bool implicit = !c->started;
+  if (!implicit) {
+    // RFC 3207 section 4.2: what was read before the upgrade cannot be
+    // trusted, and nothing after it could be told apart from it. Bytes past
+    // the command in this delivery, or held while paused, end the
+    // connection; leaving it open in plaintext would invite a protocol to
+    // carry on.
+    if (start->trailing > 0 || c->held > 0) {
+      enter(c);
+      end_conn(c, GNIO_END_TLS_INJECTED);
+      return leave(c) ? GNIO_ERR_CANCELLED : GNIO_ERR_REFUSED;
+    }
+    if (c->eof_pending || c->read_eof || c->shut_requested || c->lingering) {
+      return GNIO_ERR_INVALID;
+    }
+  }
+  const GNIO_ConnDriver * d = c->driven ? &c->driver : NULL;
+  if (start->counter) {
+    c->counter = *start->counter;
+  } else if (d && d->handshakes) {
+    c->counter = *d->handshakes;
+  } else {
+    memset(&c->counter, 0, sizeof c->counter);
+  }
+  uint64_t hs_ms = start->handshake_ms;
+  if (hs_ms == 0 && d) {
+    hs_ms = d->handshake_ms;
+  }
+  if (hs_ms == 0) {
+    GNIO_Timeouts t;
+    gnio_timeouts_default(&t);
+    hs_ms = t.handshake_ms;
+  }
+  uint64_t now = now_ms(c);
+  uint64_t from = start->start_ms ? start->start_ms : now;
+  if (implicit) {
+    c->started = true;
+    c->may_read = true;
+    c->may_write = true;
+    c->tls_implicit = true;
+  }
+  c->tls_on = true;
+  enter(c);
+  // The handshake's bound runs from here, even when it is refused at once.
+  c->hs_deadline = sat_add(from, hs_ms);
+  c->hs_armed_now = true;
+  c->raw_len = c->out_len;
+  GNIO_Result result = GNIO_OK;
+  if (c->counter.begin && c->counter.begin(c->counter.ctx) != GNIO_OK) {
+    // Past the loop's cap: never started.
+    end_conn(c, GNIO_END_LIMIT);
+    result = GNIO_ERR_LIMIT;
+  } else {
+    c->hs_counted = c->counter.begin != NULL;
+    c->tls_ctx = gnio_tls_endpoint_acquire(endpoint);
+    if (!c->tls_ctx) {
+      end_conn(c, GNIO_END_OOM);
+      result = GNIO_ERR_OOM;
+    } else {
+      const GNIO_TlsFetcher * f = gnio_tls_ctx_fetcher(c->tls_ctx);
+      if (f) {
+        c->fetcher = *f;
+        c->has_fetcher = true;
+      }
+      if (!c->hold) {
+        c->hold = conn_alloc(c, c->hold_cap);
+      }
+      c->pbuf = conn_alloc(c, c->hold_cap);
+      GTLS_Result r = GTLS_ERR_OOM;
+      if (c->hold && c->pbuf) {
+        r = gtls_conn_new_server(gnio_tls_ctx_context(c->tls_ctx), &c->tls);
+        if (r == GTLS_OK) {
+          r = gtls_conn_start(c->tls);
+        }
+      }
+      if (r == GTLS_ERR_OOM) {
+        end_conn(c, GNIO_END_OOM);
+        result = GNIO_ERR_OOM;
+      } else if (r != GTLS_OK) {
+        end_conn(c, GNIO_END_TLS_FAILED);
+        result = r == GTLS_ERR_IO ? GNIO_ERR_IO : GNIO_ERR_INTERNAL;
+      }
+    }
+  }
+  return leave(c) ? GNIO_ERR_CANCELLED : result;
+}
+
+GNIO_Result gnio_conn_tls_resume(GNIO_Conn * c) {
+  if (!c || c->ended || !c->tls || !c->suspended) {
+    return GNIO_ERR_INVALID;
+  }
+  GTLS_Result r = gtls_conn_revocation_resume(c->tls, unix_now(c));
+  if (r == GTLS_ERR_INVALID) {
+    // A want is still open: nothing changed.
+    return GNIO_ERR_INVALID;
+  }
+  c->suspended = false;
+  enter(c);
+  if (r != GTLS_OK) {
+    tls_fail(c, r);
+  }
+  return leave(c) ? GNIO_ERR_CANCELLED : GNIO_OK;
+}
+
+bool gnio_conn_is_tls(const GNIO_Conn * c) {
+  return c && c->tls_on;
+}
+
+bool gnio_conn_tls_handshaking(const GNIO_Conn * c) {
+  return c && c->tls && !c->tls_ready && !c->ended;
+}
+
+GTLS_Result gnio_conn_tls_alpn(const GNIO_Conn * c,
+    const unsigned char ** protocol, size_t * len) {
+  return c && c->tls ? gtls_conn_alpn(c->tls, protocol, len)
+                     : GTLS_ERR_INVALID;
+}
+
+GTLS_Result gnio_conn_tls_server_name(const GNIO_Conn * c,
+    const unsigned char ** name, size_t * len) {
+  return c && c->tls ? gtls_conn_server_name(c->tls, name, len)
+                     : GTLS_ERR_INVALID;
+}
+
+uint16_t gnio_conn_tls_version(const GNIO_Conn * c) {
+  return c && c->tls ? gtls_conn_version(c->tls) : 0;
+}
+
+uint16_t gnio_conn_tls_suite(const GNIO_Conn * c) {
+  return c && c->tls ? gtls_conn_suite(c->tls) : 0;
+}
+
+GTLS_Result gnio_conn_tls_identity(const GNIO_Conn * c, size_t * index) {
+  return c && c->tls ? gtls_conn_identity(c->tls, index) : GTLS_ERR_INVALID;
+}
+
+GTLS_Result gnio_conn_tls_peer_chain(const GNIO_Conn * c,
+    GTLS_PeerChain * out) {
+  return c && c->tls ? gtls_conn_peer_chain(c->tls, out) : GTLS_ERR_INVALID;
+}
+
+GTLS_Result gnio_conn_tls_revocation(const GNIO_Conn * c,
+    GTLS_RevocationReport * out) {
+  return c && c->tls ? gtls_conn_revocation(c->tls, out) : GTLS_ERR_INVALID;
+}
+
+GTLS_Result gnio_conn_tls_failure(const GNIO_Conn * c) {
+  return c && c->tls ? gtls_conn_failure(c->tls) : GTLS_ERR_INVALID;
+}
+
+unsigned gnio_conn_tls_alert(const GNIO_Conn * c) {
+  return c && c->tls ? gtls_conn_alert(c->tls) : 0;
 }

@@ -24,6 +24,7 @@
 #include <ghoti.io/net/net.h>
 
 #include "../../src/server/server_internal.h"
+#include "tls_fixture.h"
 
 #include <atomic>
 #include <chrono>
@@ -868,6 +869,7 @@ TEST(ServerCaps, TheHandshakeCountIsCappedPerLoop) {
   EXPECT_EQ(gnio_loop_handshake_begin(t->loop), GNIO_OK);
   EXPECT_EQ(gnio_loop_handshake_begin(t->loop), GNIO_ERR_LIMIT);
   EXPECT_EQ(stats_of(f.s).handshakes, 2u);
+  EXPECT_EQ(stats_of(f.s).refused_handshakes, 1u);
   gnio_loop_handshake_end(t->loop);
   EXPECT_EQ(gnio_loop_handshake_begin(t->loop), GNIO_OK);
   gnio_loop_handshake_end(t->loop);
@@ -2530,6 +2532,217 @@ TEST(ServerStop, EveryLoopEndsItsConnectionsAndTheStopIsReportedOnce) {
     }
   }
   EXPECT_EQ(stats_of(f.s).connections, 0u);
+}
+
+/* ---- TLS on a listener ------------------------------------------------- */
+
+namespace {
+
+// tls in the client role over a real socket.
+struct TlsClient {
+  Client sock;
+  GTLS_ContextConfig cfg;
+  GTLS_Context * ctx = nullptr;
+  GTLS_Conn * conn = nullptr;
+  std::string plain;
+  explicit TlsClient(const char * host = "toy.test") {
+    gtls_context_config_default(&cfg);
+    cfg.role = GTLS_ROLE_CLIENT;
+    cfg.trust = tlsfx::pki().trust;
+    EXPECT_EQ(gtls_context_new(nullptr, &cfg, &ctx), GTLS_OK);
+    EXPECT_EQ(gtls_conn_new(ctx, host, std::strlen(host), &conn), GTLS_OK);
+    EXPECT_EQ(gtls_conn_start(conn), GTLS_OK);
+  }
+  ~TlsClient() {
+    gtls_conn_free(conn);
+    gtls_context_free(ctx);
+  }
+  int64_t now() const {
+    return static_cast<int64_t>(time(nullptr));
+  }
+  void flush() {
+    const unsigned char * out = nullptr;
+    size_t len = 0;
+    gtls_conn_stream_output(conn, &out, &len);
+    if (len > 0) {
+      EXPECT_TRUE(sock.send_text(std::string(
+          reinterpret_cast<const char *>(out), len)));
+      gtls_conn_stream_consume(conn, len);
+    }
+  }
+  void read_plain() {
+    char buf[4096];
+    size_t n = 0;
+    while (gtls_conn_read(conn, buf, sizeof buf, &n) == GTLS_OK && n > 0) {
+      plain.append(buf, n);
+    }
+  }
+  // One read from the socket, fed through.
+  Got step(int ms = 5000) {
+    flush();
+    std::string got;
+    Got g = sock.read(got, ms);
+    size_t off = 0;
+    while (off < got.size()) {
+      size_t k = 0;
+      if (gtls_conn_stream_feed(conn, got.data() + off, got.size() - off,
+              now(), &k) != GTLS_OK) {
+        return Got::END;
+      }
+      off += k;
+      read_plain();
+    }
+    flush();
+    return g;
+  }
+  bool handshake() {
+    for (int i = 0; i < 20 && !gtls_conn_is_connected(conn); i++) {
+      if (step() != Got::DATA) {
+        return false;
+      }
+    }
+    return gtls_conn_is_connected(conn) != 0;
+  }
+  bool echo(const std::string & text) {
+    size_t w = 0;
+    EXPECT_EQ(gtls_conn_write(conn, text.data(), text.size(), &w), GTLS_OK);
+    size_t want = plain.size() + text.size();
+    while (plain.size() < want) {
+      if (step() != Got::DATA) {
+        return false;
+      }
+    }
+    return plain.substr(want - text.size()) == text;
+  }
+};
+
+} // namespace
+
+TEST(ServerTls, AListenerServesTlsFromTheStart) {
+  tlsfx::Endpoint e;
+  {
+    Fixture f;
+    f.make();
+    f.add_loop();
+    GNIO_ListenerConfig c = f.listener_config();
+    c.tls = e.ep;
+    GCU_Socket_Address a = f.listen(&c);
+    size_t out = 0;
+    GNIO_Result d = gnio_tls_endpoint_destroy(e.ep, &out);
+    if (d == GNIO_OK) {
+      e.ep = nullptr; // freed under the listener: nothing may reach it now
+    }
+    ASSERT_EQ(d, GNIO_ERR_REFUSED) << "destroyed while a listener serves it";
+    EXPECT_EQ(out, 1u);
+    TlsClient t;
+    ASSERT_TRUE(t.sock.connect_to(a));
+    ASSERT_TRUE(f.wait_accepted(1));
+    EXPECT_EQ(f.peer(0)->conn, nullptr) << "on_open before the handshake";
+    ASSERT_TRUE(t.handshake());
+    EXPECT_TRUE(t.echo("over tls"));
+    EXPECT_NE(f.peer(0)->conn, nullptr);
+    EXPECT_TRUE(eventually([&] { return stats_of(f.s).handshakes == 0; }));
+  }
+}
+
+TEST(ServerTls, TheHandshakeMustCompleteInTheServersTime) {
+  tlsfx::Endpoint e;
+  Fixture f;
+  GNIO_ServerConfig cfg;
+  gnio_server_config_default(&cfg);
+  cfg.timeouts.handshake_ms = 300;
+  f.make(&cfg);
+  f.add_loop();
+  GNIO_ListenerConfig c = f.listener_config();
+  c.tls = e.ep;
+  GCU_Socket_Address a = f.listen(&c);
+  Client idle;
+  ASSERT_TRUE(idle.connect_to(a));
+  ASSERT_TRUE(f.wait_accepted(1));
+  ASSERT_TRUE(f.wait_ended(0));
+  EXPECT_EQ(f.peer(0)->end, GNIO_END_HANDSHAKE_DEADLINE);
+  std::string got;
+  EXPECT_EQ(idle.read_to_end(got), Got::END);
+  EXPECT_EQ(got, "");
+  EXPECT_TRUE(eventually([&] { return stats_of(f.s).handshakes == 0; }));
+}
+
+TEST(ServerTls, HandshakesPastTheLoopCapAreRefused) {
+  tlsfx::Endpoint e;
+  Fixture f;
+  GNIO_ServerConfig cfg;
+  gnio_server_config_default(&cfg);
+  cfg.limits.max_handshakes_per_loop = 1;
+  f.make(&cfg);
+  f.add_loop();
+  GNIO_ListenerConfig c = f.listener_config();
+  c.tls = e.ep;
+  GCU_Socket_Address a = f.listen(&c);
+  Client first;
+  ASSERT_TRUE(first.connect_to(a));
+  ASSERT_TRUE(f.wait_accepted(1));
+  EXPECT_TRUE(eventually([&] { return stats_of(f.s).handshakes == 1; }));
+  Client second;
+  ASSERT_TRUE(second.connect_to(a));
+  ASSERT_TRUE(f.wait_accepted(2));
+  ASSERT_TRUE(f.wait_ended(1));
+  EXPECT_EQ(f.peer(1)->end, GNIO_END_LIMIT);
+  EXPECT_EQ(stats_of(f.s).refused_handshakes, 1u);
+  EXPECT_FALSE(f.peer(0)->ended);
+}
+
+TEST(ServerTls, AStopEndsAHandshakeAtOnce) {
+  tlsfx::Endpoint e;
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GNIO_ListenerConfig c = f.listener_config();
+  c.tls = e.ep;
+  GCU_Socket_Address a = f.listen(&c);
+  Client idle;
+  ASSERT_TRUE(idle.connect_to(a));
+  ASSERT_TRUE(f.wait_accepted(1));
+  EXPECT_TRUE(eventually([&] { return stats_of(f.s).handshakes == 1; }));
+  ASSERT_EQ(gnio_server_stop(f.s, 60000), GNIO_OK);
+  ASSERT_TRUE(f.wait_ended(0));
+  EXPECT_EQ(f.peer(0)->end, GNIO_END_STOPPED);
+  EXPECT_FALSE(f.peer(0)->told_stop) << "a protocol not yet open was told";
+  EXPECT_TRUE(eventually([&] { return stats_of(f.s).handshakes == 0; }));
+}
+
+// An endpoint allocated from the server's budget must be destroyed before the
+// server, whose destroy refuses while the budget has anything live: so once
+// the server has stopped, nothing of it may still hold the endpoint.
+TEST(ServerTls, AStoppedServersEndpointCanGoFirst) {
+  tlsfx::Endpoint e(true, 0, false);
+  Fixture f;
+  f.make();
+  f.add_loop();
+  ASSERT_EQ(e.make(gnio_budget_allocator(gnio_server_budget(f.s))), GNIO_OK);
+  GNIO_ListenerConfig c = f.listener_config();
+  c.tls = e.ep;
+  GCU_Socket_Address a = f.listen(&c);
+  EXPECT_EQ(gnio_tls_endpoint_holds(e.ep), 1u) << "the listener's";
+  {
+    TlsClient t;
+    ASSERT_TRUE(t.sock.connect_to(a));
+    ASSERT_TRUE(f.wait_accepted(1));
+    ASSERT_TRUE(t.handshake());
+    EXPECT_TRUE(t.echo("before the stop"));
+    EXPECT_EQ(gnio_tls_endpoint_holds(e.ep), 2u) << "and the connection's";
+  }
+  ASSERT_TRUE(f.wait_ended(0));
+  EXPECT_TRUE(eventually([&] { return stats_of(f.s).connections == 0; }));
+  // The counts are read, not tested by a destroy that would free the
+  // endpoint under a listener still holding it.
+  EXPECT_EQ(gnio_tls_endpoint_holds(e.ep), 1u) << "the listener is open";
+  ASSERT_EQ(gnio_server_stop(f.s, 0), GNIO_OK);
+  EXPECT_TRUE(eventually([&] { return gnio_server_outstanding(f.s) == 1; }))
+      << "only the loop is left";
+  ASSERT_EQ(gnio_tls_endpoint_holds(e.ep), 0u) << "held past the close";
+  size_t out = 0;
+  EXPECT_EQ(gnio_tls_endpoint_destroy(e.ep, &out), GNIO_OK) << out;
+  e.ep = nullptr;
 }
 
 int main(int argc, char ** argv) {

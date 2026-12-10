@@ -45,6 +45,7 @@
 #include <ghoti.io/net/server.h>
 
 #include "../conn/conn_internal.h"
+#include "../tls/tls_internal.h"
 #include "server_internal.h"
 
 #include <stddef.h>
@@ -69,6 +70,10 @@ struct GNIO_Link {
   GNIO_Server * server;
   GNIO_Loop * loop;
   GNIO_Listener * listener;
+  // The listener's endpoint, held from the accept until the link is freed:
+  // the listener lets go of its own hold when it closes, which may come
+  // before this connection starts TLS.
+  GNIO_TlsEndpoint * tls;
   GCU_Socket * sock;
   GNIO_Link * prev;
   GNIO_Link * next;
@@ -84,6 +89,8 @@ struct GNIO_Link {
   size_t hold_bytes;
   size_t max_output_bytes;
   uint64_t proxy_until; // monotonic ms
+  uint64_t accepted_ms;  // monotonic ms: the TLS handshake's time runs from here
+  uint64_t handshake_ms;
   // Receiving: bytes read and not yet given to the connection.
   uint8_t * rx;
   size_t rx_cap;
@@ -126,6 +133,14 @@ static void l_free(GNIO_Server * s, void * p) {
   }
 }
 
+/* Free the link itself, letting go of its hold on the endpoint. */
+static void l_free_link(GNIO_Link * link) {
+  if (link->tls) {
+    gnio_tls_endpoint_unhold(link->tls);
+  }
+  l_free(link->server, link);
+}
+
 GNIO_Link * gnio_link_create(GNIO_Server * s, const GNIO_LinkStart * st) {
   const GNIO_Allocator * a = s->alloc;
   GNIO_Link * link = a->malloc_fn(a->ctx, sizeof *link);
@@ -136,6 +151,10 @@ GNIO_Link * gnio_link_create(GNIO_Server * s, const GNIO_LinkStart * st) {
   link->server = s;
   link->loop = st->loop;
   link->listener = st->listener;
+  link->tls = st->listener->tls;
+  if (link->tls) {
+    gnio_tls_endpoint_hold(link->tls);
+  }
   link->sock = st->sock;
   link->table = st->table;
   link->key = st->key;
@@ -143,6 +162,8 @@ GNIO_Link * gnio_link_create(GNIO_Server * s, const GNIO_LinkStart * st) {
   link->max_output_bytes = st->max_output_bytes;
   link->proxy_until = GNIO_NEVER;
   link->timer_at = GNIO_NEVER;
+  link->accepted_ms = now_ms();
+  link->handshake_ms = st->handshake_ms;
   link->info.peer = st->peer;
   link->info.socket_peer = st->peer;
   link->info.listener_name = st->listener->name;
@@ -162,7 +183,7 @@ GNIO_Link * gnio_link_create(GNIO_Server * s, const GNIO_LinkStart * st) {
 
 void gnio_link_discard(GNIO_Link * link) {
   if (link) {
-    l_free(link->server, link);
+    l_free_link(link);
   }
 }
 
@@ -424,7 +445,7 @@ static void link_free(GNIO_Link * link) {
   gnio_server_link_gone(s, loop, link->table, &link->key, true);
   l_free(s, link->rx);
   l_free(s, link->tx);
-  l_free(s, link);
+  l_free_link(link);
   gnio_loop_check_drained(loop);
 }
 
@@ -478,6 +499,8 @@ static void begin_protocol(GNIO_Link * link) {
   d.wakeup_changed = wakeup_changed;
   d.ctx = link;
   d.info = &link->info;
+  d.handshakes = &link->loop->counter;
+  d.handshake_ms = link->handshake_ms;
   gnio_conn_set_driver(link->conn, &d);
 
   GNIO_ConnHandler h;
@@ -493,7 +516,15 @@ static void begin_protocol(GNIO_Link * link) {
   link->handler = h;
   link->conn_ctx = conn_ctx;
   gnio_conn_set_handler(link->conn, &h, conn_ctx);
-  (void)gnio_conn_start(link->conn);
+  if (link->tls) {
+    // TLS from the start: the handshake's time runs from the accept.
+    GNIO_TlsStart start;
+    memset(&start, 0, sizeof start);
+    start.start_ms = link->accepted_ms ? link->accepted_ms : 1;
+    (void)gnio_conn_start_tls(link->conn, link->tls, &start);
+  } else {
+    (void)gnio_conn_start(link->conn);
+  }
 }
 
 /* ---- The PROXY header ---------------------------------------------------- */
@@ -594,7 +625,7 @@ static void post_done(GCU_Loop_Op * op, void * ud) {
     GNIO_Loop * loop = link->loop;
     gnio_server_reset_socket(link->sock);
     gnio_server_link_gone(s, loop, link->table, &link->key, false);
-    l_free(s, link);
+    l_free_link(link);
     gnio_loop_check_drained(loop);
     return;
   }
@@ -701,7 +732,11 @@ void gnio_link_stop(GNIO_Link * link) {
     link_close(link, true);
   } else if (link->phase == PHASE_RUNNING && !link->stop_told) {
     link->stop_told = true;
-    if (link->handler.on_stop
+    if (gnio_conn_tls_handshaking(link->conn)) {
+      // Nothing is in hand to finish: a handshake, or a revocation
+      // suspension, is cut short at once.
+      (void)gnio_conn_close(link->conn, GNIO_END_STOPPED);
+    } else if (link->handler.on_stop
         && gnio_conn_end_reason(link->conn) == GNIO_END_OPEN) {
       link->handler.on_stop(link->conn, link->conn_ctx);
     }

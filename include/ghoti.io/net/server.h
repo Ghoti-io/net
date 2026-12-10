@@ -165,6 +165,16 @@ typedef struct GNIO_ListenerConfig {
   const GNIO_AddressPrefix * forwarding_proxies;
   /** How many. */
   size_t forwarding_proxy_count;
+  /**
+   * Serve TLS from the start of every connection, with this endpoint's
+   * current context: the protocol's `on_open` comes when the handshake
+   * completes (gnio_conn_start_tls()). The handshake must complete within
+   * `GNIO_Timeouts.handshake_ms` of the accept, and is counted against the
+   * loop's `max_handshakes_per_loop`. NULL for plaintext. The endpoint is
+   * held until the server is destroyed, and refuses its own destruction
+   * until then.
+   */
+  GNIO_TlsEndpoint * tls;
 } GNIO_ListenerConfig;
 
 /** @brief What a server reports through `on_event`. */
@@ -223,6 +233,9 @@ typedef struct GNIO_ServerStats {
   uint64_t backoffs;             ///< Pauses after an accept failed.
   uint64_t stopped_at_deadline;  ///< Ended by a stop's drain time.
   uint64_t handshakes;           ///< TLS handshakes in progress, all loops.
+  /** TLS handshakes never started: their loop was at
+   *  `max_handshakes_per_loop`, and the connection was ended. */
+  uint64_t refused_handshakes;
 } GNIO_ServerStats;
 
 /**

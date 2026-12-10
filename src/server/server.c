@@ -48,6 +48,7 @@
 #include <ghoti.io/net/server.h>
 
 #include "../conn/conn_internal.h"
+#include "../tls/tls_internal.h"
 #include "server_internal.h"
 
 #include <errno.h>
@@ -274,6 +275,8 @@ GCU_Loop * gnio_loop_cutil(const GNIO_Loop * loop) {
   return loop ? loop->gcu : NULL;
 }
 
+static void free_listener(GNIO_Server * s, GNIO_Listener * l);
+
 GNIO_Result gnio_server_destroy(GNIO_Server * s, size_t * out_outstanding) {
   if (!s) {
     return GNIO_OK;
@@ -290,10 +293,7 @@ GNIO_Result gnio_server_destroy(GNIO_Server * s, size_t * out_outstanding) {
   GNIO_Listener * l = s->listeners;
   while (l) {
     GNIO_Listener * next = l->next;
-    s_free(s, l->name);
-    s_free(s, l->sources);
-    s_free(s, l->forwarders);
-    s_free(s, l);
+    free_listener(s, l);
     l = next;
   }
   s->listeners = NULL;
@@ -355,6 +355,14 @@ static void watch_done(GCU_Loop_Op * op, void * ud);
 // by the loop's destroy or by a detach, completes it.
 #define WATCH_MS UINT64_MAX
 
+static GNIO_Result counter_begin(void * ctx) {
+  return gnio_loop_handshake_begin(ctx);
+}
+
+static void counter_end(void * ctx) {
+  gnio_loop_handshake_end(ctx);
+}
+
 GNIO_Result gnio_server_attach_loop(GNIO_Server * s, GCU_Loop * gcu,
     GNIO_Loop ** out_loop) {
   if (!s || !gcu || !out_loop) {
@@ -367,6 +375,9 @@ GNIO_Result gnio_server_attach_loop(GNIO_Server * s, GCU_Loop * gcu,
   memset(loop, 0, sizeof *loop);
   loop->server = s;
   loop->gcu = gcu;
+  loop->counter.begin = counter_begin;
+  loop->counter.end = counter_end;
+  loop->counter.ctx = loop;
   gcu_loop_op_init(&loop->stop_op, stop_done, loop);
   gcu_loop_op_init(&loop->drain_op, drain_done, loop);
   gcu_loop_op_init(&loop->watch_op, watch_done, loop);
@@ -540,6 +551,7 @@ GNIO_Result gnio_loop_handshake_begin(GNIO_Loop * loop) {
   GNIO_Result r = GNIO_OK;
   if (loop->handshakes >= s->limits.max_handshakes_per_loop) {
     r = GNIO_ERR_LIMIT;
+    COUNT_FIELD(s, refused_handshakes);
   } else {
     loop->handshakes++;
     s->stats.handshakes++;
@@ -605,6 +617,9 @@ static bool listener_config_valid(const GNIO_ListenerConfig * c) {
 }
 
 static void free_listener(GNIO_Server * s, GNIO_Listener * l) {
+  if (l->tls) {
+    gnio_tls_endpoint_unhold(l->tls);
+  }
   s_free(s, l->name);
   s_free(s, l->sources);
   s_free(s, l->forwarders);
@@ -636,6 +651,11 @@ static GNIO_Result listener_prepare(GNIO_Server * s,
   l->on_accept = c->on_accept;
   l->ctx = c->ctx;
   l->proxy = c->proxy_protocol;
+  // The endpoint cannot be destroyed while the listener can serve it.
+  l->tls = c->tls;
+  if (l->tls) {
+    gnio_tls_endpoint_hold(l->tls);
+  }
   gcu_loop_op_init(&l->start_op, start_done, l);
   gcu_loop_op_init(&l->accept_op, accept_done, l);
   gcu_loop_op_init(&l->backoff_op, backoff_done, l);
@@ -866,7 +886,10 @@ GNIO_Result gnio_listener_address(const GNIO_Listener * l,
 
 /* Close a listener once nothing of it is in flight: its socket is closed, and
  * it stays in the server's list (its name is still read by connections) until
- * the server is destroyed. On the accepting loop's thread. */
+ * the server is destroyed. Its hold on the endpoint ends here, since each
+ * connection it accepted holds the endpoint itself: a stopped server's
+ * endpoint can then be destroyed before the server, as one allocated from the
+ * server's budget must be. On the accepting loop's thread. */
 static void listener_maybe_close(GNIO_Listener * l) {
   if (!l->closing || gcu_loop_op_is_pending(&l->accept_op)
       || gcu_loop_op_is_pending(&l->backoff_op)
@@ -879,6 +902,10 @@ static void listener_maybe_close(GNIO_Listener * l) {
   lock(s);
   l->closed = true;
   unlock(s);
+  if (l->tls) {
+    gnio_tls_endpoint_unhold(l->tls);
+    l->tls = NULL;
+  }
   gnio_loop_check_drained(l->loop);
 }
 
@@ -1140,6 +1167,7 @@ static bool accept_one(GNIO_Listener * l, GCU_Socket * sock,
   st.hold_bytes = (size_t)s->limits.hold_bytes;
   st.max_output_bytes = (size_t)s->limits.max_output_bytes;
   st.proxy_header_ms = s->timeouts.proxy_header_ms;
+  st.handshake_ms = s->timeouts.handshake_ms;
   // Made and posted under the lock: a loop's destroy marks it gone under the
   // same lock before the loop is freed, so the loop chosen here is still
   // there to post to.
