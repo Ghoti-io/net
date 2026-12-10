@@ -35,6 +35,21 @@
 #include <ghoti.io/net/conn.h>
 #include <string.h>
 
+/*
+ * A progress rule's state. Windows are fixed: the first starts when the grace
+ * ends (or when the rule starts running, if later), and each later one where
+ * the last ended. A byte is counted in the window it arrives in.
+ */
+typedef struct {
+  GNIO_Progress rule;
+  bool armed;            // set, and not fired since
+  bool running;          // armed and measuring (see sync_trackers)
+  uint64_t grace_until;  // no window starts before this
+  uint64_t window_start;
+  uint64_t window_bytes; // bytes counted in [window_start, +window_ms)
+  uint64_t last_byte;    // the stall is measured from here
+} Tracker;
+
 struct GNIO_Conn {
   const GNIO_Allocator * alloc;
   GNIO_Transport transport;
@@ -71,6 +86,10 @@ struct GNIO_Conn {
   bool write_shut;   // the transport's sending side is closed
   bool drain_due;    // bytes were queued since the last on_drain
 
+  uint64_t deadline; // monotonic ms, or GNIO_NEVER
+  Tracker rd;
+  Tracker wr;
+
   unsigned depth;    // calls into this connection in progress
   bool destroy_pending;
 };
@@ -91,10 +110,154 @@ const char * gnio_end_reason_string(GNIO_EndReason reason) {
     return "out of memory";
   case GNIO_END_LIMIT:
     return "limit exceeded";
+  case GNIO_END_DEADLINE:
+    return "deadline passed";
+  case GNIO_END_READ_STALL:
+    return "read stalled";
+  case GNIO_END_READ_RATE:
+    return "read too slow";
+  case GNIO_END_WRITE_STALL:
+    return "write stalled";
+  case GNIO_END_WRITE_RATE:
+    return "write too slow";
   case GNIO_END_COUNT:
     break;
   }
   return "unknown";
+}
+
+const char * gnio_timeout_string(GNIO_Timeout which) {
+  switch (which) {
+  case GNIO_TIMEOUT_DEADLINE:
+    return "deadline";
+  case GNIO_TIMEOUT_READ_STALL:
+    return "read stall";
+  case GNIO_TIMEOUT_READ_RATE:
+    return "read rate";
+  case GNIO_TIMEOUT_WRITE_STALL:
+    return "write stall";
+  case GNIO_TIMEOUT_WRITE_RATE:
+    return "write rate";
+  case GNIO_TIMEOUT_COUNT:
+    break;
+  }
+  return "unknown";
+}
+
+static uint64_t sat_add(uint64_t a, uint64_t b) {
+  return a > GNIO_NEVER - b ? GNIO_NEVER : a + b;
+}
+
+static uint64_t now_ms(const GNIO_Conn * c) {
+  return c->clock.monotonic_ms(c->clock.ctx);
+}
+
+/* Start measuring at @p now: a fresh window, and the stall counted from it. */
+static void tracker_start(Tracker * t, uint64_t now) {
+  uint64_t start = now > t->grace_until ? now : t->grace_until;
+  t->running = true;
+  t->window_start = start;
+  t->window_bytes = 0;
+  t->last_byte = start;
+}
+
+static void tracker_sync(Tracker * t, bool active, uint64_t now) {
+  if (!t->armed || !active) {
+    t->running = false;
+  } else if (!t->running) {
+    tracker_start(t, now);
+  }
+}
+
+/* The read rule measures the peer, so it runs only while reading. */
+static bool read_active(const GNIO_Conn * c) {
+  return c->started && !c->ended && !c->paused && !c->read_eof
+      && !c->eof_pending;
+}
+
+static void sync_trackers(GNIO_Conn * c) {
+  if (!c->rd.armed && !c->wr.armed) {
+    return;
+  }
+  uint64_t now = now_ms(c);
+  tracker_sync(&c->rd, read_active(c), now);
+  tracker_sync(&c->wr, !c->ended && c->out_len > 0, now);
+}
+
+/*
+ * Bytes moved at @p now. A window that has ended is settled first: one that
+ * met its minimum rolls forward to the window holding @p now; one that did
+ * not is left due, for run_timers to fire, and the bytes are not counted.
+ */
+static void tracker_bytes(Tracker * t, uint64_t now, uint64_t n) {
+  if (!t->running) {
+    return;
+  }
+  if (now > t->last_byte) {
+    t->last_byte = now;
+  }
+  uint64_t w = t->rule.window_ms;
+  if (w == 0) {
+    return;
+  }
+  if (now >= sat_add(t->window_start, w)) {
+    if (t->window_bytes < t->rule.min_bytes) {
+      return;
+    }
+    uint64_t k = (now - t->window_start) / w;
+    if (k > 1 && t->rule.min_bytes > 0) {
+      // The window after the one that met its minimum ended empty.
+      t->window_start += w;
+      t->window_bytes = 0;
+      return;
+    }
+    t->window_start += k * w;
+    t->window_bytes = 0;
+  }
+  if (now >= t->window_start) {
+    t->window_bytes = sat_add(t->window_bytes, n);
+  }
+}
+
+/* When the tracker next needs looking at, or GNIO_NEVER. */
+static uint64_t tracker_wakeup(const Tracker * t) {
+  if (!t->running) {
+    return GNIO_NEVER;
+  }
+  uint64_t wake = GNIO_NEVER;
+  if (t->rule.stall_ms > 0) {
+    wake = sat_add(t->last_byte, t->rule.stall_ms);
+  }
+  if (t->rule.window_ms > 0) {
+    uint64_t end = sat_add(t->window_start, t->rule.window_ms);
+    if (end < wake) {
+      wake = end;
+    }
+  }
+  return wake;
+}
+
+/* 0 if nothing is due; 1 for the stall; 2 for the rate. */
+static int tracker_due(Tracker * t, uint64_t now) {
+  if (!t->running) {
+    return 0;
+  }
+  if (t->rule.stall_ms > 0 && now >= sat_add(t->last_byte, t->rule.stall_ms)) {
+    return 1;
+  }
+  uint64_t w = t->rule.window_ms;
+  if (w > 0 && now >= sat_add(t->window_start, w)) {
+    if (t->window_bytes < t->rule.min_bytes) {
+      return 2;
+    }
+    uint64_t k = (now - t->window_start) / w;
+    if (k > 1 && t->rule.min_bytes > 0) {
+      return 2;
+    }
+    t->window_start += k * w;
+    t->window_bytes = 0;
+  }
+  return 0;
 }
 
 static void * conn_alloc(GNIO_Conn * c, size_t n) {
@@ -146,6 +309,46 @@ static void check_finish(GNIO_Conn * c) {
   }
 }
 
+/* A timer fired: the protocol decides, or with no on_timeout the connection
+ * ends with the matching reason. */
+static void fire(GNIO_Conn * c, GNIO_Timeout which) {
+  if (c->h.on_timeout) {
+    c->h.on_timeout(c, c->ctx, which);
+  } else {
+    end_conn(c, (GNIO_EndReason)(GNIO_END_DEADLINE + (int)which));
+  }
+}
+
+/*
+ * Fire the first timer that is due, if any. True if one fired, so the caller
+ * moves bytes again (the protocol may have written or closed) and looks again.
+ * Deadlines are on the monotonic clock only: the wall clock being set must
+ * neither fire nor delay one.
+ */
+static bool run_timers(GNIO_Conn * c) {
+  if (!c->started || c->ended) {
+    return false;
+  }
+  uint64_t now = now_ms(c);
+  uint64_t deadline_now = now;
+  if (c->deadline != GNIO_NEVER && deadline_now >= c->deadline) {
+    c->deadline = GNIO_NEVER;
+    fire(c, GNIO_TIMEOUT_DEADLINE);
+    return true;
+  }
+  Tracker * ts[2] = {&c->rd, &c->wr};
+  for (int i = 0; i < 2; i++) {
+    int due = tracker_due(ts[i], now);
+    if (due) {
+      ts[i]->armed = false;
+      ts[i]->running = false;
+      fire(c, (GNIO_Timeout)(GNIO_TIMEOUT_READ_STALL + 2 * i + (due - 1)));
+      return true;
+    }
+  }
+  return false;
+}
+
 static void end_for(GNIO_Conn * c, GNIO_IoStatus st) {
   end_conn(c, st == GNIO_IO_RESET ? GNIO_END_RESET : GNIO_END_IO);
 }
@@ -165,6 +368,7 @@ static bool flush(GNIO_Conn * c) {
       end_for(c, st == GNIO_IO_OK ? GNIO_IO_ERROR : st);
       return true;
     }
+    tracker_bytes(&c->wr, now_ms(c), n);
     c->out_start += n;
     c->out_len -= n;
     if (c->out_len == 0) {
@@ -226,6 +430,7 @@ static bool read_once(GNIO_Conn * c) {
   } else {
     st = c->transport.read(c->transport.ctx, c->hold, c->hold_cap, &n);
     if (st == GNIO_IO_OK && n > 0 && n <= c->hold_cap) {
+      tracker_bytes(&c->rd, now_ms(c), n);
       c->h.on_data(c, c->ctx, c->hold, n);
       return true;
     }
@@ -299,8 +504,12 @@ static void enter(GNIO_Conn * c) {
 /* Returns true if the connection was freed, so the caller must not touch it. */
 static bool leave(GNIO_Conn * c) {
   if (c->depth == 1) {
-    if (c->started && !c->ended) {
+    while (c->started && !c->ended) {
       pump(c);
+      sync_trackers(c);
+      if (!run_timers(c)) {
+        break;
+      }
     }
     finalize(c);
   }
@@ -346,6 +555,7 @@ GNIO_Result gnio_conn_create(const GNIO_Allocator * allocator,
   c->hold_cap = (size_t)limits->hold_bytes;
   c->out_max = (size_t)limits->max_output_bytes;
   c->reason = GNIO_END_OPEN;
+  c->deadline = GNIO_NEVER;
   *out_conn = c;
   return GNIO_OK;
 }
@@ -457,6 +667,7 @@ GNIO_Result gnio_conn_pause_read(GNIO_Conn * c) {
     return GNIO_ERR_INVALID;
   }
   c->paused = true;
+  sync_trackers(c);
   return GNIO_OK;
 }
 
@@ -478,6 +689,81 @@ GNIO_Result gnio_conn_close(GNIO_Conn * c, GNIO_EndReason reason) {
   end_conn(c, reason);
   leave(c);
   return GNIO_OK;
+}
+
+GNIO_Result gnio_conn_set_deadline(GNIO_Conn * c, uint64_t at_ms) {
+  if (!c || c->ended) {
+    return GNIO_ERR_INVALID;
+  }
+  c->deadline = at_ms;
+  return GNIO_OK;
+}
+
+uint64_t gnio_conn_deadline(const GNIO_Conn * c) {
+  return c ? c->deadline : GNIO_NEVER;
+}
+
+static GNIO_Result set_progress(GNIO_Conn * c, Tracker * t,
+    const GNIO_Progress * rule) {
+  if (!rule) {
+    memset(t, 0, sizeof *t);
+    return GNIO_OK;
+  }
+  if (rule->window_ms == 0 && rule->stall_ms == 0) {
+    return GNIO_ERR_INVALID;
+  }
+  uint64_t now = now_ms(c);
+  memset(t, 0, sizeof *t);
+  t->rule = *rule;
+  t->armed = true;
+  t->grace_until = sat_add(now, rule->grace_ms);
+  sync_trackers(c);
+  return GNIO_OK;
+}
+
+GNIO_Result gnio_conn_set_read_progress(GNIO_Conn * c,
+    const GNIO_Progress * rule) {
+  if (!c || c->ended) {
+    return GNIO_ERR_INVALID;
+  }
+  return set_progress(c, &c->rd, rule);
+}
+
+GNIO_Result gnio_conn_set_write_progress(GNIO_Conn * c,
+    const GNIO_Progress * rule) {
+  if (!c || c->ended) {
+    return GNIO_ERR_INVALID;
+  }
+  return set_progress(c, &c->wr, rule);
+}
+
+uint64_t gnio_conn_next_wakeup(const GNIO_Conn * c) {
+  if (!c || c->ended) {
+    return GNIO_NEVER;
+  }
+  uint64_t wake = c->deadline;
+  uint64_t r = tracker_wakeup(&c->rd);
+  uint64_t w = tracker_wakeup(&c->wr);
+  if (r < wake) {
+    wake = r;
+  }
+  if (w < wake) {
+    wake = w;
+  }
+  return wake;
+}
+
+GNIO_Result gnio_conn_tick(GNIO_Conn * c) {
+  if (!c || !c->started || c->ended) {
+    return GNIO_ERR_INVALID;
+  }
+  enter(c);
+  leave(c);
+  return GNIO_OK;
+}
+
+uint64_t gnio_conn_now_ms(const GNIO_Conn * c) {
+  return c ? now_ms(c) : 0;
 }
 
 size_t gnio_conn_output_buffered(const GNIO_Conn * c) {

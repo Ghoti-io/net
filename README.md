@@ -124,7 +124,10 @@ int main(void) {
 - `conn.h`: `GNIO_Conn`, a connection between a protocol's callbacks and a
   `GNIO_Transport`: bytes in order, pause and resume, a bounded holding read
   that still sees the peer's close while paused, output refused whole past its
-  bound, the half-close in both directions, and one `on_end` with the reason.
+  bound, the half-close in both directions, and one `on_end` with the reason;
+  a deadline and read and write progress rules (`GNIO_Progress`) on the
+  monotonic clock, with `gnio_conn_next_wakeup` and `gnio_conn_tick` for the
+  driver.
 - `script.h`: `GNIO_Script`, the scripted transport: a peer that sends bytes
   in chosen cuts, reads output, lets virtual time pass, closes and resets, so
   that a protocol is tested without sockets or real time.

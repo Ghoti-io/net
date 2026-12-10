@@ -333,13 +333,40 @@ static bool conn_open(GNIO_Conn * conn) {
   return gnio_conn_end_reason(conn) == GNIO_END_OPEN;
 }
 
-/* Let time pass. */
+/*
+ * Let time pass. Every wakeup the connection asks for on the way is honored
+ * at its own time, in order, so that a deadline due at 3 s fires at 3 s and
+ * not at the end of a 10 s step; a connection that keeps asking for "now"
+ * gets one tick per instant, so a protocol that re-arms at once cannot stall
+ * the script.
+ */
 static void advance(GNIO_Script * s, GNIO_Conn * conn, uint64_t ms) {
-  (void)conn;
   const GNIO_Clock * clock = gnio_virtual_clock_clock(s->clock);
   uint64_t now = gnio_clock_monotonic_ms(clock);
   uint64_t target = ms >= GNIO_NEVER - 1 - now ? GNIO_NEVER - 1 : now + ms;
+  while (conn_open(conn)) {
+    uint64_t wake = gnio_conn_next_wakeup(conn);
+    if (wake > target) {
+      break;
+    }
+    if (wake > now) {
+      gnio_virtual_clock_advance_to(s->clock, wake);
+      now = wake;
+    }
+    gnio_conn_tick(conn);
+    if (gnio_conn_next_wakeup(conn) <= now) {
+      // Asked again for the same instant: move on rather than spin.
+      if (now == target) {
+        break;
+      }
+      gnio_virtual_clock_advance_to(s->clock, now + 1);
+      now++;
+    }
+  }
   gnio_virtual_clock_advance_to(s->clock, target);
+  if (conn_open(conn)) {
+    gnio_conn_tick(conn);
+  }
 }
 
 GNIO_Result gnio_script_run(GNIO_Script * s, GNIO_Conn * conn) {

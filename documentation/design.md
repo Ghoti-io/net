@@ -123,7 +123,8 @@ this list grows with it.
   `GNIO_VirtualClock` (see *Clocks*).
 - Connections, `GNIO_Conn`, over the transport interface `GNIO_Transport`:
   backpressure both ways, the half-close, the holding read, the output bound
-  and the end report (see *Streams*).
+  and the end report (see *Streams*), and the deadline and progress rates
+  (see *Deadlines and progress*).
 - The scripted transport, `GNIO_Script` (see *The test seam*), and the toy
   line protocol the tests drive through it.
 - Unit tests of all of the above, most of them through the scripted transport
@@ -315,6 +316,49 @@ which is what lets every behavior below be tested byte for byte.
   treated as failed. The reason is what the connection-end hook carries; never
   a payload byte.
 
+## Deadlines and progress
+
+A connection has one deadline and two progress rules, all on the monotonic
+clock, and one wakeup time for its driver: `gnio_conn_next_wakeup` is the
+earliest of them, and `gnio_conn_tick` fires what is due. Timers are also
+checked at the end of every outermost call into the connection, so a driver
+that ticks late fires them late, never not at all.
+
+- **The deadline** (`gnio_conn_set_deadline`) is an absolute monotonic time.
+  It is never compared with the wall clock: setting the system clock forward
+  an hour neither fires it nor, set back, delays it. Calendar times (a
+  certificate's validity, an HTTP date) are read from the wall clock and kept
+  apart; the clock interface carries both so that neither stands in for the
+  other.
+- **A progress rule** (`GNIO_Progress`: grace, window, minimum bytes, stall)
+  bounds how slowly a peer may send (the read rule) or take (the write rule)
+  bytes. The rate is measured in fixed windows: the first starts when the
+  grace ends and each later one where the last ended. A window is never
+  restarted by a byte. A rule that measured "time since the last byte" against
+  a window would let a peer that sends one byte just before each window closes
+  hold the connection indefinitely at almost no rate, which is the slow-read
+  and slow-send attack the rule exists to stop. A window that ends with fewer
+  than `min_bytes` fires the rate timeout at its end. The stall, separately,
+  fires when `stall_ms` passes with no byte at all, measured from the last
+  byte (or from the start of measuring).
+- **What each rule measures.** The read rule measures the peer, so it runs only
+  while the connection reads: it is suspended while the protocol has paused
+  reading (the protocol's own backpressure is not the peer's fault) and after
+  the peer's end of stream, and a new window starts on resume. The write rule
+  measures bytes the transport takes, and runs only while output is waiting;
+  the next write after a drain starts a new window. Bytes arriving during the
+  grace are not counted toward the first window. The grace runs once, from
+  when the rule is set.
+- **Firing.** A timer fires once and is disarmed; the protocol's `on_timeout`
+  decides (close with a response of its own, set it again, or go on). With no
+  `on_timeout` the connection ends at once with the matching reason
+  (`GNIO_END_DEADLINE`, `_READ_STALL`, `_READ_RATE`, `_WRITE_STALL`,
+  `_WRITE_RATE`). Due timers fire in the order deadline, read stall, read rate,
+  write stall, write rate, one at a time, with bytes moved between them.
+- **The scripted transport honors every wakeup on the way**: advancing ten
+  seconds past a deadline due at three fires it at three, so a test of a
+  timer asserts the time it fired, not just that it did.
+
 ## The test seam
 
 `GNIO_Script` (`script.h`) is a transport whose far side is a script of the
@@ -359,6 +403,8 @@ each plant stands for a defect the design above rules out:
 | `write-past-output-bound` | the output bound checks each write alone, not with what is already held | `Conn.AWritePastTheOutputBoundIsRefusedWhole` |
 | `half-close-stops-reading` | closing the sending side stops reading too | `Conn.HalfCloseSendsFinAfterTheQueuedBytesAndKeepsReading` |
 | `peer-close-not-reported-while-paused` | no read stays posted while paused, so a close goes unseen | `Conn.APeerCloseWhilePausedIsReportedBeforeReadingResumes` |
+| `rate-from-last-call` | the rate window restarts at every byte | `ReadProgress.TheRateIsMeasuredOverAWindowFromItsStart` |
+| `deadline-on-wall-clock` | the deadline is compared with the wall clock | `Deadline.IsKeptOnTheMonotonicClockNotTheWallClock` |
 
 ## Sources
 

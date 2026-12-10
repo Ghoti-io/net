@@ -102,6 +102,11 @@ typedef enum {
   GNIO_END_IO,       ///< The transport failed.
   GNIO_END_OOM,      ///< A buffer the connection needed was refused.
   GNIO_END_LIMIT,    ///< Closed by the protocol because a limit was passed.
+  GNIO_END_DEADLINE, ///< The deadline passed.
+  GNIO_END_READ_STALL,  ///< No byte arrived for the read rule's stall time.
+  GNIO_END_READ_RATE,   ///< Too few bytes arrived in a read-rule window.
+  GNIO_END_WRITE_STALL, ///< The peer took no byte for the write rule's stall.
+  GNIO_END_WRITE_RATE,  ///< The peer took too few bytes in a write window.
   GNIO_END_COUNT     ///< Number of reasons; not itself one.
 } GNIO_EndReason;
 
@@ -113,6 +118,42 @@ typedef enum {
  * @return The name.
  */
 GNIO_API const char * gnio_end_reason_string(GNIO_EndReason reason);
+
+/** @brief Which of a connection's timers fired. */
+typedef enum {
+  GNIO_TIMEOUT_DEADLINE = 0, ///< The deadline (gnio_conn_set_deadline()).
+  GNIO_TIMEOUT_READ_STALL,   ///< The read rule's stall time.
+  GNIO_TIMEOUT_READ_RATE,    ///< The read rule's minimum over a window.
+  GNIO_TIMEOUT_WRITE_STALL,  ///< The write rule's stall time.
+  GNIO_TIMEOUT_WRITE_RATE,   ///< The write rule's minimum over a window.
+  GNIO_TIMEOUT_COUNT         ///< Number of kinds; not itself one.
+} GNIO_Timeout;
+
+/**
+ * @brief A static name for a timeout kind, never NULL; "unknown" for a value
+ *        outside the enum.
+ *
+ * @param which The kind.
+ * @return The name.
+ */
+GNIO_API const char * gnio_timeout_string(GNIO_Timeout which);
+
+/**
+ * @brief A progress rule: how slowly a peer may send, or take, bytes.
+ *
+ * Measured on the monotonic clock in fixed windows: the first starts when the
+ * grace ends, and each later one where the last ended - never at the last
+ * byte, so a peer cannot keep a window open by sending one byte just before
+ * it closes. A window in which fewer than `min_bytes` moved fires the rate
+ * timeout at its end. Separately, `stall_ms` with no byte at all fires the
+ * stall timeout. A rule fires once, and is set again to re-arm it.
+ */
+typedef struct GNIO_Progress {
+  uint64_t grace_ms;  ///< From when the rule is set to the first window.
+  uint64_t window_ms; ///< A window's length; 0 means no rate check.
+  uint64_t min_bytes; ///< Bytes required per window.
+  uint64_t stall_ms;  ///< Longest gap between bytes; 0 means no stall check.
+} GNIO_Progress;
 
 /** @brief A connection. */
 typedef struct GNIO_Conn GNIO_Conn;
@@ -162,6 +203,13 @@ typedef struct GNIO_ConnHandler {
    * its transport closed. The last callback. May be NULL.
    */
   void (*on_end)(GNIO_Conn * conn, void * ctx, GNIO_EndReason reason);
+  /**
+   * A timer fired (@p which); it is disarmed, and the protocol decides: close
+   * with a response of its own, set it again, or let the connection go on.
+   * NULL means the connection ends at once with the matching reason
+   * (::GNIO_END_DEADLINE and so on).
+   */
+  void (*on_timeout)(GNIO_Conn * conn, void * ctx, GNIO_Timeout which);
 } GNIO_ConnHandler;
 
 /**
@@ -298,6 +346,84 @@ GNIO_API GNIO_Result gnio_conn_resume_read(GNIO_Conn * conn);
  *         reason out of range.
  */
 GNIO_API GNIO_Result gnio_conn_close(GNIO_Conn * conn, GNIO_EndReason reason);
+
+/**
+ * @brief Set the connection's deadline, an absolute time on the monotonic
+ *        clock; ::GNIO_NEVER clears it.
+ *
+ * It fires once, at the first gnio_conn_tick() at or after that time. It is
+ * never compared with the wall clock, so setting the system clock neither
+ * fires nor delays it.
+ *
+ * @param conn The connection.
+ * @param at_ms When, in the clock's monotonic milliseconds.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL or an ended connection.
+ */
+GNIO_API GNIO_Result gnio_conn_set_deadline(GNIO_Conn * conn, uint64_t at_ms);
+
+/**
+ * @brief The deadline set, or ::GNIO_NEVER.
+ *
+ * @param conn The connection; NULL gives ::GNIO_NEVER.
+ * @return The time.
+ */
+GNIO_API uint64_t gnio_conn_deadline(const GNIO_Conn * conn);
+
+/**
+ * @brief Set, replace or (with NULL) clear the read progress rule.
+ *
+ * It measures the peer: it runs while the connection is reading, and is
+ * suspended while the protocol has paused reading and after the peer's end of
+ * stream; on resume a new window starts. Setting it starts its grace now.
+ *
+ * @param conn The connection.
+ * @param rule The rule, copied; NULL clears it.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for a NULL or ended @p conn, or a
+ *         rule with neither a `window_ms` nor a `stall_ms`.
+ */
+GNIO_API GNIO_Result gnio_conn_set_read_progress(GNIO_Conn * conn,
+    const GNIO_Progress * rule);
+
+/**
+ * @brief Set, replace or (with NULL) clear the write progress rule.
+ *
+ * It measures the bytes the transport takes, and runs only while output is
+ * waiting; once all is taken it is suspended, and the next write starts a
+ * new window.
+ *
+ * @param conn The connection.
+ * @param rule The rule, copied; NULL clears it.
+ * @return As gnio_conn_set_read_progress().
+ */
+GNIO_API GNIO_Result gnio_conn_set_write_progress(GNIO_Conn * conn,
+    const GNIO_Progress * rule);
+
+/**
+ * @brief When the connection next needs gnio_conn_tick(): the earliest of its
+ *        deadline and its running progress rules, on the monotonic clock.
+ *
+ * @param conn The connection; NULL gives ::GNIO_NEVER.
+ * @return The time, or ::GNIO_NEVER when nothing is armed or the connection
+ *         has ended. A driver waits until then (or until I/O) and ticks.
+ */
+GNIO_API uint64_t gnio_conn_next_wakeup(const GNIO_Conn * conn);
+
+/**
+ * @brief The driver: time has passed. Fires every timer that is due, in the
+ *        order deadline, read stall, read rate, write stall, write rate.
+ *
+ * @param conn The connection.
+ * @return As gnio_conn_readable().
+ */
+GNIO_API GNIO_Result gnio_conn_tick(GNIO_Conn * conn);
+
+/**
+ * @brief The connection's clock, now, in monotonic milliseconds.
+ *
+ * @param conn The connection; NULL gives 0.
+ * @return The time.
+ */
+GNIO_API uint64_t gnio_conn_now_ms(const GNIO_Conn * conn);
 
 /**
  * @brief Bytes queued for the peer and not yet taken by the transport.

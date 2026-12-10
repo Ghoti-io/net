@@ -187,6 +187,21 @@ plant peer-close-not-reported-while-paused src/conn/conn.c testConn \
       return false;
     }'
 
+# The rate window restarts at every byte, so a peer that sends one byte just
+# before each window would close keeps the connection forever.
+plant rate-from-last-call src/conn/conn.c testProgress \
+  'ReadProgress.TheRateIsMeasuredOverAWindowFromItsStart' \
+  '    t->window_bytes = sat_add(t->window_bytes, n);' \
+  '    t->window_bytes = sat_add(t->window_bytes, n);
+    t->window_start = now;'
+
+# The deadline is compared with the wall clock, so setting the system clock
+# fires (or delays) it.
+plant deadline-on-wall-clock src/conn/conn.c testProgress \
+  'Deadline.IsKeptOnTheMonotonicClockNotTheWallClock' \
+  '  uint64_t deadline_now = now;' \
+  '  uint64_t deadline_now = (uint64_t)c->clock.unix_s(c->clock.ctx) * 1000u;'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1
