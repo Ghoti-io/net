@@ -489,20 +489,33 @@ and require the same replies each time.
 
 `tests/fuzz/fuzz_net_stream.cpp` runs a connection and the toy line protocol
 against a scripted peer whose every action comes from the input: bytes in any
-cuts, time passing, the peer reading part of the output, its close and its
-reset, and the protocol's own pause, resume, half-close and deadline. Its first
-byte chooses the holding buffer, the output bound, the budget (from one too
-small for the read buffer to one that never binds), whether the peer reads
-only when told, and a read progress rule. After every action it checks four
-invariants, and a broken one is printed as
+cuts, time passing, the peer reading part of the output, its close, its reset
+and transport errors on either side; and the protocol's own calls: pause,
+resume, half-close, a deadline, a write-progress rule, writes of chosen sizes
+(up to past the largest output bound), a close with any reason, and a destroy
+from inside its next callback (`on_end` included). The test destroys the
+connection from a script call, and the wall clock jumps by hours either way.
+Its first byte chooses the holding buffer, the output bound, the budget (from
+one too small for the read buffer to one that never binds), whether the peer
+reads only when told, and a read progress rule. After every action it checks
+five invariants, and a broken one is printed as
 `fuzz_net_stream: invariant: <name>` before the harness aborts:
 
-- **output bound**: the output held never passes `max_output_bytes`;
-- **use after close**: no callback after `on_end`, and a write after the end
-  is refused;
-- **budget exceeded**: the budget's peak never passes its limit;
-- **allocation not freed**: once the connection is destroyed, the budget holds
-  nothing.
+- **output bound**: what the allocator handed the connection never passes its
+  struct, its holding buffer and `max_output_bytes`, and the output it
+  reports buffered never passes the bound. The first is measured from the
+  allocation sizes, so an output buffer grown past the bound is caught even
+  when the bytes queued in it stay within it;
+- **use after close**: no callback after `on_end`, a write after the end is
+  refused, and a call that freed the connection returns
+  `GNIO_ERR_CANCELLED` (and one that did not, does not);
+- **budget exceeded**: the bytes the budget took from the allocator under it
+  never pass its limit. The harness supplies that allocator and counts every
+  block itself, so the invariant does not rest on the budget's own count;
+- **deadline early**: a connection ended by its deadline ended at or after
+  it on the monotonic clock, whatever the wall clock did;
+- **allocation not freed**: once the connection is destroyed, the budget and
+  the allocator under it hold nothing of it.
 
 The seed corpus, `tests/fuzz/corpus/net_stream/`, is written by
 `tools/make-fuzz-seeds.py`, one small session per mechanism the invariants
@@ -539,6 +552,8 @@ rules out:
 | `script-reads-past-a-reset` | the scripted peer delivers bytes sent before a reset | `Script.AResetLosesTheBytesNotYetRead` |
 | `fuzz-output-bound` | as `write-past-output-bound` | `fuzz_net_stream`: output bound |
 | `fuzz-write-after-end` | a write after the end is accepted | `fuzz_net_stream`: use after close |
+| `fuzz-callback-after-end` | the end is reported again by a later call | `fuzz_net_stream`: use after close |
+| `fuzz-output-buffer-oversized` | the output buffer grows past the bound though the bytes queued do not | `fuzz_net_stream`: output bound |
 | `fuzz-budget-unchecked` | the budget never refuses | `fuzz_net_stream`: budget exceeded |
 | `fuzz-hold-buffer-leaked` | the read buffer is dropped, not freed, at the end | `fuzz_net_stream`: allocation not freed |
 

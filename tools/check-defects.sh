@@ -338,6 +338,19 @@ plant fuzz-write-after-end src/conn/conn.c fuzz-replay 'use after close' \
   '  if (!c->started || c->ended || c->shut_requested) {' \
   '  if (!c->started || c->shut_requested) {'
 
+# The end reported again by a later call: a callback after on_end.
+plant fuzz-callback-after-end src/conn/conn.c fuzz-replay 'use after close' \
+  '  if (!c->ended || c->end_reported) {' \
+  '  if (!c->ended) {'
+
+# The output buffer grown past the bound while the bytes queued stay within
+# it: only the allocation shows it.
+plant fuzz-output-buffer-oversized src/conn/conn.c fuzz-replay 'output bound' \
+  '      if (cap > c->out_max && need <= c->out_max) {
+        cap = c->out_max;
+      }' \
+  ''
+
 plant fuzz-budget-unchecked src/memory/budget.c fuzz-replay 'budget exceeded' \
   '    if (n > limit || current > limit - n) {' \
   '    if (current > limit - n) {'

@@ -74,9 +74,19 @@ struct ToyLine {
     return h;
   }
 
+  // For the fuzz harness: destroy the connection from inside the next
+  // callback, whichever it is (on_end included), as a protocol may.
+  bool destroy_in_next_callback = false;
+  bool destroyed = false;
+
   void note_callback() {
     if (ended) {
       callbacks_after_end++;
+    }
+    if (destroy_in_next_callback && !destroyed) {
+      destroy_in_next_callback = false;
+      destroyed = true;
+      gnio_conn_destroy(conn);
     }
   }
 
