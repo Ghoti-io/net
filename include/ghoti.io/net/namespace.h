@@ -84,6 +84,7 @@
 #define gnio_conn_held GHOTIIO_NET(gnio_conn_held)
 #define gnio_conn_is_paused GHOTIIO_NET(gnio_conn_is_paused)
 #define gnio_conn_output_buffered GHOTIIO_NET(gnio_conn_output_buffered)
+#define gnio_conn_output_room GHOTIIO_NET(gnio_conn_output_room)
 #define gnio_conn_pause_read GHOTIIO_NET(gnio_conn_pause_read)
 #define gnio_conn_readable GHOTIIO_NET(gnio_conn_readable)
 #define gnio_conn_resume_read GHOTIIO_NET(gnio_conn_resume_read)

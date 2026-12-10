@@ -814,6 +814,13 @@ size_t gnio_conn_output_buffered(const GNIO_Conn * c) {
   return c ? c->out_len : 0;
 }
 
+size_t gnio_conn_output_room(const GNIO_Conn * c) {
+  if (!c || !c->started || c->ended || c->shut_requested) {
+    return 0;
+  }
+  return c->out_max - c->out_len;
+}
+
 size_t gnio_conn_held(const GNIO_Conn * c) {
   return c ? c->held : 0;
 }

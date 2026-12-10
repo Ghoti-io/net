@@ -697,6 +697,31 @@ TEST(Conn, AWriteErrorFailsTheHalfClose) {
   EXPECT_FALSE(gnio_script_peer_saw_fin(n.script));
 }
 
+// The room left is exactly what a write accepts: a write of it fits, one
+// byte more is refused, and the room comes back as the peer reads.
+TEST(Conn, TheRoomLeftIsWhatAWriteAccepts) {
+  Recorder r; // outlives the connection
+  Net n(0);
+  n.limits.max_output_bytes = 100;
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  EXPECT_EQ(gnio_conn_output_room(n.conn), 0u) << "not started";
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  EXPECT_EQ(gnio_conn_output_room(n.conn), 100u);
+  std::string a(60, 'a');
+  ASSERT_EQ(gnio_conn_write(n.conn, u8(a.c_str()), a.size()), GNIO_OK);
+  ASSERT_EQ(gnio_conn_output_room(n.conn), 40u);
+  std::string b(41, 'b');
+  EXPECT_EQ(gnio_conn_write(n.conn, u8(b.c_str()), b.size()), GNIO_ERR_LIMIT);
+  EXPECT_EQ(gnio_conn_write(n.conn, u8(b.c_str()), 40), GNIO_OK);
+  EXPECT_EQ(gnio_conn_output_room(n.conn), 0u);
+  ASSERT_EQ(gnio_script_peer_read(n.script, 30), GNIO_OK);
+  n.run();
+  EXPECT_EQ(gnio_conn_output_room(n.conn), 30u);
+  ASSERT_EQ(gnio_conn_shutdown_write(n.conn), GNIO_OK);
+  EXPECT_EQ(gnio_conn_output_room(n.conn), 0u) << "shut for writing";
+  EXPECT_EQ(gnio_conn_output_room(nullptr), 0u);
+}
+
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

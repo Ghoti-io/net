@@ -196,7 +196,7 @@ does not change shape when the mechanism arrives.
 | `max_connections_per_proxy` | 10,000 | listeners | A trusted proxy whose clients are named only per request, inside the protocol, carries many clients on its own address; the per-address cap would starve them, so it is bounded by the total instead |
 | `max_handshakes_per_loop` | 256 | TLS wrapping | A handshake does public-key work on the loop's thread; 256 in progress bounds what a flood of handshakes can queue on one loop while a reconnect burst still gets through |
 | `hold_bytes` | 16 KiB | connections | The holding read (see *Streams*): 2^14 bytes is the largest TLS record's plaintext (RFC 8446, section 5.1), so a paused protocol never holds less than a whole record, and 10,000 paused connections hold 160 MiB |
-| `max_output_bytes` | 64 KiB | connections | The output a connection holds for a peer that has not taken it. It must hold whole the largest unit a protocol here writes at once: a full TLS record with its overhead, or HTTP/2's default 65,535-byte flow-control window. Beyond that a larger buffer adds no throughput (the operating system's send buffer is behind it) and only lets a peer that does not read pin more memory. Not among the plan's proposals; settled by that reasoning |
+| `max_output_bytes` | 64 KiB | connections | The output a connection holds for a peer that has not taken it: a hard bound, since a write past it is refused whole. The protocols above write in units far smaller than a flow-control window: a TLS 1.3 record is at most 2^14 + 256 bytes after its 5-byte header (RFC 8446, section 5.2), and an HTTP/2 frame at most 16,384 bytes of payload by default (RFC 9113, section 4.2, `SETTINGS_MAX_FRAME_SIZE`) after its 9-byte header; an HTTP/2 sender writes its window as a series of frames, never at once. The bound must take one whole unit after a drain, about 16.3 KiB; 64 KiB takes three whole TLS records (3 x 16,645 bytes) with room to spare, so a protocol can queue the next record while the last is still being taken, without waiting on `on_drain` for each. Beyond that a larger buffer adds no throughput (the operating system's send buffer is behind it) and only lets a peer that does not read pin more memory. `gnio_conn_output_room` tells a protocol how much the next write may hold |
 | `budget_bytes` | 512 MiB | the budget | Bounds everything a server holds (see *Memory*): room for 10,000 connections' holding buffers (160 MiB) and their TLS state with headroom, while staying well inside a small host's memory |
 
 | Field | Default | Read by | Why this number |
@@ -574,7 +574,10 @@ the text it was written from:
 - RFC 9112, HTTP/1.1: section 9.6, the staged close, whose bounds are the
   protocol's (see *Limits and timeouts*).
 - RFC 8446, TLS 1.3: section 5.1, the 2^14-byte limit on a record's plaintext
-  that sizes the holding buffer.
+  that sizes the holding buffer; section 5.2, the 2^14 + 256-byte limit on a
+  protected record, one of the units the output bound must hold.
+- RFC 9113, HTTP/2: section 4.2, the 16,384-byte default frame payload, the
+  other.
 - RFC 8305, Happy Eyeballs version 2: section 3, the address-family queries a
   dialer issues together and stops waiting on, and section 5, the connection
   attempts it races and abandons; the operations `GNIO_ERR_CANCELLED` reports.

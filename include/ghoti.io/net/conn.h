@@ -489,6 +489,20 @@ GNIO_API uint64_t gnio_conn_now_ms(const GNIO_Conn * conn);
 GNIO_API size_t gnio_conn_output_buffered(const GNIO_Conn * conn);
 
 /**
+ * @brief The most bytes gnio_conn_write() would accept now: the room left
+ *        under `max_output_bytes`.
+ *
+ * A protocol that writes in units of its own (frames, records) sizes the
+ * next one by it rather than learning the bound from a refusal. The budget
+ * may still refuse the buffer (::GNIO_ERR_OOM).
+ *
+ * @param conn The connection; NULL gives 0.
+ * @return The room; 0 for a connection not started, ended, or shut for
+ *         writing.
+ */
+GNIO_API size_t gnio_conn_output_room(const GNIO_Conn * conn);
+
+/**
  * @brief Bytes held while reading is paused.
  *
  * @param conn The connection; NULL gives 0.
