@@ -266,8 +266,8 @@ plant fuzz-write-after-end src/conn/conn.c fuzz-replay 'use after close' \
   '  if (!c->started || c->shut_requested) {'
 
 plant fuzz-budget-unchecked src/memory/budget.c fuzz-replay 'budget exceeded' \
-  '    if (n > budget->limit || current > budget->limit - n) {' \
-  '    if (false) {'
+  '    if (n > limit || current > limit - n) {' \
+  '    if (current > limit - n) {'
 
 plant fuzz-hold-buffer-leaked src/conn/conn.c fuzz-replay 'allocation not freed' \
   '  conn_free(c, c->hold);

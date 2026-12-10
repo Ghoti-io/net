@@ -116,7 +116,7 @@ struct Net {
         << "the connection left memory allocated";
     gnio_script_destroy(script);
     gnio_virtual_clock_destroy(vc);
-    gnio_budget_destroy(budget);
+    EXPECT_EQ(gnio_budget_destroy(budget), GNIO_OK);
   }
 };
 

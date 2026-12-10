@@ -23,7 +23,7 @@ struct Budget {
     EXPECT_EQ(gnio_budget_create(base, limit, &b), GNIO_OK);
   }
   ~Budget() {
-    gnio_budget_destroy(b);
+    EXPECT_EQ(gnio_budget_destroy(b), GNIO_OK);
   }
   const GNIO_Allocator * a() const {
     return gnio_budget_allocator(b);
@@ -157,11 +157,75 @@ TEST(Budget, AZeroLimitRefusesEverything) {
   EXPECT_EQ(gnio_budget_in_use(b.b), 0u);
 }
 
-TEST(Budget, CallocWhoseProductOverflowsIsRefused) {
+// A request too large to count is refused, and counted as a refusal like
+// one past the limit; it never reaches the allocator underneath.
+TEST(Budget, ARequestTooLargeToCountIsRefusedAndCounted) {
   Budget b(UINT64_MAX);
   EXPECT_EQ(b.a()->calloc_fn(b.a()->ctx, SIZE_MAX / 2, 3), nullptr);
+  EXPECT_EQ(gnio_budget_refused(b.b), 1u);
+  EXPECT_EQ(b.a()->calloc_fn(b.a()->ctx, 1, SIZE_MAX), nullptr);
+  EXPECT_EQ(gnio_budget_refused(b.b), 2u);
   EXPECT_EQ(b.a()->malloc_fn(b.a()->ctx, SIZE_MAX), nullptr);
+  EXPECT_EQ(gnio_budget_refused(b.b), 3u);
+  void * p = b.a()->malloc_fn(b.a()->ctx, 8);
+  ASSERT_NE(p, nullptr);
+  EXPECT_EQ(b.a()->realloc_fn(b.a()->ctx, p, SIZE_MAX), nullptr);
+  EXPECT_EQ(gnio_budget_refused(b.b), 4u);
+  b.a()->free_fn(b.a()->ctx, p);
   EXPECT_EQ(gnio_budget_in_use(b.b), 0u);
+  EXPECT_EQ(gnio_budget_peak(b.b), 8 + H);
+}
+
+// The peak is memory the process held: a request the allocator underneath
+// refused, though the budget had reserved room for it, never raises it.
+TEST(Budget, ThePeakCountsOnlyBytesTheAllocatorHandedOut) {
+  Failing f;
+  Budget b(1 << 20, &f.alloc);
+  void * p = b.a()->malloc_fn(b.a()->ctx, 100);
+  ASSERT_NE(p, nullptr);
+  f.fail = true;
+  EXPECT_EQ(b.a()->malloc_fn(b.a()->ctx, 5000), nullptr);
+  EXPECT_EQ(b.a()->calloc_fn(b.a()->ctx, 10, 500), nullptr);
+  EXPECT_EQ(b.a()->realloc_fn(b.a()->ctx, p, 9000), nullptr);
+  EXPECT_EQ(gnio_budget_peak(b.b), 100 + H);
+  f.fail = false;
+  b.a()->free_fn(b.a()->ctx, p);
+}
+
+// A lowered limit applies to the next allocation; what is held stays valid,
+// and allocations are refused until frees bring the bytes under it.
+TEST(Budget, ALoweredLimitAppliesToTheNextAllocation) {
+  Budget b(1 << 20);
+  void * p = b.a()->malloc_fn(b.a()->ctx, 1000);
+  ASSERT_NE(p, nullptr);
+  gnio_budget_set_limit(b.b, 500);
+  EXPECT_EQ(gnio_budget_limit(b.b), 500u);
+  EXPECT_EQ(b.a()->malloc_fn(b.a()->ctx, 1), nullptr);
+  EXPECT_EQ(gnio_budget_in_use(b.b), 1000 + H);
+  b.a()->free_fn(b.a()->ctx, p);
+  void * q = b.a()->malloc_fn(b.a()->ctx, 100);
+  EXPECT_NE(q, nullptr);
+  gnio_budget_set_limit(b.b, UINT64_MAX);
+  EXPECT_EQ(gnio_budget_limit(b.b), SIZE_MAX);
+  void * r = b.a()->malloc_fn(b.a()->ctx, 4000);
+  EXPECT_NE(r, nullptr);
+  b.a()->free_fn(b.a()->ctx, q);
+  b.a()->free_fn(b.a()->ctx, r);
+  gnio_budget_set_limit(nullptr, 5);
+}
+
+// Destroying a budget with a live block would leave its holder freeing
+// through a destroyed budget: it is refused, and the budget still works.
+TEST(Budget, DestroyIsRefusedWhileABlockIsLive) {
+  GNIO_Budget * b = nullptr;
+  ASSERT_EQ(gnio_budget_create(nullptr, 1 << 20, &b), GNIO_OK);
+  const GNIO_Allocator * a = gnio_budget_allocator(b);
+  void * p = a->malloc_fn(a->ctx, 10);
+  ASSERT_NE(p, nullptr);
+  EXPECT_EQ(gnio_budget_destroy(b), GNIO_ERR_REFUSED);
+  EXPECT_EQ(gnio_budget_in_use(b), 10 + H);
+  a->free_fn(a->ctx, p);
+  EXPECT_EQ(gnio_budget_destroy(b), GNIO_OK);
 }
 
 TEST(Budget, ALimitAboveSizeMaxIsSizeMax) {
@@ -205,13 +269,14 @@ TEST(Budget, NullBudgetQueriesGiveZero) {
   EXPECT_EQ(gnio_budget_peak(nullptr), 0u);
   EXPECT_EQ(gnio_budget_limit(nullptr), 0u);
   EXPECT_EQ(gnio_budget_refused(nullptr), 0u);
-  gnio_budget_destroy(nullptr);
+  EXPECT_EQ(gnio_budget_destroy(nullptr), GNIO_OK);
 }
 
 // Many threads allocating at once against a limit they press on: the peak
-// never passes the limit (a check-then-add would let two threads both pass a
-// check only one fits under), and every byte comes back. This runs without a
-// race detector here; the thread sanitizer pass covers it with one.
+// never passes the limit, and every byte comes back. A reservation split into
+// a check and a separate add would let two threads both pass a check only one
+// fits under; this test can see that only when the threads happen to
+// interleave there, so it is a stress test, not a gate for that defect.
 TEST(Budget, ConcurrentAllocationsNeverPassTheLimit) {
   const size_t block = 1000;
   const size_t limit = 20 * (block + H);

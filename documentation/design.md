@@ -229,15 +229,40 @@ its connections counted.
   counts the difference between the old and new sizes.
 - **The limit.** An allocation that would take the count past the limit
   returns NULL without asking the allocator underneath, and is counted in
-  `gnio_budget_refused()`. The bytes are reserved before the underlying
-  allocator is called, with a compare-and-swap on the count, so that several
-  threads allocating at once cannot together pass a limit that each checked
-  alone; if the underlying allocator then fails, the reservation is given back.
-  A growing reallocation reserves the difference the same way; a shrinking one
-  is counted only once it has happened, because a failed shrink leaves the
-  block where it was.
-- **Threads.** The counting allocator may be used from any thread; its counts
-  are cutil atomics. `gnio_budget_in_use()` and `gnio_budget_peak()` read them.
+  `gnio_budget_refused()`, as is a request too large to count at all (a size
+  near `SIZE_MAX`, an overflowing `calloc`). The bytes are reserved before the
+  underlying allocator is called, with a compare-and-swap on a reservation
+  count, so that several threads allocating at once cannot together pass a
+  limit that each checked alone; if the underlying allocator then fails, the
+  reservation is given back. A growing reallocation reserves the difference
+  the same way; a shrinking one is counted only once it has happened, because
+  a failed shrink leaves the block where it was.
+- **Held, and the peak.** Bytes count as held (`gnio_budget_in_use()`) and can
+  raise the peak only once the underlying allocator has handed them out. A
+  reservation the allocator refused was never memory the process held, and a
+  peak that counted it would overstate what the process needed: the figure the
+  load gate compares with the operating system's own account.
+- **A limit that changes.** `gnio_budget_set_limit()` changes the limit from
+  any thread, for the next allocation. A server shedding load lowers it below
+  what is held: nothing is freed, and new allocations are refused until frees
+  bring the bytes held under it, which is the behavior a caller lowering a
+  budget wants (the connections already admitted keep their memory; nothing
+  new is admitted).
+- **Destroying.** `gnio_budget_destroy()` refuses (`GNIO_ERR_REFUSED`) while
+  a block allocated through the budget is live, and leaves the budget as it
+  was. Destroying it anyway would leave the block's holder to free it through
+  a destroyed budget later, a use after free in someone else's code; refusing
+  reports the leak to the one caller able to find it.
+- **Threads.** The counting allocator and `gnio_budget_set_limit()` may be used
+  from any thread; the counts and the limit are cutil atomics. The reservation
+  being one compare-and-swap, not a check and then an add, is what keeps
+  concurrent allocations under the limit. The stress test of many threads
+  pressing on the limit sees a split reservation only when two threads happen
+  to interleave between the check and the add, so it is not a gate for that
+  defect, and no test here makes the interleaving happen on demand. A race
+  detector does not see it either, since both halves would be atomic
+  operations: it is a logic race, not a data race. A deterministic check of
+  that interleaving is owed.
 - **Not trusted alone.** A counter can be wrong in a way its own tests share,
   so the load gate compares the budget's peak with the operating system's
   account of the server process's memory, and both must stay under the budget

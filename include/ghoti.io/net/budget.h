@@ -50,8 +50,10 @@ extern "C" {
  * The allocator gnio_budget_allocator() returns may be used from any thread:
  * the counts are kept with atomic operations, and an allocation reserves its
  * bytes under the limit before it asks the underlying allocator for them, so
- * the bytes held never pass the limit, however many threads allocate at once.
- * Creating and destroying the budget are not thread-safe.
+ * the bytes held never pass the limit in force when they were allocated,
+ * however many threads allocate at once. gnio_budget_set_limit() may be called
+ * from any thread too. Creating and destroying the budget are not
+ * thread-safe.
  */
 typedef struct GNIO_Budget GNIO_Budget;
 
@@ -72,15 +74,32 @@ GNIO_API GNIO_Result gnio_budget_create(const GNIO_Allocator * base,
     uint64_t limit_bytes, GNIO_Budget ** out_budget);
 
 /**
- * @brief Destroy a budget.
+ * @brief Destroy a budget, if nothing is allocated through it.
  *
- * Every block allocated through its allocator must have been freed first
- * (gnio_budget_in_use() is zero): a block freed afterwards would be freed
- * through a destroyed budget. NULL does nothing.
+ * A budget with a live block is not destroyed: the block would later be freed
+ * through a destroyed budget, by whoever still holds it. The budget is left as
+ * it was, and the caller learns that something it allocated was not released.
  *
- * @param budget The budget.
+ * @param budget The budget; NULL does nothing.
+ * @return ::GNIO_OK, destroyed (or NULL); ::GNIO_ERR_REFUSED, not destroyed,
+ *         because a block allocated through it is still live (or an
+ *         allocation is in progress on another thread).
  */
-GNIO_API void gnio_budget_destroy(GNIO_Budget * budget);
+GNIO_API GNIO_Result gnio_budget_destroy(GNIO_Budget * budget);
+
+/**
+ * @brief Change the limit.
+ *
+ * Applies to the next allocation, from any thread. Lowering it below what is
+ * already held frees nothing: the blocks held stay valid, and allocations are
+ * refused until frees bring the bytes held under the new limit. A server
+ * shedding load lowers it; one recovering raises it.
+ *
+ * @param budget The budget; NULL does nothing.
+ * @param limit_bytes The new limit; above `SIZE_MAX` is taken as `SIZE_MAX`.
+ */
+GNIO_API void gnio_budget_set_limit(GNIO_Budget * budget,
+    uint64_t limit_bytes);
 
 /**
  * @brief The counting allocator.
@@ -89,7 +108,9 @@ GNIO_API void gnio_budget_destroy(GNIO_Budget * budget);
  * gnio_budget_overhead(), until it is freed; a reallocation counts the
  * difference between the old and new sizes. A request that would take the
  * bytes held past the limit returns NULL without calling the underlying
- * allocator, as does a `calloc_fn` whose product overflows. `free_fn(NULL)`
+ * allocator, as does a request too large to count (a size near `SIZE_MAX`, or
+ * a `calloc_fn` whose product overflows); each is counted by
+ * gnio_budget_refused(). `free_fn(NULL)`
  * does nothing. A block must be freed or reallocated only through this
  * allocator, never through the underlying one.
  *
@@ -110,13 +131,17 @@ GNIO_API size_t gnio_budget_in_use(const GNIO_Budget * budget);
 /**
  * @brief The most bytes held at once since the budget was created.
  *
+ * Counts only bytes the underlying allocator handed out: a request it
+ * refused never raises the peak.
+ *
  * @param budget The budget; NULL gives 0.
- * @return The high-water mark, never above gnio_budget_limit().
+ * @return The high-water mark, never above the highest limit in force.
  */
 GNIO_API size_t gnio_budget_peak(const GNIO_Budget * budget);
 
 /**
- * @brief The limit, as gnio_budget_create() took it.
+ * @brief The limit now, as gnio_budget_create() or gnio_budget_set_limit()
+ *        last set it.
  *
  * @param budget The budget; NULL gives 0.
  * @return The limit in bytes.
@@ -124,7 +149,8 @@ GNIO_API size_t gnio_budget_peak(const GNIO_Budget * budget);
 GNIO_API size_t gnio_budget_limit(const GNIO_Budget * budget);
 
 /**
- * @brief How many allocations the limit has refused.
+ * @brief How many allocations the budget has refused: past the limit, or too
+ *        large to count.
  *
  * @param budget The budget; NULL gives 0.
  * @return The count since the budget was created.

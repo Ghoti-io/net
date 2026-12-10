@@ -120,7 +120,7 @@ TEST(VirtualClock, ItsAllocationGoesThroughTheAllocatorGiven) {
   EXPECT_GT(gnio_budget_in_use(b), 0u);
   gnio_virtual_clock_destroy(vc);
   EXPECT_EQ(gnio_budget_in_use(b), 0u);
-  gnio_budget_destroy(b);
+  EXPECT_EQ(gnio_budget_destroy(b), GNIO_OK);
 }
 
 int main(int argc, char ** argv) {

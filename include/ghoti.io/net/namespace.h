@@ -74,6 +74,7 @@
 #define gnio_budget_overhead GHOTIIO_NET(gnio_budget_overhead)
 #define gnio_budget_peak GHOTIIO_NET(gnio_budget_peak)
 #define gnio_budget_refused GHOTIIO_NET(gnio_budget_refused)
+#define gnio_budget_set_limit GHOTIIO_NET(gnio_budget_set_limit)
 #define gnio_clock_monotonic_ms GHOTIIO_NET(gnio_clock_monotonic_ms)
 #define gnio_clock_unix_s GHOTIIO_NET(gnio_clock_unix_s)
 #define gnio_conn_close GHOTIIO_NET(gnio_conn_close)

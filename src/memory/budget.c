@@ -46,41 +46,65 @@
 struct GNIO_Budget {
   GNIO_Allocator iface;        // what gnio_budget_allocator() hands out
   const GNIO_Allocator * base; // where the bytes come from
-  size_t limit;
-  GCU_Atomic_Size in_use;
+  GCU_Atomic_Size limit;
+  // Bytes taken under the limit, including those whose underlying
+  // allocation is still in progress; what the limit is checked against.
+  GCU_Atomic_Size reserved;
+  // Bytes the underlying allocator has actually handed out and not yet
+  // taken back: what gnio_budget_in_use() and the peak report.
+  GCU_Atomic_Size held;
   GCU_Atomic_Size peak;
   GCU_Atomic_Size refused;
 };
 
+static void refuse(GNIO_Budget * budget) {
+  gcu_atomic_size_fetch_add(&budget->refused, 1);
+}
+
 /*
  * Take n bytes under the limit before the underlying allocator is asked for
- * them. Reserving first, with a compare-and-swap, is what keeps the bytes held
- * at or below the limit when several threads allocate at once: a check
- * followed by an add would let two of them both pass a check that only one
- * fits under.
+ * them. Reserving first, with a compare-and-swap, is what keeps the bytes
+ * reserved at or below the limit when several threads allocate at once: a
+ * check followed by an add would let two of them both pass a check that only
+ * one fits under. The limit is read on each attempt, so a lowered limit
+ * applies to the next allocation.
  */
 static bool reserve(GNIO_Budget * budget, size_t n) {
-  size_t current = gcu_atomic_size_load(&budget->in_use);
+  size_t current = gcu_atomic_size_load(&budget->reserved);
   for (;;) {
-    if (n > budget->limit || current > budget->limit - n) {
-      gcu_atomic_size_fetch_add(&budget->refused, 1);
+    size_t limit = gcu_atomic_size_load(&budget->limit);
+    if (n > limit || current > limit - n) {
+      refuse(budget);
       return false;
     }
-    if (gcu_atomic_size_compare_exchange(&budget->in_use, &current,
+    if (gcu_atomic_size_compare_exchange(&budget->reserved, &current,
             current + n)) {
-      break;
+      return true;
     }
   }
-  size_t now = current + n;
+}
+
+/* A reservation the underlying allocator did not fill: give it back. */
+static void unreserve(GNIO_Budget * budget, size_t n) {
+  gcu_atomic_size_fetch_sub(&budget->reserved, n);
+}
+
+/*
+ * The underlying allocator handed out n more bytes. Only now do they count
+ * as held, and only now can they raise the peak: a reservation that the
+ * underlying allocator refused was never memory the process held.
+ */
+static void hold(GNIO_Budget * budget, size_t n) {
+  size_t now = gcu_atomic_size_fetch_add(&budget->held, n) + n;
   size_t peak = gcu_atomic_size_load(&budget->peak);
   while (peak < now
       && !gcu_atomic_size_compare_exchange(&budget->peak, &peak, now)) {
   }
-  return true;
 }
 
 static void release(GNIO_Budget * budget, size_t n) {
-  gcu_atomic_size_fetch_sub(&budget->in_use, n);
+  gcu_atomic_size_fetch_sub(&budget->held, n);
+  gcu_atomic_size_fetch_sub(&budget->reserved, n);
 }
 
 static void * finish(void * block, size_t size) {
@@ -99,6 +123,7 @@ static size_t size_of(void * ptr) {
 static void * budget_malloc(void * ctx, size_t size) {
   GNIO_Budget * budget = ctx;
   if (size > SIZE_MAX - HEADER) {
+    refuse(budget);
     return NULL;
   }
   size_t total = size + HEADER;
@@ -107,19 +132,22 @@ static void * budget_malloc(void * ctx, size_t size) {
   }
   void * block = budget->base->malloc_fn(budget->base->ctx, total);
   if (!block) {
-    release(budget, total);
+    unreserve(budget, total);
     return NULL;
   }
+  hold(budget, total);
   return finish(block, size);
 }
 
 static void * budget_calloc(void * ctx, size_t nitems, size_t size) {
   GNIO_Budget * budget = ctx;
   if (size != 0 && nitems > SIZE_MAX / size) {
+    refuse(budget);
     return NULL;
   }
   size_t bytes = nitems * size;
   if (bytes > SIZE_MAX - HEADER) {
+    refuse(budget);
     return NULL;
   }
   size_t total = bytes + HEADER;
@@ -128,9 +156,10 @@ static void * budget_calloc(void * ctx, size_t nitems, size_t size) {
   }
   void * block = budget->base->calloc_fn(budget->base->ctx, 1, total);
   if (!block) {
-    release(budget, total);
+    unreserve(budget, total);
     return NULL;
   }
+  hold(budget, total);
   return finish(block, bytes);
 }
 
@@ -140,6 +169,7 @@ static void * budget_realloc(void * ctx, void * ptr, size_t size) {
     return budget_malloc(ctx, size);
   }
   if (size > SIZE_MAX - HEADER) {
+    refuse(budget);
     return NULL;
   }
   size_t old = size_of(ptr);
@@ -153,9 +183,10 @@ static void * budget_realloc(void * ctx, void * ptr, size_t size) {
     void * block = budget->base->realloc_fn(budget->base->ctx,
         header_of(ptr), size + HEADER);
     if (!block) {
-      release(budget, delta);
+      unreserve(budget, delta);
       return NULL;
     }
+    hold(budget, delta);
     return finish(block, size);
   }
   // Shrinking: counted only once it has happened, since a failed shrink
@@ -197,20 +228,35 @@ GNIO_Result gnio_budget_create(const GNIO_Allocator * base,
   budget->iface.realloc_fn = budget_realloc;
   budget->iface.free_fn = budget_free;
   budget->base = base;
-  budget->limit = limit_bytes > SIZE_MAX ? SIZE_MAX : (size_t)limit_bytes;
-  gcu_atomic_size_init(&budget->in_use, 0);
+  gcu_atomic_size_init(&budget->limit,
+      limit_bytes > SIZE_MAX ? SIZE_MAX : (size_t)limit_bytes);
+  gcu_atomic_size_init(&budget->reserved, 0);
+  gcu_atomic_size_init(&budget->held, 0);
   gcu_atomic_size_init(&budget->peak, 0);
   gcu_atomic_size_init(&budget->refused, 0);
   *out_budget = budget;
   return GNIO_OK;
 }
 
-void gnio_budget_destroy(GNIO_Budget * budget) {
+GNIO_Result gnio_budget_destroy(GNIO_Budget * budget) {
   if (!budget) {
-    return;
+    return GNIO_OK;
+  }
+  // A live block would later be freed through a destroyed budget, by a user
+  // that still holds it: refuse, and leave the budget as it was.
+  if (gcu_atomic_size_load(&budget->reserved) != 0) {
+    return GNIO_ERR_REFUSED;
   }
   const GNIO_Allocator * base = budget->base;
   base->free_fn(base->ctx, budget);
+  return GNIO_OK;
+}
+
+void gnio_budget_set_limit(GNIO_Budget * budget, uint64_t limit_bytes) {
+  if (budget) {
+    gcu_atomic_size_store(&budget->limit,
+        limit_bytes > SIZE_MAX ? SIZE_MAX : (size_t)limit_bytes);
+  }
 }
 
 const GNIO_Allocator * gnio_budget_allocator(GNIO_Budget * budget) {
@@ -218,7 +264,7 @@ const GNIO_Allocator * gnio_budget_allocator(GNIO_Budget * budget) {
 }
 
 size_t gnio_budget_in_use(const GNIO_Budget * budget) {
-  return budget ? gcu_atomic_size_load(&budget->in_use) : 0;
+  return budget ? gcu_atomic_size_load(&budget->held) : 0;
 }
 
 size_t gnio_budget_peak(const GNIO_Budget * budget) {
@@ -226,7 +272,7 @@ size_t gnio_budget_peak(const GNIO_Budget * budget) {
 }
 
 size_t gnio_budget_limit(const GNIO_Budget * budget) {
-  return budget ? budget->limit : 0;
+  return budget ? gcu_atomic_size_load(&budget->limit) : 0;
 }
 
 size_t gnio_budget_refused(const GNIO_Budget * budget) {
