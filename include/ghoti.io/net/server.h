@@ -341,8 +341,10 @@ GNIO_API GNIO_Result gnio_server_listen(GNIO_Server * server,
  *        listening TCP socket, and here to be of @p family.
  *
  * @param server The server.
- * @param native The socket. It becomes the server's on success; on failure
- *        it is still the caller's, open.
+ * @param native The socket. On success it is the server's: the server
+ *        works through a copy of the handle and closes this one, so its
+ *        number is not to be used again. On any failure it is still the
+ *        caller's, open and unchanged (it is never adopted itself).
  * @param family ::GCU_SOCKET_IPV4 or ::GCU_SOCKET_IPV6: the family it must
  *        be; 0 takes either.
  * @param config As for gnio_server_listen(); `dual_stack` is ignored.

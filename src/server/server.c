@@ -30,6 +30,10 @@
  * Winsock's error codes and `AcceptEx` for the same on Windows.
  */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L // F_DUPFD_CLOEXEC
+#endif
+
 #ifdef _WIN32
 // Before anything that includes windows.h (cutil's mutex and semaphore do).
 #include <winsock2.h>
@@ -51,7 +55,9 @@
 #include <string.h>
 
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 #define BACKOFF_FIRST_MS 10
@@ -725,6 +731,48 @@ static int native_family(GCU_Socket_Native native) {
   return 0;
 }
 
+/*
+ * A second handle for the same socket, not inherited by children. The
+ * server adopts this one, so that nothing done to it, closing included,
+ * touches the caller's handle until everything has succeeded: cutil cannot
+ * give an adopted socket back without closing it, and the post that starts
+ * the listener can still fail after the adoption.
+ */
+static GNIO_Result duplicate_native(GCU_Socket_Native native,
+    GCU_Socket_Native * out) {
+#ifdef _WIN32
+  // TODO(windows): run under wine only. The same process may be named as
+  // the target of WSADuplicateSocketW; the copy is a socket in its own
+  // right, overlapped, and closing either leaves the other open.
+  WSAPROTOCOL_INFOW info;
+  if (WSADuplicateSocketW(native, GetCurrentProcessId(), &info) != 0) {
+    return WSAGetLastError() == WSAENOTSOCK ? GNIO_ERR_INVALID : GNIO_ERR_IO;
+  }
+  SOCKET d = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO,
+      FROM_PROTOCOL_INFO, &info, 0,
+      WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+  if (d == INVALID_SOCKET) {
+    return GNIO_ERR_IO;
+  }
+  *out = d;
+#else
+  int d = fcntl(native, F_DUPFD_CLOEXEC, 0);
+  if (d < 0) {
+    return errno == EBADF ? GNIO_ERR_INVALID : GNIO_ERR_IO;
+  }
+  *out = d;
+#endif
+  return GNIO_OK;
+}
+
+static void close_native(GCU_Socket_Native native) {
+#ifdef _WIN32
+  (void)closesocket(native);
+#else
+  (void)close(native);
+#endif
+}
+
 GNIO_Result gnio_server_adopt_listener(GNIO_Server * s,
     GCU_Socket_Native native, GCU_Socket_Family family,
     const GNIO_ListenerConfig * c, GNIO_Listener ** out) {
@@ -742,27 +790,34 @@ GNIO_Result gnio_server_adopt_listener(GNIO_Server * s,
       return have == 0 ? GNIO_ERR_UNSUPPORTED : GNIO_ERR_INVALID;
     }
   }
-  // Everything that can fail without the socket is done first, so that a
-  // failure leaves the socket the caller's, open.
+  // The caller's handle is not touched until everything has succeeded: a
+  // copy of it is adopted, and closed on any failure.
   GNIO_Listener * l = NULL;
   GNIO_Result r = listener_prepare(s, c, &l);
   if (r != GNIO_OK) {
     return r;
   }
+  GCU_Socket_Native copy;
+  r = duplicate_native(native, &copy);
+  if (r != GNIO_OK) {
+    free_listener(s, l);
+    return r;
+  }
   GCU_Socket * sock = NULL;
   r = socket_result(
-      gcu_socket_adopt(&sock, native, GCU_SOCKET_ADOPT_LISTENER, s->alloc));
+      gcu_socket_adopt(&sock, copy, GCU_SOCKET_ADOPT_LISTENER, s->alloc));
   if (r != GNIO_OK) {
+    close_native(copy);
     free_listener(s, l);
     return r;
   }
   r = listener_start(s, l, sock, out);
   if (r != GNIO_OK) {
-    // A server that began stopping during the call: the socket is adopted,
-    // and closing it is the only way to let it go.
-    (void)gcu_socket_close(sock);
+    (void)gcu_socket_close(sock); // the copy
+    return r;
   }
-  return r;
+  close_native(native); // the server's now, through its copy
+  return GNIO_OK;
 }
 
 GNIO_Result gnio_listener_address(const GNIO_Listener * l,

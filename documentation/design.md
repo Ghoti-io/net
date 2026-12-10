@@ -671,8 +671,14 @@ when asked (`dual_stack`, `IPV6_V6ONLY` off). `gnio_server_adopt_listener`
 takes a listening socket this process did not create (one inherited from a
 service manager, or from a parent that passed it on across `exec`):
 cutil's `gcu_socket_adopt` checks that it is a listening TCP socket, and the
-family asked for is checked before anything is changed, so that on any
-failure the handle is still the caller's, open. A listener is closed by the
+family asked for is checked before anything is changed. On any failure the
+handle is still the caller's, open and unchanged: the server adopts a copy of
+it (`F_DUPFD_CLOEXEC`; on Windows `WSADuplicateSocketW` into this process),
+since cutil cannot give an adopted socket back without closing it and the
+post that starts the listener can still fail after the adoption (no loop
+attached, a stop begun, the accepting loop being destroyed). Only once the
+listener has started is the caller's handle closed; the server holds the
+socket through its copy. A listener is closed by the
 stop (or by a fatal accept error) once nothing of it is in flight, and stays
 in the server's list until the server is destroyed, so that a connection may
 keep its name.
@@ -932,6 +938,7 @@ rules out:
 | `proxy-from-unlisted-source` | a PROXY listener takes a header from a source not on its list | `ServerProxy.AnUnlistedSourceIsRefused` |
 | `proxy-sniffed` | bytes that are not a PROXY header are taken for a client that sent none | `ServerProxy.ANoHeaderConnectionIsRefusedNotGuessed` |
 | `timer-leaked-per-connection` | a closed connection's timer is left running, and holds its state until it fires | `ServerTimers.AnEndedConnectionLeavesNoTimer` |
+| `adopt-closes-callers-socket` | a listener that cannot start closes the handle the caller passed to adopt, which the caller still owns | `ServerAdopt.ARefusalLeavesTheSocketOpenAndTheCallers` |
 | `stop-waits-on-connection` | the drain time passes and no connection is ended | `ServerStop.TheDrainTimeEndsEveryConnection` |
 | `drain-timer-failure-unbounded` | a drain timer that cannot start leaves the open connections to run, and the stop never finishes | `ServerStop.StopFinishesWhenItsDrainTimerCannotStart` |
 | `inherited-pid-unchecked` | variables a parent left set are taken as this process's | `Inherited.MeantForAnotherProcessIsNone` |

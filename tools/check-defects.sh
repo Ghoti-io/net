@@ -540,6 +540,16 @@ plant drain-timer-failure-unbounded src/server/server.c testServer \
       end_links(loop);' \
   ''
 
+# A listener that cannot start closes the socket the caller passed to adopt,
+# which the caller still owns.
+plant adopt-closes-callers-socket src/server/server.c testServer \
+  'ServerAdopt.ARefusalLeavesTheSocketOpenAndTheCallers' \
+  '    (void)gcu_socket_close(sock); // the copy
+    return r;' \
+  '    (void)gcu_socket_close(sock); // the copy
+    close_native(native);
+    return r;'
+
 # Inherited descriptors.
 
 # Variables a parent left set are taken as this process's.

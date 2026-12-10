@@ -1381,6 +1381,30 @@ TEST(ServerAdopt, AWrongFamilyOrANonListenerIsRefusedAndLeftOpen) {
   client_close(fd);
 }
 
+// Before any loop is attached there is nothing to accept on: refused, and
+// the socket is still the caller's, open and listening, to adopt later.
+TEST(ServerAdopt, ARefusalLeavesTheSocketOpenAndTheCallers) {
+  Fixture f;
+  f.make();
+  GNIO_ListenerConfig lc = f.listener_config();
+  ClientSocket fd = native_listener(AF_INET, true);
+  ASSERT_NE(fd, CLIENT_INVALID);
+  EXPECT_EQ(gnio_server_adopt_listener(f.s, static_cast<GCU_Socket_Native>(fd),
+                GCU_SOCKET_IPV4, &lc, nullptr),
+      GNIO_ERR_INVALID);
+  ASSERT_TRUE(still_open(fd));
+  f.add_loop();
+  GNIO_Listener * l = nullptr;
+  ASSERT_EQ(gnio_server_adopt_listener(f.s, static_cast<GCU_Socket_Native>(fd),
+                GCU_SOCKET_IPV4, &lc, &l),
+      GNIO_OK);
+  GCU_Socket_Address a;
+  ASSERT_EQ(gnio_listener_address(l, &a), GNIO_OK);
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  expect_echo(c, "adopted on the second try");
+}
+
 int main(int argc, char ** argv) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
