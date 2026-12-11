@@ -427,10 +427,14 @@ check-edges: $(APP_DIR)/$(TARGET) ## Fail on an #include or NEEDED edge outside 
 # pins. Not part of `make test`: it needs those images and a container engine,
 # and runs outside any build container. A missing image or a version that
 # drifted fails; nothing is skipped.
-check-interop: $(APP_DIR)/examples/toyline$(EXE_EXTENSION) ## Run examples/toyline against openssl s_client and gnutls-cli, implicit and STARTTLS
+check-interop: $(APP_DIR)/examples/toyline$(EXE_EXTENSION) ## Run examples/toyline against openssl s_client and gnutls-cli: ten checks in each of four cases
 	@LD_LIBRARY_PATH="$(TEST_LD_PATH)" PREFIX="$(PREFIX)" python3 tools/oracle/interop.py --toyline $(APP_DIR)/examples/toyline$(EXE_EXTENSION)
 
-INTEROP_PLANTS := interop-starttls-plaintext interop-no-alpn interop-sni-not-strict interop-nist-chacha
+INTEROP_PLANTS := interop-starttls-plaintext interop-no-alpn interop-sni-not-strict \
+	interop-nist-chacha interop-no-close-notify interop-client-close-unseen \
+	interop-tls12-dropped interop-tls-drain-lost interop-no-ticket-keys \
+	interop-client-output-uncapped interop-client-output-logged \
+	interop-timeout-leaves-container
 
 interop-plants: $(APP_DIR)/examples/toyline$(EXE_EXTENSION) ## Plant each interop defect in a scratch copy and require check-interop to catch it
 	@status=0; for p in $(INTEROP_PLANTS); do \

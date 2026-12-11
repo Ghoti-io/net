@@ -26,7 +26,8 @@
  * (RFC 3207), so that stock clients can drive it (`openssl s_client
  * -starttls smtp`, `gnutls-cli --starttls-proto=smtp`).
  *
- *     toyline --pki DIR [--starttls] [--nist] [--alpn NAME]...
+ *     toyline --pki DIR [--starttls] [--nist] [--tls12] [--tickets] [--log]
+ *             [--alpn NAME]...
  *
  * Listens on 127.0.0.1 on a port the system chooses, prints
  * `listening 127.0.0.1:PORT`, and serves until its standard input ends.
@@ -35,7 +36,11 @@
  * `250-toy` and `250 STARTTLS` while an upgrade is possible, and `250 toy`
  * otherwise; `STARTTLS` answers `220 ready` in the clear and then starts the
  * handshake; `ECHO text` answers `250 text`; `NOOP` answers `250 ok`; `QUIT`
- * answers `221 bye` and closes. Anything else is `500 unknown command`.
+ * answers `221 bye` and closes. `BIG n` (n from 1 to 100000) answers n
+ * lines of `250-` and 70 `x`, then `250 big done`: more than the output
+ * bound holds at once, so it is written as the bound makes room (`on_drain`),
+ * and the commands after it wait, unread, until it is done. Anything else is
+ * `500 unknown command`.
  *
  * The identities come from DIR: `toy` (named toy.test and *.toy.test),
  * `other` (other.test), and `plain`, which has no name, each as `NAME.der`
@@ -44,6 +49,13 @@
  * refused with `unrecognized_name`, and one that sends no name is served.
  * `--nist` restricts the suites and groups to NIST SP 800-52 Rev. 2's.
  * `--alpn` lists the application protocols offered, in preference order.
+ * `--tls12` enables TLS 1.2 beside TLS 1.3. `--tickets` makes a random
+ * ticket key at start, valid for a day, so that clients can resume.
+ * `--log` prints a line for each connection as it ends, after the listening
+ * line: `end REASON eof=E version=V alert=A`, where REASON is the end
+ * reason's name, E is 1 when the peer's end of stream was seen (on_read_eof),
+ * V the TLS version in hex (0 for none) and A the alert sent or received (0
+ * for none).
  *
  * The certificate and key types belong to the `tls` library's interface
  * (`GTLS_Identity` holds a `GCERT_Key`), so they reach this program through
@@ -54,19 +66,28 @@
 #include <ghoti.io/net/server.h>
 #include <ghoti.io/net/tls.h>
 
+#include <ghoti.io/security/random.h>
+#include <ghoti.io/security/secret.h>
+
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define MAX_LINE 512
 #define MAX_ALPN 8
 #define IDENTITIES 3
+#define BIG_MAX 100000
+#define BIG_WIDTH 70
 
 typedef struct Options {
   const char * pki;
   bool starttls;
   bool nist;
+  bool tls12;
+  bool tickets;
+  bool log;
   const char * alpn[MAX_ALPN];
   size_t alpn_count;
 } Options;
@@ -76,6 +97,11 @@ typedef struct Line {
   GNIO_TlsEndpoint * upgrade; // the endpoint STARTTLS upgrades under; NULL for none
   bool in_tls;
   bool quit;
+  bool eof;            // on_read_eof was called
+  bool log;            // print the end line
+  unsigned long big;   // lines of a BIG still to write; 0 for none
+  uint8_t * rest;      // what followed a BIG in its delivery, read after it
+  size_t rest_len;
   size_t len;
   char buf[MAX_LINE];
 } Line;
@@ -83,6 +109,7 @@ typedef struct Line {
 typedef struct Server {
   GNIO_TlsEndpoint * endpoint;
   bool starttls;
+  bool log;
 } Server;
 
 static void reply(Line * t, const char * text) {
@@ -133,6 +160,14 @@ static bool command(Line * t, const char * line) {
       reply(t, "220 ready");
       return true;
     }
+  } else if (is_verb(line, "BIG")) {
+    char * end = NULL;
+    unsigned long n = line[3] ? strtoul(line + 4, &end, 10) : 0;
+    if (n == 0 || n > BIG_MAX || !end || *end != '\0') {
+      reply(t, "501 BIG takes 1 to 100000");
+    } else {
+      t->big = n;
+    }
   } else if (is_verb(line, "QUIT")) {
     t->quit = true;
     reply(t, "221 bye");
@@ -149,9 +184,54 @@ static void on_open(GNIO_Conn * conn, void * ctx) {
   reply(t, "220 toy ready");
 }
 
+static void feed(Line * t, const uint8_t * data, size_t len);
+
+/* Write what the bound has room for of a BIG; when it is all written, read
+ * what came after it. */
+static void big_write(Line * t) {
+  static const char line[] = "250-"
+      "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n";
+  const size_t n = sizeof line - 1;
+  while (t->big > 0 && gnio_conn_output_room(t->conn) >= n) {
+    if (gnio_conn_write(t->conn, (const uint8_t *)line, n) != GNIO_OK) {
+      (void)gnio_conn_close(t->conn, GNIO_END_OOM);
+      return;
+    }
+    t->big--;
+  }
+  if (t->big > 0) {
+    return; // on_drain comes back here
+  }
+  reply(t, "250 big done");
+  if (gnio_conn_end_reason(t->conn) != GNIO_END_OPEN) {
+    return;
+  }
+  uint8_t * rest = t->rest;
+  size_t rest_len = t->rest_len;
+  t->rest = NULL;
+  t->rest_len = 0;
+  (void)gnio_conn_resume_read(t->conn);
+  feed(t, rest, rest_len);
+  free(rest);
+}
+
+static void on_drain(GNIO_Conn * conn, void * ctx) {
+  (void)conn;
+  Line * t = ctx;
+  if (t->big > 0) {
+    big_write(t);
+  }
+}
+
 static void on_data(GNIO_Conn * conn, void * ctx, const uint8_t * data,
     size_t len) {
-  Line * t = ctx;
+  (void)conn;
+  feed(ctx, data, len);
+}
+
+static void feed(Line * t, const uint8_t * data, size_t len) {
+  GNIO_Conn * conn = t->conn;
   for (size_t i = 0; i < len; i++) {
     char ch = (char)data[i];
     if (ch != '\n') {
@@ -171,6 +251,22 @@ static void on_data(GNIO_Conn * conn, void * ctx, const uint8_t * data,
     if (gnio_conn_end_reason(conn) != GNIO_END_OPEN) {
       return;
     }
+    if (t->big > 0) {
+      // What follows waits, unread, until the BIG is written: the rest of
+      // this delivery is kept, and reading pauses.
+      if (len - i - 1 > 0) {
+        t->rest = malloc(len - i - 1);
+        if (!t->rest) {
+          (void)gnio_conn_close(conn, GNIO_END_OOM);
+          return;
+        }
+        memcpy(t->rest, data + i + 1, len - i - 1);
+        t->rest_len = len - i - 1;
+      }
+      (void)gnio_conn_pause_read(conn);
+      big_write(t);
+      return;
+    }
     if (upgrade) {
       // Bytes after the command in this delivery arrived before the
       // handshake; the connection refuses them (RFC 3207 section 4.2).
@@ -187,7 +283,8 @@ static void on_data(GNIO_Conn * conn, void * ctx, const uint8_t * data,
 }
 
 static void on_read_eof(GNIO_Conn * conn, void * ctx) {
-  (void)ctx;
+  Line * t = ctx;
+  t->eof = true;
   (void)gnio_conn_shutdown_write(conn);
 }
 
@@ -198,9 +295,16 @@ static void on_tls_ready(GNIO_Conn * conn, void * ctx) {
 }
 
 static void on_end(GNIO_Conn * conn, void * ctx, GNIO_EndReason reason) {
-  (void)conn;
-  (void)reason;
-  free(ctx);
+  Line * t = ctx;
+  if (t->log) {
+    // One loop thread serves every connection, so the lines never mix.
+    printf("end %s eof=%d version=%x alert=%u\n", gnio_end_reason_string(reason),
+        t->eof ? 1 : 0, (unsigned)gnio_conn_tls_version(conn),
+        gnio_conn_tls_alert(conn));
+    fflush(stdout);
+  }
+  free(t->rest);
+  free(t);
 }
 
 static GNIO_Result on_accept(void * ctx, const GNIO_ConnInfo * info,
@@ -212,10 +316,12 @@ static GNIO_Result on_accept(void * ctx, const GNIO_ConnInfo * info,
     return GNIO_ERR_OOM;
   }
   t->upgrade = s->starttls ? s->endpoint : NULL;
+  t->log = s->log;
   memset(out_handler, 0, sizeof *out_handler);
   out_handler->on_open = on_open;
   out_handler->on_data = on_data;
   out_handler->on_read_eof = on_read_eof;
+  out_handler->on_drain = on_drain;
   out_handler->on_tls_ready = on_tls_ready;
   out_handler->on_end = on_end;
   *out_conn_ctx = t;
@@ -302,7 +408,8 @@ static bool material_load(Material * m, const char * dir) {
 
 static int usage(void) {
   fprintf(stderr,
-      "usage: toyline --pki DIR [--starttls] [--nist] [--alpn NAME]...\n");
+      "usage: toyline --pki DIR [--starttls] [--nist] [--tls12] [--tickets]\n"
+      "               [--log] [--alpn NAME]...\n");
   return 2;
 }
 
@@ -315,6 +422,12 @@ static int parse(int argc, char ** argv, Options * o) {
       o->starttls = true;
     } else if (strcmp(argv[i], "--nist") == 0) {
       o->nist = true;
+    } else if (strcmp(argv[i], "--tls12") == 0) {
+      o->tls12 = true;
+    } else if (strcmp(argv[i], "--tickets") == 0) {
+      o->tickets = true;
+    } else if (strcmp(argv[i], "--log") == 0) {
+      o->log = true;
     } else if (strcmp(argv[i], "--alpn") == 0 && i + 1 < argc) {
       if (o->alpn_count == MAX_ALPN) {
         return usage();
@@ -364,6 +477,9 @@ int main(int argc, char ** argv) {
   config.role = GTLS_ROLE_SERVER;
   config.identities = ids;
   config.identity_count = IDENTITIES;
+  if (o.tls12) {
+    config.versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
+  }
   if (o.nist) {
     gnio_tls_nist_preset(&config);
   }
@@ -396,7 +512,23 @@ int main(int argc, char ** argv) {
     goto done;
   }
 
-  Server state = {endpoint, o.starttls};
+  if (o.tickets) {
+    // A key from the kernel generator, sealing from now for a day.
+    GTLS_TicketKey key;
+    int64_t now = (int64_t)time(NULL);
+    key.not_before = now;
+    key.not_after = now + 86400;
+    bool made = gsec_random_bytes(key.name, sizeof key.name, NULL) == GSEC_OK
+        && gsec_random_bytes(key.key, sizeof key.key, NULL) == GSEC_OK
+        && gnio_tls_endpoint_rotate_ticket_key(endpoint, &key, now) == GNIO_OK;
+    (void)gsec_wipe(&key, sizeof key);
+    if (!made) {
+      fprintf(stderr, "toyline: cannot make a ticket key\n");
+      goto done;
+    }
+  }
+
+  Server state = {endpoint, o.starttls, o.log};
   GNIO_ListenerConfig lc;
   memset(&lc, 0, sizeof lc);
   lc.name = "toyline";

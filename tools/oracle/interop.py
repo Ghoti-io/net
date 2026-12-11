@@ -19,8 +19,8 @@ pinned in containers/IMAGES - `openssl s_client` and `gnutls-cli`.
 
 Four cases: each client, with TLS from the first byte and with the upgrade
 of an SMTP-shaped STARTTLS (`s_client -starttls smtp`,
-`gnutls-cli --starttls-proto=smtp`). Each case makes five checks, each a
-connection of its own:
+`gnutls-cli --starttls-proto=smtp`). Each case makes ten checks, each a
+connection of its own (two, for resumption):
 
   alpn          the client offers `toy`, the certificate verifies for
                 toy.test, the protocol chosen is `toy`, and a line sent after
@@ -34,25 +34,69 @@ connection of its own:
                 client that offers ChaCha20-Poly1305 alone with
                 `handshake_failure` (alert 40, RFC 8446 section 4.1.1);
   nist-aes      the control for nist-chacha: the same server serves a client
-                that offers AES-GCM, so the refusal is the suite's.
+                that offers AES-GCM, so the refusal is the suite's;
+  tls12         a client that offers only TLS 1.2 is served, in TLS 1.2;
+  big           `BIG 4000` is answered with all 4000 lines (about 300 KB,
+                past the 64 KiB output bound, written as it makes room),
+                then the line after it;
+  alpn-mismatch a client that offers only `other` is refused with
+                `no_application_protocol` (alert 120, RFC 7301 section 3.2);
+  resume        a second connection resumes the first's session (TLS 1.3):
+                s_client with -sess_out and then -sess_in, gnutls-cli with
+                --resume and --waitresumption, each judged by the client's
+                own report ("Reused," or "This is a resumed session");
+  resume-tls12  the same with TLS 1.2 alone (a ticket, RFC 5077).
+
+Every served check also requires that the client logged the server's
+close_notify on each connection (s_client's -msg trace, sent to stderr with
+-msgfile; gnutls-cli's --debug=5 record log, since its "Peer has closed the
+GnuTLS connection" is printed for a bare end of stream too), and that the
+server negotiated the version the check expects. toyline runs with --log,
+and each connection's end there must match what the client's own log says
+it sent: after a close_notify and a FIN, `closed` with the end of stream
+seen; after a FIN alone, `TLS stream truncated`. gnutls-cli sends the second
+now and then: when the server's close_notify reaches it before it has read
+the end of its input, it exits without one (3 connections in 25 runs of the
+same command, each logged so). The first connection of
+`gnutls-cli --resume` sends its close_notify and FIN and closes its socket
+without waiting for the server's, so that close_notify meets a reset: that
+connection alone may end `transport error`, with the end of stream seen,
+and need not log the server's close_notify. A refusal check requires the
+alert at the client and the server's end as `TLS failed` with the same alert.
 
 Before each case the client's own version string is read from the image and
-compared with IMAGES; a difference fails the case, and so does a missing
-image. Nothing is skipped.
+compared with IMAGES, and the image's ID with the one IMAGES records; a
+difference fails the case, and so does a missing image. Nothing is skipped.
+
+The clients' output never reaches the container engine's log: every client
+container runs with --log-driver=none, under a name of its own, and the
+driver reads its stdout and stderr through pipes, keeping at most OUTPUT_CAP
+(8 MiB) of each and dropping the rest with a marker that says how many bytes
+went. A client still running at its timeout is killed and removed by name
+(`kill`, then `rm -f`), and the driver checks that the container is gone and
+stops, failing loudly, when it is not; at the end it checks that no container
+it started is left. Before the cases a control runs a client that prints
+without end for FLOOD_SECONDS and requires that its output was capped, that
+nothing was logged, and that the container was removed.
 
 --plant NAME builds a scratch copy of the tree with one defect planted (see
-PLANTS), runs every case against the planted toyline, and succeeds only when
-each check the plant names fails. --anchors checks that every plant still
+PLANTS), runs every case against the planted toyline with the planted copy's
+own driver (three plants are defects in the driver itself), and succeeds only
+when each check the plant names fails for the reason it names, and every other
+check still passes. --anchors checks that every plant still
 applies exactly once, without building anything.
 """
 
 import argparse
+import json
 import os
 import re
 import shutil
 import subprocess
+import queue
 import sys
 import tempfile
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -61,17 +105,61 @@ PKI = os.path.join(ROOT, "tests", "data", "tls")
 IMAGES_FILE = os.path.join(HERE, "containers", "IMAGES")
 ENGINE = os.environ.get("GHOTI_CONTAINER_ENGINE", "podman")
 CLIENT_TIMEOUT = 40
+# What the driver keeps of each client's stdout and of its stderr; past it the
+# bytes are read and dropped, and a marker says how many. gnutls-cli's
+# --debug=5 log is a few hundred KB for the largest check.
+OUTPUT_CAP = 8 << 20
+# The flood self-check: a client that prints without end, for this long.
+FLOOD_SECONDS = 5
 TOKEN = "interop-line"
 
-CHECKS = ["alpn", "unknown-name", "absent-name", "nist-chacha", "nist-aes"]
+CHECKS = ["alpn", "unknown-name", "absent-name", "nist-chacha", "nist-aes",
+          "tls12", "big", "alpn-mismatch", "resume", "resume-tls12"]
+SERVED = ["alpn", "absent-name", "nist-aes", "tls12", "big", "resume", "resume-tls12"]
+REFUSED = {"unknown-name": 112, "nist-chacha": 40, "alpn-mismatch": 120}
+BIG_LINES = 4000
+BIG_LINE = "250-" + "x" * 70
+END_WAIT = 10
 
 # Each plant: the file, the text, its replacement (as many pairs as needed),
-# and the checks that must fail under it, as (client, mode, check).
+# and the checks that must fail under it, as {(client, mode, check): a regular
+# expression the failure must match}. Every other check must still pass.
 STARTTLS_CASES = [("openssl", "starttls"), ("gnutls", "starttls")]
 ALL_CASES = [(c, m) for c in ("openssl", "gnutls") for m in ("implicit", "starttls")]
+
+
+def every(cases, checks, why):
+    return {(c, m, k): why for c, m in cases for k in checks}
+
+
+DRIVER = "tools/oracle/interop.py"
+FLOOD = [("driver", "flood", k) for k in ("capped", "no-log", "removed")]
+
 PLANTS = {
+    # The driver keeps every byte a client prints.
+    "interop-client-output-uncapped": (
+        DRIVER,
+        [("        room = OUTPUT_CAP - len(keep[\"data\"])\n",
+          "        room = len(chunk)\n")],
+        {("driver", "flood", "capped"): r"not capped"}),
+    # Client containers run with podman's default log driver.
+    "interop-client-output-logged": (
+        DRIVER,
+        # (The anchors are split so that this entry's own text is not one.)
+        [('    cmd = [ENGINE, "run", "--rm", "--log-' 'driver=none", "--name", name]',
+          '    cmd = [ENGINE, "run", "--rm", "--name", name]')],
+        {("driver", "flood", "no-log"): r"podman logs"}),
+    # A client that times out leaves its container running.
+    "interop-timeout-leaves-container": (
+        DRIVER,
+        [('    subprocess.run([ENGINE, "kill", name], capture_output=True, timeout=120)\n'
+          '    subprocess.run([ENGINE, "rm", "-f", "-t", "0", name], capture_output=True, timeout=120)\n',
+          '')],
+        {("driver", "flood", "removed"): r"left after its timeout",
+         ("driver", "containers", "left"): r"containers left at the end"}),
     # The 220 is sent after the switch, under TLS, so a client waiting for
-    # it in the clear never starts the handshake.
+    # it in the clear never starts the handshake, and no check of a STARTTLS
+    # case gets as far as TLS.
     "interop-starttls-plaintext": (
         "examples/toyline.c",
         [('      // The reply goes first, in the clear; the handshake follows it.\n'
@@ -80,25 +168,75 @@ PLANTS = {
           '      return true;'),
          ('  Line * t = ctx;\n  t->in_tls = true;\n}',
           '  Line * t = ctx;\n  t->in_tls = true;\n  reply(t, "220 ready");\n}')],
-        [(c, m, "alpn") for c, m in STARTTLS_CASES]),
-    # The listener's protocols never reach the TLS context.
+        # (A resumption check judges resumption first, so there it is the
+        # first connection that never got a full handshake.)
+        {**every(STARTTLS_CASES, [c for c in CHECKS if not c.startswith("resume")],
+                 r"not echoed|not with alert|lines|no connection ended"),
+         **every(STARTTLS_CASES, ["resume", "resume-tls12"],
+                 r"the first connection was not a full handshake|not resumed: gnutls-cli")}),
+    # The listener's protocols never reach the TLS context: none is chosen,
+    # and a client offering only another is served.
     "interop-no-alpn": (
         "src/tls/endpoint.c",
         [("  cfg->alpn = s->alpn;\n  cfg->alpn_count = s->alpn_count;",
           "  cfg->alpn = NULL;\n  cfg->alpn_count = 0;")],
-        [(c, m, "alpn") for c, m in ALL_CASES]),
+        {**every(ALL_CASES, ["alpn"], r"the protocol chosen was none"),
+         **every(ALL_CASES, ["alpn-mismatch"], r"^served, where")}),
     # Strict SNI off by default: an unknown name is served.
     "interop-sni-not-strict": (
         "src/tls/endpoint.c",
         [("  default:\n    return has_named_identity(s->config);",
           "  default:\n    return false;")],
-        [(c, m, "unknown-name") for c, m in ALL_CASES]),
+        every(ALL_CASES, ["unknown-name"], r"^served, where")),
     # The NIST preset lets ChaCha20-Poly1305 through.
     "interop-nist-chacha": (
         "src/tls/endpoint.c",
         [("    GTLS_SUITE_AES_256_GCM_SHA384,\n};",
           "    GTLS_SUITE_AES_256_GCM_SHA384,\n    GTLS_SUITE_CHACHA20_POLY1305_SHA256,\n};")],
-        [(c, m, "nist-chacha") for c, m in ALL_CASES]),
+        every(ALL_CASES, ["nist-chacha"], r"^served, where")),
+    # A shutdown sends the FIN without the close_notify before it.
+    "interop-no-close-notify": (
+        "src/conn/conn.c",
+        [("    GTLS_Result r = tls_close(c);\n    if (r == GTLS_OK) {",
+          "    GTLS_Result r = GTLS_OK;\n    if (r == GTLS_OK) {")],
+        every(ALL_CASES, SERVED, r"no close_notify from the server")),
+    # The peer's close_notify is not seen, on either path it arrives by
+    # (read with the data, or found at the transport's end of stream): its
+    # clean end is taken for a failure or a truncation.
+    "interop-client-close-unseen": (
+        "src/conn/conn.c",
+        [("  if (gtls_conn_peer_closed(c->tls)) {",
+          "  if (false && gtls_conn_peer_closed(c->tls)) {"),
+         ("    if (r == GTLS_ERR_CLOSED) {\n      // The peer's close_notify, after everything it sent before.",
+          "    if (false && r == GTLS_ERR_CLOSED) {\n      // The peer's close_notify, after everything it sent before.")],
+        # s_client sends its close_notify only after the server's, so its
+        # cases show the end misread. gnutls-cli sends its own as soon as its
+        # input ends, often before the replies are back: the server then
+        # fails the connection at it and the replies are lost.
+        {**every([c for c in ALL_CASES if c[0] == "openssl"], SERVED,
+                 r"where the client sent close_notify"),
+         **every([c for c in ALL_CASES if c[0] == "gnutls"], SERVED,
+                 r"where the client sent close_notify|not echoed|lines arrived")}),
+    # The endpoint drops TLS 1.2 from whatever the configuration enables.
+    "interop-tls12-dropped": (
+        "src/tls/endpoint.c",
+        [("  cfg->role = role;\n",
+          "  cfg->role = role;\n  cfg->versions = GTLS_VERSION_TLS13;\n")],
+        {**every(ALL_CASES, ["tls12"], r"not echoed"),
+         **every(ALL_CASES, ["resume-tls12"],
+                 r"the first connection was not a full handshake|not resumed: gnutls-cli")}),
+    # on_drain never comes over TLS, so output past the bound never resumes.
+    "interop-tls-drain-lost": (
+        "src/conn/conn.c",
+        [("  if (c->drain_due && !(c->tls && !c->tls_ready)) {",
+          "  if (c->drain_due && !c->tls) {")],
+        every(ALL_CASES, ["big"], r"lines")),
+    # The endpoint's ticket keys never reach the context: nothing resumes.
+    "interop-no-ticket-keys": (
+        "src/tls/endpoint.c",
+        [("  cfg->ticket_keys = key_count ? keys : NULL;\n  cfg->ticket_key_count = key_count;",
+          "  cfg->ticket_keys = NULL;\n  cfg->ticket_key_count = 0;\n  (void)keys;\n  (void)key_count;")],
+        every(ALL_CASES, ["resume", "resume-tls12"], r"not resumed")),
 }
 
 
@@ -126,7 +264,8 @@ VERSION_COMMAND = {"openssl": "openssl-version", "gnutls": "gnutls-version"}
 def check_pin(name, pin):
     """None when the image is present and says the pinned version; else why not."""
     try:
-        r = subprocess.run([ENGINE, "run", "--rm", pin["image"], VERSION_COMMAND[name]],
+        r = subprocess.run(podman_run(container_name(), False)
+                           + [pin["image"], VERSION_COMMAND[name]],
                            capture_output=True, text=True, timeout=120)
     except (OSError, subprocess.TimeoutExpired) as e:
         return "%s: cannot run %s: %s" % (name, pin["image"], e)
@@ -153,7 +292,7 @@ class Server:
     """A toyline process, serving until its standard input is closed."""
 
     def __init__(self, toyline, starttls, nist):
-        args = [toyline, "--pki", PKI, "--alpn", "toy"]
+        args = [toyline, "--pki", PKI, "--alpn", "toy", "--tls12", "--tickets", "--log"]
         if starttls:
             args.append("--starttls")
         if nist:
@@ -167,6 +306,35 @@ class Server:
             self.stop()
             raise RuntimeError("toyline did not start: %r %s" % (line, err.strip()))
         self.port = int(m.group(1))
+        # The `end` lines --log prints, one per connection, read as they come.
+        self.ends = queue.Queue()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _read(self):
+        for line in self.proc.stdout:
+            line = line.strip()
+            if line.startswith("end "):
+                self.ends.put(line)
+
+    def take_ends(self, n):
+        """The next n end lines, waiting up to END_WAIT seconds for each."""
+        got = []
+        for _ in range(n):
+            try:
+                got.append(self.ends.get(timeout=END_WAIT))
+            except queue.Empty:
+                break
+        return got
+
+    def drain_ends(self):
+        """Any end lines not yet taken (a connection a client left behind)."""
+        got = []
+        while True:
+            try:
+                got.append(self.ends.get_nowait())
+            except queue.Empty:
+                return got
 
     def stop(self):
         """Close its input and wait; returns its exit status and stderr."""
@@ -178,18 +346,67 @@ class Server:
             self.proc.kill()
             self.proc.wait()
             return -1, "toyline did not stop"
+        self.reader.join(timeout=10)
         return self.proc.returncode, self.proc.stderr.read()
 
 
-def client_command(client, pin, mode, port, check):
-    """The container command for one check."""
-    base = [ENGINE, "run", "--rm", "-i", "--network", "host",
-            "-v", "%s:/pki:ro,z" % PKI, pin["image"]]
+CONTAINER_SEQ = [0]
+# Every container name this run created, so that what is left at the end can
+# be found and removed by name, never by pattern.
+CREATED = []
+
+
+def container_name():
+    """A name for one client's container, unique to this run."""
+    CONTAINER_SEQ[0] += 1
+    name = "gnio-interop-%d-%d" % (os.getpid(), CONTAINER_SEQ[0])
+    CREATED.append(name)
+    return name
+
+
+def podman_run(name, interactive=True):
+    """The start of a client's container command. --log-driver=none: podman
+    keeps no log of the container's output (a client's debug output went to
+    its conmon log, which grew without bound when the client was left
+    running); the output reaches the driver through the attached pipes
+    only, which it caps (OUTPUT_CAP)."""
+    cmd = [ENGINE, "run", "--rm", "--log-driver=none", "--name", name]
+    if interactive:
+        cmd.append("-i")
+    return cmd
+
+
+def container_exists(name):
+    r = subprocess.run([ENGINE, "container", "exists", name], capture_output=True,
+                       timeout=120)
+    return r.returncode == 0
+
+
+def remove_container(name):
+    """Kill and remove a client's container; True when it is gone."""
+    subprocess.run([ENGINE, "kill", name], capture_output=True, timeout=120)
+    subprocess.run([ENGINE, "rm", "-f", "-t", "0", name], capture_output=True, timeout=120)
+    return not container_exists(name)
+
+
+class ContainerLeft(Exception):
+    pass
+
+
+def client_command(client, pin, mode, port, check, session=None, sess=None):
+    """The container command for one connection of a check. For s_client's
+    resumption, @p session is the host directory the session file is kept
+    in and @p sess is "out" (save it) or "in" (resume it)."""
+    base = podman_run(container_name()) + ["--network", "host", "-v", "%s:/pki:ro,z" % PKI]
+    if session:
+        base += ["-v", "%s:/sess:z" % session]
+    base.append(pin["image"])
     name = {"unknown-name": "unknown.test", "absent-name": None}.get(check, "toy.test")
-    chacha = check == "nist-chacha"
+    tls12 = check in ("tls12", "resume-tls12")
     if client == "openssl":
         cmd = ["openssl", "s_client", "-connect", "127.0.0.1:%d" % port,
-               "-CAfile", "/pki/root.pem", "-verify_return_error", "-ign_eof"]
+               "-CAfile", "/pki/root.pem", "-verify_return_error", "-ign_eof",
+               "-msg", "-msgfile", "/dev/stderr"]
         if mode == "starttls":
             cmd += ["-starttls", "smtp"]
         if name:
@@ -198,13 +415,24 @@ def client_command(client, pin, mode, port, check):
             cmd += ["-noservername", "-verify_hostname", "toy.test"]
         if check == "alpn":
             cmd += ["-alpn", "toy"]
-        if chacha:
+        elif check == "alpn-mismatch":
+            cmd += ["-alpn", "other"]
+        if check == "nist-chacha":
             cmd += ["-tls1_3", "-ciphersuites", "TLS_CHACHA20_POLY1305_SHA256"]
         elif check == "nist-aes":
             cmd += ["-tls1_3", "-ciphersuites", "TLS_AES_128_GCM_SHA256"]
+        elif tls12:
+            cmd += ["-tls1_2"]
+        if sess == "out":
+            cmd += ["-sess_out", "/sess/session.pem"]
+        elif sess == "in":
+            cmd += ["-sess_in", "/sess/session.pem"]
     else:
+        # --debug=5 logs each alert record sent and received, the only
+        # evidence of a close_notify: "Peer has closed the GnuTLS connection"
+        # is printed for a bare end of stream as well.
         cmd = ["gnutls-cli", "-p", str(port), "--x509cafile", "/pki/root.pem",
-               "--verify-hostname", "toy.test"]
+               "--verify-hostname", "toy.test", "--debug=5"]
         if mode == "starttls":
             cmd += ["--starttls-proto=smtp"]
         if name:
@@ -213,10 +441,16 @@ def client_command(client, pin, mode, port, check):
             cmd += ["--disable-sni"]
         if check == "alpn":
             cmd += ["--alpn", "toy"]
-        if chacha:
+        elif check == "alpn-mismatch":
+            cmd += ["--alpn", "other"]
+        if check == "nist-chacha":
             cmd += ["--priority", "NORMAL:-CIPHER-ALL:+CHACHA20-POLY1305:-VERS-ALL:+VERS-TLS1.3"]
         elif check == "nist-aes":
             cmd += ["--priority", "NORMAL:-CIPHER-ALL:+AES-128-GCM:-VERS-ALL:+VERS-TLS1.3"]
+        elif tls12:
+            cmd += ["--priority", "NORMAL:-VERS-ALL:+VERS-TLS1.2"]
+        if check.startswith("resume"):
+            cmd += ["--resume", "--waitresumption"]
         cmd += ["127.0.0.1"]
     return base + cmd
 
@@ -225,43 +459,258 @@ def echoed(out):
     return ("250 %s" % TOKEN) in out and "221 bye" in out
 
 
-def judge(client, check, out, status):
-    """None when the check passed; else why not."""
-    if check in ("alpn", "absent-name", "nist-aes"):
-        if not echoed(out):
-            return "the line was not echoed (status %s)" % status
-        if check == "alpn":
-            said = (re.search(r"^ALPN protocol: (\S+)", out, re.M) if client == "openssl"
-                    else re.search(r"^- Application protocol: (\S+)", out, re.M))
-            if not said or said.group(1) != "toy":
-                return "the protocol chosen was %s, not toy" % (said.group(1) if said else "none")
-        if client == "openssl" and "Verify return code: 0 (ok)" not in out:
-            return "the certificate did not verify"
+END_RE = re.compile(r"^end (.+) eof=([01]) version=([0-9a-f]+) alert=(\d+)$")
+
+
+def parse_end(line):
+    m = END_RE.match(line)
+    if not m:
         return None
-    alert = 112 if check == "unknown-name" else 40
-    if ("250 %s" % TOKEN) in out:
-        return "served, where the handshake must be refused with alert %d" % alert
+    return {"reason": m.group(1), "eof": m.group(2) == "1",
+            "version": int(m.group(3), 16), "alert": int(m.group(4))}
+
+
+GNUTLS_HELLO = "CLIENT HELLO was queued"
+
+
+def connections(client, check, runs):
+    """Each connection's own client log, in order: one per s_client run, and
+    for gnutls-cli --resume its stderr cut at each ClientHello. None when
+    the log does not split into the connections expected (a second
+    ClientHello within one connection, for instance), which the judge
+    reports rather than guesses past."""
     if client == "openssl":
-        seen = re.search(r"SSL alert number %d\b" % alert, out)
-    else:
-        seen = re.search(r"Received alert \[%d\]" % alert, out)
-    if not seen:
-        return "refused, but not with alert %d:\n%s" % (alert, out.strip()[-400:])
+        return [run["err"] for run in runs]
+    err = runs[-1]["err"]
+    want = 2 if check.startswith("resume") else 1
+    parts = err.split(GNUTLS_HELLO)
+    if len(parts) != want + 1:
+        return None
+    return [parts[0] + parts[1]] + parts[2:] if want == 2 else [err]
+
+
+def received_close_notify(client, log):
+    if client == "openssl":
+        return re.search(r"^<<< TLS 1\.[23], Alert \[length 0002\], warning close_notify$",
+                         log, re.M) is not None
+    return "Alert[1|0] - Close notify - was received" in log
+
+
+def sent_close_notify(client, log):
+    if client == "openssl":
+        return re.search(r"^>>> TLS 1\.[23], Alert \[length 0002\], warning close_notify$",
+                         log, re.M) is not None
+    return "REC: Sending Alert[1|0] - Close notify" in log
+
+
+def judge_served(client, check, runs, ends):
+    last = runs[-1]
+    out = last["out"]
+    # Resumption first: without it the second connection may not run at all
+    # (s_client has no session to offer; gnutls-cli waits for a ticket).
+    if check.startswith("resume"):
+        if client == "openssl":
+            first = re.search(r"^(New|Reused), TLSv", runs[0]["all"], re.M)
+            second = re.search(r"^(New|Reused), TLSv", last["all"], re.M)
+            if not first or first.group(1) != "New":
+                return "the first connection was not a full handshake"
+            if not second or second.group(1) != "Reused":
+                return "not resumed: the second connection says %s" % (
+                    second.group(1) if second else "nothing")
+        elif "*** This is a resumed session" not in last["all"]:
+            return "not resumed: gnutls-cli did not report a resumed session"
+    if check == "big":
+        got = sum(1 for line in out.splitlines() if line.rstrip("\r") == BIG_LINE)
+        if got != BIG_LINES or "250 big done" not in out or "221 bye" not in out:
+            return "%d of %d lines arrived, then %s (status %s)" % (
+                got, BIG_LINES, "the end" if "250 big done" in out else "nothing", last["status"])
+    elif not echoed(out):
+        return "the line was not echoed (status %s)" % last["status"]
+    if check == "alpn":
+        said = (re.search(r"^ALPN protocol: (\S+)", last["all"], re.M) if client == "openssl"
+                else re.search(r"^- Application protocol: (\S+)", last["all"], re.M))
+        if not said or said.group(1) != "toy":
+            return "the protocol chosen was %s, not toy" % (said.group(1) if said else "none")
+    if client == "openssl":
+        for run in runs:
+            if "Verify return code: 0 (ok)" not in run["all"]:
+                return "the certificate did not verify"
+    logs = connections(client, check, runs)
+    if logs is None:
+        return "cannot tell the client's connections apart in its log"
+    gnutls_resume = client == "gnutls" and check.startswith("resume")
+    for i, log in enumerate(logs):
+        # The first connection of gnutls-cli --resume is closed by the client
+        # before the server's close_notify can arrive (see the module's notes).
+        if not (gnutls_resume and i == 0) and not received_close_notify(client, log):
+            return "the client saw no close_notify from the server"
+    want = 0x0303 if check in ("tls12", "resume-tls12") else 0x0304
+    if len(ends) != len(logs):
+        return "the server saw the connection end %d times, for %d connections: %s" % (
+            len(ends), len(logs), ends)
+    for i, line in enumerate(ends):
+        e = parse_end(line)
+        if not e:
+            return "the server's end line is unreadable: %r" % line
+        if sent_close_notify(client, logs[i]):
+            # A close_notify, then a FIN: the server must have seen a clean
+            # end of stream. The first connection of gnutls-cli --resume
+            # then meets the server's own close_notify with a reset.
+            ok = ("closed", "transport error") if gnutls_resume and i == 0 else ("closed",)
+            if e["reason"] not in ok or not e["eof"]:
+                return ("the server saw the connection end as %r, where the client sent "
+                        "close_notify and then a FIN" % line)
+        elif e["reason"] != "TLS stream truncated" or e["eof"]:
+            # A bare FIN (gnutls-cli, when the server's close_notify reaches
+            # it before the end of its input): a truncation, never a clean end.
+            return ("the server saw the connection end as %r, where the client sent a FIN "
+                    "with no close_notify" % line)
+        if e["version"] != want:
+            return "the server negotiated version %x, not %x" % (e["version"], want)
     return None
 
 
-def run_check(client, pin, mode, server, check):
-    cmd = client_command(client, pin, mode, server.port, check)
-    feed = "ECHO %s\r\nQUIT\r\n" % TOKEN
+def judge_refused(client, check, runs, ends):
+    alert = REFUSED[check]
+    run = runs[-1]
+    if ("250 %s" % TOKEN) in run["out"]:
+        return "served, where the handshake must be refused with alert %d" % alert
+    if client == "openssl":
+        seen = re.search(r"SSL alert number %d\b" % alert, run["all"])
+    else:
+        seen = re.search(r"Received alert \[%d\]" % alert, run["all"])
+    if not seen:
+        return "refused, but not with alert %d:\n%s" % (alert, run["all"].strip()[-400:])
+    if len(ends) != 1:
+        return "no connection ended at the server, or more than one: %s" % ends
+    e = parse_end(ends[0])
+    if not e or e["reason"] != "TLS failed" or e["alert"] != alert:
+        return "the server saw the connection end as %r, not TLS failed with alert %d" % (
+            ends[0], alert)
+    return None
+
+
+def judge(client, check, runs, ends):
+    """None when the check passed; else why not."""
+    if check in REFUSED:
+        return judge_refused(client, check, runs, ends)
+    return judge_served(client, check, runs, ends)
+
+
+def read_capped(stream, keep):
+    """Read @p stream to its end, keeping at most OUTPUT_CAP bytes in
+    keep["data"] and counting the rest in keep["dropped"]."""
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            return
+        room = OUTPUT_CAP - len(keep["data"])
+        if room > 0:
+            keep["data"] += chunk[:room]
+        keep["dropped"] += max(0, len(chunk) - max(room, 0))
+
+
+def run_client(cmd, feed, timeout=CLIENT_TIMEOUT, while_running=None, must_be_gone=True):
+    """Run one client's container with @p feed on its input; its stdout and
+    stderr, each capped at OUTPUT_CAP. At the timeout the container is
+    killed and removed by name. When @p must_be_gone, a container still
+    there afterwards is ContainerLeft, which ends the run: nothing else
+    removes it. @p while_running is called once the client has started."""
+    name = cmd[cmd.index("--name") + 1]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE)
+    keep = {"out": {"data": b"", "dropped": 0}, "err": {"data": b"", "dropped": 0}}
+    readers = [threading.Thread(target=read_capped, args=(proc.stdout, keep["out"]), daemon=True),
+               threading.Thread(target=read_capped, args=(proc.stderr, keep["err"]), daemon=True)]
+    for t in readers:
+        t.start()
+    extra = None
     try:
-        r = subprocess.run(cmd, input=feed, capture_output=True, text=True,
-                           timeout=CLIENT_TIMEOUT)
-        out, status = r.stdout + r.stderr, r.returncode
-    except subprocess.TimeoutExpired as e:
-        def text(b):
-            return b.decode(errors="replace") if isinstance(b, bytes) else (b or "")
-        out, status = text(e.stdout) + text(e.stderr), "timeout"
-    return judge(client, check, out, status)
+        proc.stdin.write(feed.encode())
+        proc.stdin.close()
+    except (BrokenPipeError, OSError):
+        pass
+    if while_running:
+        extra = while_running(name)
+    try:
+        status = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        status = "timeout"
+        remove_container(name)
+        proc.kill()
+        proc.wait()
+    for t in readers:
+        t.join(timeout=30)
+    gone = not container_exists(name)
+    if must_be_gone and not gone:
+        raise ContainerLeft("container %s is still there after its client ended" % name)
+
+    def text(k):
+        t = keep[k]["data"].decode(errors="replace")
+        if keep[k]["dropped"]:
+            t += "\n[interop: %d bytes past the %d-byte cap discarded]\n" % (
+                keep[k]["dropped"], OUTPUT_CAP)
+        return t
+    out, err = text("out"), text("err")
+    return {"out": out, "err": err, "all": out + err, "status": status, "gone": gone,
+            "kept": len(keep["out"]["data"]) + len(keep["err"]["data"]),
+            "dropped": keep["out"]["dropped"] + keep["err"]["dropped"], "extra": extra}
+
+
+def flood_checks(images):
+    """The driver's own controls, against a client that prints without end
+    (a shell loop in the openssl image): its output is capped and the rest
+    counted, podman keeps no log of it, and at the timeout its container is
+    killed and removed."""
+    line = "x" * 1000
+    cmd = podman_run(container_name()) + [
+        images["openssl"]["image"], "sh", "-c", "while :; do echo %s; done" % line]
+
+    def log_driver(name):
+        time.sleep(1)
+        r = subprocess.run([ENGINE, "inspect", "--format", "{{.HostConfig.LogConfig.Type}}", name],
+                           capture_output=True, text=True, timeout=120)
+        return r.stdout.strip()
+    run = run_client(cmd, "", timeout=FLOOD_SECONDS, while_running=log_driver,
+                     must_be_gone=False)
+    results = {}
+    kept = run["kept"]
+    if run["dropped"] == 0 or kept > 2 * OUTPUT_CAP or "[interop: " not in run["out"]:
+        results[("driver", "flood", "capped")] = (
+            "the flood's output was not capped: %d bytes kept, %d dropped" % (kept, run["dropped"]))
+    else:
+        results[("driver", "flood", "capped")] = None
+    results[("driver", "flood", "no-log")] = (
+        None if run["extra"] == "none"
+        else "podman logs the client's output (log driver %r)" % run["extra"])
+    results[("driver", "flood", "removed")] = (
+        None if run["status"] == "timeout" and run["gone"]
+        else "the flood's container was left after its timeout (status %s)" % run["status"])
+    return results
+
+
+def run_check(client, pin, mode, server, check):
+    stale = server.drain_ends()
+    if stale:
+        return "a connection from an earlier check ended late: %s" % stale
+    if check == "big":
+        feed = "BIG %d\r\nQUIT\r\n" % BIG_LINES
+    else:
+        feed = "ECHO %s\r\nQUIT\r\n" % TOKEN
+    runs = []
+    if client == "openssl" and check.startswith("resume"):
+        session = tempfile.mkdtemp(prefix="gnio-interop-session.")
+        try:
+            for sess in ("out", "in"):
+                runs.append(run_client(client_command(client, pin, mode, server.port, check,
+                                                      session, sess), feed))
+        finally:
+            shutil.rmtree(session, ignore_errors=True)
+    else:
+        runs.append(run_client(client_command(client, pin, mode, server.port, check), feed))
+    want = 2 if check.startswith("resume") else 1
+    ends = server.take_ends(want)
+    return judge(client, check, runs, ends)
 
 
 def run_all(toyline, images):
@@ -271,6 +720,7 @@ def run_all(toyline, images):
     pin_problems = []
     servers = {}
     try:
+        results.update(flood_checks(images))
         for mode in ("implicit", "starttls"):
             for nist in (False, True):
                 servers[(mode, nist)] = Server(toyline, mode == "starttls", nist)
@@ -288,6 +738,14 @@ def run_all(toyline, images):
                     server = servers[(mode, check.startswith("nist"))]
                     results[key] = run_check(client, pin, mode, server, check)
     finally:
+        # Whatever this run created and is still there is removed here, by
+        # name, and reported: a check cannot pass while it leaves one.
+        left = [n for n in CREATED if container_exists(n)]
+        for n in left:
+            subprocess.run([ENGINE, "rm", "-f", "-t", "0", n], capture_output=True, timeout=120)
+        if left:
+            results[("driver", "containers", "left")] = (
+                "containers left at the end, now removed: %s" % ", ".join(left))
         for key, s in servers.items():
             status, err = s.stop()
             if status != 0:
@@ -376,18 +834,43 @@ def plant_run(name, toyline, images):
             print("plant %s: the planted copy did not build:\n%s" % (name, build.stderr[-800:]))
             return 1
         print("interop plant %s:" % name)
-        results, pin_problems = run_all(planted, images)
-        report(results)
-        if pin_problems:
-            print("interop plant %s: nothing was tested: %s" % (name, "; ".join(pin_problems)))
+        # The planted copy's own driver runs the checks, so that a defect
+        # planted in the driver is the one judged.
+        out_json = os.path.join(scratch, "interop-results.json")
+        r = subprocess.run([sys.executable, os.path.join(scratch, "tools", "oracle", "interop.py"),
+                            "--toyline", planted, "--results-json", out_json],
+                           cwd=scratch, capture_output=True, text=True)
+        print(r.stdout[-4000:], end="")
+        if not os.path.exists(out_json):
+            print("interop plant %s: the planted driver wrote no results:\n%s"
+                  % (name, r.stderr[-2000:]))
+            return 1
+        with open(out_json) as f:
+            saved = json.load(f)
+        results = {tuple(k.split("/")): v for k, v in saved["results"].items()}
+        if saved["pin_problems"]:
+            print("interop plant %s: nothing was tested: %s"
+                  % (name, "; ".join(saved["pin_problems"])))
             return 1
         must = PLANTS[name][2]
-        missed = [k for k in must if results.get(k) is None]
-        if missed:
-            print("interop plant %s: NOT caught; these passed: %s"
-                  % (name, ", ".join("/".join(k) for k in missed)))
+        bad = []
+        for key in sorted(results):
+            why = results[key]
+            if key in must:
+                if why is None:
+                    bad.append("%s passed" % "/".join(key))
+                elif not re.search(must[key], why):
+                    bad.append("%s failed for another reason (wanted /%s/): %s"
+                               % ("/".join(key), must[key], why))
+            elif why is not None:
+                bad.append("%s, outside the plant's checks, failed: %s" % ("/".join(key), why))
+        missing = [k for k in must if k not in results]
+        bad += ["%s was not run" % "/".join(k) for k in missing]
+        if bad:
+            print("interop plant %s: NOT shown:\n  %s" % (name, "\n  ".join(bad)))
             return 1
-        print("interop plant %s: caught by %s" % (name, ", ".join("/".join(k) for k in must)))
+        print("interop plant %s: caught by %d checks, each for its reason; the other %d passed"
+              % (name, len(must), len(results) - len(must)))
         return 0
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -399,6 +882,7 @@ def main():
     p.add_argument("--plant", help="plant this defect in a scratch copy and require it be caught")
     p.add_argument("--anchors", action="store_true", help="check that every plant applies once")
     p.add_argument("--list", action="store_true", help="list the checks and plants")
+    p.add_argument("--results-json", help="also write the results here (for a plant run)")
     a = p.parse_args()
     if a.anchors:
         return anchors()
@@ -415,7 +899,15 @@ def main():
     if a.plant:
         return plant_run(a.plant, a.toyline, images)
     start = time.time()
-    results, _ = run_all(a.toyline, images)
+    try:
+        results, pin_problems = run_all(a.toyline, images)
+    except ContainerLeft as e:
+        print("check-interop: STOPPED: %s; it was not removed" % e)
+        return 1
+    if a.results_json:
+        with open(a.results_json, "w") as f:
+            json.dump({"results": {"/".join(k): v for k, v in results.items()},
+                       "pin_problems": pin_problems}, f)
     failed = report(results)
     total = len(results)
     print("check-interop: %d of %d checks passed (%.0fs)" % (total - failed, total, time.time() - start))

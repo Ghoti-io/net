@@ -1349,34 +1349,77 @@ protocol served by a listener, with TLS from the first byte or upgraded by an
 SMTP-shaped STARTTLS - against `openssl s_client` (OpenSSL 3.5.7) and
 `gnutls-cli` (GnuTLS 3.8.9), each in a container from the image
 `tools/oracle/containers/IMAGES` pins, both with TLS from the start and with
-`-starttls smtp` (`--starttls-proto=smtp`). Each of the four cases checks the
-protocol chosen by ALPN with a line echoed after the handshake, an unknown
-name refused with `unrecognized_name`, a client sending no name served, and
-the NIST preset refusing a client that offers ChaCha20-Poly1305 alone, with a
-client offering AES-GCM served as its control. Before each case the client's
-own version string is read and compared with the pin, and the image's
-local ID with the one recorded beside it: a difference in either, or a
-missing image, fails the case, and nothing is skipped (an image rebuilt from
-the same pins has another ID, and is recorded again deliberately).
-`make interop-plants` plants four defects, one at a time, in a scratch copy,
-and requires each to be caught.
+`-starttls smtp` (`--starttls-proto=smtp`). toyline runs with TLS 1.2
+enabled beside 1.3, a ticket key, and `--log`, which prints each
+connection's end. Each of the four cases makes ten checks:
+
+- the protocol chosen by ALPN, with a line echoed after the handshake;
+- an unknown name refused with `unrecognized_name` (112);
+- a client sending no name served;
+- the NIST preset refusing a client that offers ChaCha20-Poly1305 alone
+  with `handshake_failure` (40), and serving one that offers AES-GCM, the
+  control;
+- a client offering only TLS 1.2 served in TLS 1.2;
+- `BIG 4000`, about 300 KB of reply past the 64 KiB output bound, written as
+  `on_drain` makes room, arriving whole and followed by the next reply;
+- a client offering only a protocol the server does not list refused with
+  `no_application_protocol` (120);
+- resumption in TLS 1.3 and in TLS 1.2, judged by the client's own report:
+  s_client saves the session with `-sess_out` and offers it with
+  `-sess_in`, and gnutls-cli reconnects with `--resume`.
+
+Every served check also requires that the client logged the server's
+close_notify (s_client's `-msg` trace; gnutls-cli's `--debug=5` record log,
+since its "Peer has closed" line is printed for a bare end of stream too),
+that the server negotiated the version the check asks for, and that the
+server's end of each connection matches what the client's own log says it
+sent: after a close_notify and a FIN, `closed` with the end of stream seen;
+after a bare FIN, `TLS stream truncated`. gnutls-cli sends a bare FIN now and
+then, when the server's close_notify reaches it before it has read the end of
+its input. The first connection of `gnutls-cli --resume` closes its socket
+right after its own close_notify and FIN, without waiting for the server's,
+so that close_notify meets a reset; that connection alone may end
+`transport error`. A refusal requires the alert at the client and the
+server's end as `TLS failed` with that alert.
+
+The driver runs each client's container with `--log-driver=none`, so podman
+keeps no copy of what it prints, and reads its stdout and stderr itself,
+keeping at most 8 MiB of each and counting the rest behind a marker. A client
+that outlives its 40 s is killed and its container removed by name, and a
+container still there afterwards stops the run. Three checks of the driver
+itself run first, against a client that prints without end for five
+seconds: its output is capped, podman logs none of it, and its container is
+gone after the timeout; and every container the run created must be gone at
+its end. (A client left running once filled the build host's disk through
+podman's log of its debug output.)
+
+Before each case the client's own version string is read and compared with
+the pin, and the image's local ID with the one recorded beside it: a
+difference in either, or a missing image, fails the case, and nothing is
+skipped (an image rebuilt from the same pins has another ID, and is recorded
+again deliberately). `make interop-plants` plants twelve defects, one at a
+time, in a scratch copy; each must fail exactly the checks it names, each
+for the reason it names, and every other check must still pass.
 
 The interop gates run on the host, outside the build image: the clients
 run in containers, which the build image cannot start. `make test` does not
 run them; a result from them is the host compiler's, not a result of the
-image's compiler, and is recorded with the commit it ran on. What they do
-not check yet: that each client saw the server's close_notify before its
-FIN; that a plant's other checks still pass, and that a refusal came for the
-reason expected; TLS 1.2 with either client; a transfer larger than the
-output bound; ALPN with no protocol in common (alert 120, checked in the unit
-tests only); and resumption with a real client.
+image's compiler, and is recorded with the commit it ran on.
 
 | Plant | The defect | Caught by |
 | --- | --- | --- |
-| `interop-starttls-plaintext` | the 220 reply to STARTTLS is sent after the switch, under TLS | each client's STARTTLS case |
-| `interop-no-alpn` | the listener's protocols never reach the context | the ALPN check, every case |
+| `interop-starttls-plaintext` | the 220 reply to STARTTLS is sent after the switch, under TLS | every check of each client's STARTTLS case |
+| `interop-no-alpn` | the listener's protocols never reach the context | the ALPN and ALPN-mismatch checks, every case |
 | `interop-sni-not-strict` | strict SNI resolves to off | the unknown-name check, every case |
 | `interop-nist-chacha` | the preset lists ChaCha20-Poly1305 | the NIST check, every case |
+| `interop-no-close-notify` | a shutdown sends its FIN without the close_notify | every served check, every case |
+| `interop-client-close-unseen` | the peer's close_notify is not seen, on either path it arrives by, so its clean end is taken for a failure or a truncation | every served check, every case |
+| `interop-tls12-dropped` | the endpoint drops TLS 1.2 from the configuration | both TLS 1.2 checks, every case |
+| `interop-tls-drain-lost` | `on_drain` never comes over TLS | the BIG check, every case |
+| `interop-no-ticket-keys` | the endpoint's ticket keys never reach the context | both resumption checks, every case |
+| `interop-client-output-uncapped` | the driver keeps every byte a client prints | the flood's cap |
+| `interop-client-output-logged` | client containers run with podman's default log driver | the flood's log driver |
+| `interop-timeout-leaves-container` | a client that times out leaves its container running | the flood's removal, and the end-of-run sweep |
 
 ## The test seam
 
