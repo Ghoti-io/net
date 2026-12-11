@@ -423,7 +423,17 @@ static void hs_release(GNIO_Conn * c) {
   }
 }
 
+/* End the connection; @p handshake_cut says a TLS handshake is cut short,
+ * which closes with a FIN and no alert when no plaintext is left unsent. */
+static void end_conn_as(GNIO_Conn * c, GNIO_EndReason reason,
+    bool handshake_cut);
+
 static void end_conn(GNIO_Conn * c, GNIO_EndReason reason) {
+  end_conn_as(c, reason, reason == GNIO_END_HANDSHAKE_DEADLINE);
+}
+
+static void end_conn_as(GNIO_Conn * c, GNIO_EndReason reason,
+    bool handshake_cut) {
   if (c->ended) {
     return;
   }
@@ -436,10 +446,12 @@ static void end_conn(GNIO_Conn * c, GNIO_EndReason reason) {
       && reason != GNIO_END_RESET && reason != GNIO_END_IO
       && reason != GNIO_END_LINGER_LIMIT && reason != GNIO_END_STOPPED
       && reason != GNIO_END_TLS_INJECTED;
-  // The handshake deadline closes with a FIN and no alert: there is no
-  // reliable record to send, and nothing the peer could take for complete
-  // data was cut short (no plaintext has crossed yet).
-  if (reason == GNIO_END_HANDSHAKE_DEADLINE) {
+  // A handshake cut short (its deadline, or a staged close during it)
+  // closes with a FIN and no alert: there is no reliable record to send,
+  // and nothing the peer could take for complete data was cut short (no
+  // plaintext has crossed under TLS yet). Plaintext queued before an
+  // upgrade and not yet sent would be: that is an abort.
+  if (handshake_cut && c->raw_len == 0) {
     orderly = true;
   }
   hs_release(c);
@@ -675,13 +687,19 @@ static void tls_fail(GNIO_Conn * c, GTLS_Result r) {
  * Seal the protocol's plaintext into records, and once it is all sealed and
  * the protocol has asked to close, queue the close_notify (RFC 8446 section
  * 6.1). Not while a suspension is open, when tls refuses the close.
+ *
+ * Plaintext is sealed only once the transport has taken every record before
+ * it: while the peer is slow, writes gather here, counted byte for byte
+ * against the output bound, and go out as full records, rather than each
+ * small write becoming a record of its own whose overhead the bound would
+ * count as if it were data.
  */
 static bool tls_seal(GNIO_Conn * c) {
   if (c->tls_failed || !c->tls_ready) {
     return false;
   }
   bool progressed = false;
-  if (c->out_len > 0 && !c->notify_sent) {
+  if (c->out_len > 0 && !c->notify_sent && tls_out(c) == 0) {
     size_t w = 0;
     GTLS_Result r = gtls_conn_write(c->tls, c->out + c->out_start, c->out_len,
         &w);
@@ -701,8 +719,9 @@ static bool tls_seal(GNIO_Conn * c) {
       return true;
     }
   }
-  if (c->shut_requested && c->out_len == 0 && !c->notify_sent
-      && !c->suspended) {
+  // A suspension is part of the handshake (tls_ready is false through it),
+  // so a shutdown asked for then waits for the guard above, not here.
+  if (c->shut_requested && c->out_len == 0 && !c->notify_sent) {
     GTLS_Result r = tls_close(c);
     if (r == GTLS_OK) {
       c->notify_sent = true;
@@ -798,7 +817,10 @@ static bool flush(GNIO_Conn * c) {
   // after this (by on_drain, in this same call, or later) starts a new
   // window rather than continuing this one.
   c->wr.running = false;
-  if (c->drain_due) {
+  // During a TLS handshake (plaintext queued before an upgrade has just
+  // gone) nothing can be written, so the drain waits for its end: the one
+  // on_drain comes once the handshake has completed.
+  if (c->drain_due && !(c->tls && !c->tls_ready)) {
     c->drain_due = false;
     if (c->h.on_drain) {
       c->h.on_drain(c, c->ctx);
@@ -1290,9 +1312,11 @@ GNIO_Result gnio_conn_write(GNIO_Conn * c, const uint8_t * data, size_t len) {
   if (!c->started || c->ended || c->shut_requested) {
     return GNIO_ERR_INVALID;
   }
-  // Over TLS no plaintext is taken before the handshake has completed.
+  // Over TLS no plaintext is taken before the handshake has completed:
+  // well-formed, declined now, and taken once on_tls_ready (or on_open)
+  // has come.
   if (c->tls && !c->tls_ready) {
-    return GNIO_ERR_INVALID;
+    return GNIO_ERR_REFUSED;
   }
   if (len == 0) {
     return GNIO_OK;
@@ -1348,6 +1372,16 @@ GNIO_Result gnio_conn_close_staged(GNIO_Conn * c, uint64_t linger_ms,
     uint64_t linger_bytes) {
   if (!c || !c->started || c->ended || c->lingering) {
     return GNIO_ERR_INVALID;
+  }
+  if (c->tls && !c->tls_ready) {
+    // A handshake not yet finished, or suspended on a revocation fetch: no
+    // close_notify can be sent before it completes, and the protocol cannot
+    // have written anything under TLS. Nothing is left to linger for, so it
+    // ends at once, as at the handshake deadline, and the handshake count
+    // comes back now.
+    enter(c);
+    end_conn_as(c, GNIO_END_LOCAL, true);
+    return leave(c) ? GNIO_ERR_CANCELLED : GNIO_OK;
   }
   c->lingering = true;
   c->linger_ms = linger_ms;

@@ -2993,9 +2993,16 @@ TEST(ServerTls, TheHandshakeMustCompleteInTheServersTime) {
   c.tls = e.ep;
   GCU_Socket_Address a = f.listen(&c);
   Client idle;
+  // The server has no clock to inject, so the deadline is measured on the
+  // real one: it runs from the accept, which comes after this.
+  auto t0 = std::chrono::steady_clock::now();
   ASSERT_TRUE(idle.connect_to(a));
   ASSERT_TRUE(f.wait_accepted(1));
   ASSERT_TRUE(f.wait_ended(0));
+  auto took = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - t0).count();
+  EXPECT_GE(took, 295) << "the deadline came early";
+  EXPECT_LT(took, 3000) << "the deadline came late";
   EXPECT_EQ(f.peer(0)->end, GNIO_END_HANDSHAKE_DEADLINE);
   std::string got;
   EXPECT_EQ(idle.read_to_end(got), Got::END);

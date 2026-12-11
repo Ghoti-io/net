@@ -288,7 +288,10 @@ typedef struct GNIO_ConnHandler {
    * May be NULL.
    */
   void (*on_hangup)(GNIO_Conn * conn, void * ctx, size_t held);
-  /** Every byte written has been taken by the transport. May be NULL. */
+  /** Every byte written has been taken by the transport. During a TLS
+   *  handshake nothing can be written, so a drain due then (the plaintext
+   *  queued before an upgrade has gone) waits, and comes once, after
+   *  `on_tls_ready`. May be NULL. */
   void (*on_drain)(GNIO_Conn * conn, void * ctx);
   /**
    * The connection has ended, for @p reason; its buffers are released and
@@ -413,6 +416,9 @@ GNIO_API GNIO_Result gnio_conn_writable(GNIO_Conn * conn);
  * @param len How many.
  * @return ::GNIO_OK; ::GNIO_ERR_LIMIT past the output bound;
  *         ::GNIO_ERR_OOM if the budget refused the buffer;
+ *         ::GNIO_ERR_REFUSED during a TLS handshake (gnio_conn_start_tls()),
+ *         with nothing queued: write again after `on_tls_ready` (or
+ *         `on_open`, when TLS ran from the start);
  *         ::GNIO_ERR_CANCELLED if the protocol destroyed the connection
  *         during the call (it is freed; do not use @p conn again);
  *         ::GNIO_ERR_INVALID for a NULL @p conn, NULL @p data with a nonzero
@@ -484,6 +490,11 @@ GNIO_API GNIO_Result gnio_conn_shutdown_write(GNIO_Conn * conn);
  * write rule still apply, and bound the sending of what was queued. From
  * the FIN on, the protocol has closed: neither its deadline nor its read or
  * write rule calls `on_timeout` again, and only these bounds apply.
+ *
+ * During a TLS handshake (gnio_conn_start_tls(), before `on_tls_ready`) no
+ * close_notify can be sent: the connection ends at once with
+ * ::GNIO_END_LOCAL, with a FIN and no alert, and gives its handshake count
+ * back in the call; the bounds are not used.
  *
  * @param conn The connection.
  * @param linger_ms How long to read after the peer acknowledged the FIN
@@ -638,7 +649,13 @@ GNIO_API uint64_t gnio_conn_now_ms(const GNIO_Conn * conn);
  * was admitted (at most 256 bytes and a 5-byte header for each record of up
  * to 16 KiB, RFC 8446 section 5.2), and its own messages (the handshake's,
  * alerts, tickets, key updates), which `tls` bounds with its own
- * `GTLS_Limits.max_output_bytes`.
+ * `GTLS_Limits.max_output_bytes`. Plaintext is sealed only once the
+ * transport has taken every record before it, so writes made while the peer
+ * is slow are counted as plaintext and sealed together into full records:
+ * many small writes cost the bound their bytes, not a record's framing
+ * each. At a small bound the framing is a large share: a bound of 1000
+ * admits a little under 1000 bytes of small writes, the first of which
+ * went out sealed, and the count can pass the bound by up to 261 bytes.
  *
  * @param conn The connection; NULL gives 0.
  * @return The count.
@@ -689,20 +706,25 @@ GNIO_API GNIO_EndReason gnio_conn_end_reason(const GNIO_Conn * conn);
  * **From the start.** On a connection not yet started, this starts it with
  * TLS under the protocol: the handshake runs first, and `on_open` is called
  * when it completes, not before. Until then nothing is delivered, and
- * gnio_conn_write() is ::GNIO_ERR_INVALID. A handshake that fails or runs
+ * gnio_conn_write() is ::GNIO_ERR_REFUSED. A handshake that fails or runs
  * out of time ends the connection with `on_end` alone: the protocol was
  * never opened. On a listener that serves TLS the server calls this itself.
  *
  * **As an upgrade.** On a started connection, from the protocol's upgrade
  * command (STARTTLS): plaintext the protocol queued before the call is sent
  * first, as it is, and every byte after it is TLS. `on_tls_ready` reports
- * the end of the handshake; until then nothing is delivered and writes are
- * ::GNIO_ERR_INVALID. Plaintext already read past the command - the bytes
+ * the end of the handshake; until then nothing is delivered, writes are
+ * ::GNIO_ERR_REFUSED and `on_drain` waits. Plaintext already read past the command - the bytes
  * of this delivery after it (@p start `trailing`), or bytes held while
  * paused - cannot be trusted (RFC 3207 section 4.2): the upgrade is refused
  * with ::GNIO_ERR_REFUSED and the connection ends at once, abortively, with
- * ::GNIO_END_TLS_INJECTED. No byte read before the upgrade is ever given to
- * TLS, and none is delivered after it.
+ * ::GNIO_END_TLS_INJECTED. No byte the connection read before the upgrade
+ * is ever given to TLS, and none is delivered after it. Bytes past the
+ * command that it had not yet read (it reads at most `hold_bytes` at a time)
+ * are read afterwards as TLS, and fail the handshake
+ * (::GNIO_END_TLS_FAILED): still nothing is delivered. The peer's end of
+ * stream before the handshake completes ends the connection with
+ * ::GNIO_END_CLOSED, abortively, with no `on_open` or `on_tls_ready`.
  *
  * Either way, until the handshake completes the transport is read and TLS
  * fed whatever the protocol's pause (`documentation/design.md`, *TLS*). The

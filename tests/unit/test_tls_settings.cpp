@@ -12,6 +12,7 @@
 #include "tls_fixture.h"
 
 #include <algorithm>
+#include <cstring>
 #include <string>
 
 using namespace tlsfx;
@@ -168,9 +169,26 @@ TEST(TlsSettings, NistPresetHasNoChaChaAndNoX25519) {
   GTLS_ContextConfig cfg;
   gtls_context_config_default(&cfg);
   const void * identities = cfg.identities;
+  // The bytes before, padding and all (every copy is of this object, and
+  // the preset writes fields, never the whole struct).
+  GTLS_ContextConfig first;
+  std::memcpy(&first, &cfg, sizeof cfg);
   gnio_tls_nist_preset(&cfg);
   EXPECT_EQ(cfg.tls12_suite_count, 0u) << "a TLS 1.2 list on TLS 1.3 alone";
+  // Nothing but the suites and groups changed (TLS 1.3 alone: no 1.2 list).
+  {
+    GTLS_ContextConfig after;
+    std::memcpy(&after, &cfg, sizeof cfg);
+    after.suites = first.suites;
+    after.suite_count = first.suite_count;
+    after.groups = first.groups;
+    after.group_count = first.group_count;
+    EXPECT_EQ(std::memcmp(&after, &first, sizeof first), 0)
+        << "the preset changed a field it does not own";
+  }
   cfg.versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
+  GTLS_ContextConfig before;
+  std::memcpy(&before, &cfg, sizeof cfg);
   gnio_tls_nist_preset(&cfg);
   ASSERT_EQ(cfg.suite_count, 2u);
   EXPECT_EQ(cfg.suites[0], GTLS_SUITE_AES_128_GCM_SHA256);
@@ -198,8 +216,19 @@ TEST(TlsSettings, NistPresetHasNoChaChaAndNoX25519) {
   for (size_t i = 0; i < cfg.group_count; i++) {
     EXPECT_NE(cfg.groups[i], GTLS_GROUP_X25519);
   }
-  // Nothing else is touched.
+  // Nothing else is touched: the whole struct, with the six fields the
+  // preset sets put back, is as it was.
   EXPECT_EQ(cfg.identities, identities);
+  GTLS_ContextConfig after;
+  std::memcpy(&after, &cfg, sizeof cfg);
+  after.suites = before.suites;
+  after.suite_count = before.suite_count;
+  after.tls12_suites = before.tls12_suites;
+  after.tls12_suite_count = before.tls12_suite_count;
+  after.groups = before.groups;
+  after.group_count = before.group_count;
+  EXPECT_EQ(std::memcmp(&after, &before, sizeof before), 0)
+      << "the preset changed a field it does not own";
   gnio_tls_nist_preset(nullptr);
 }
 
@@ -290,6 +319,43 @@ TEST(TlsSettings, NistPresetWithAChaChaTls12ListIsRefused) {
   e.sc->cfg.versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
   EXPECT_EQ(gnio_tls_settings_problem(&e.settings, GTLS_ROLE_SERVER), nullptr)
       << "a narrower NIST list is the caller's to choose";
+}
+
+// The fetcher is copied by the call that takes the settings: a context
+// built later, at a key rotation, has the fetcher given then, whatever
+// became of the caller's struct.
+namespace fetchcopy {
+void start(void *, GNIO_Conn *, GTLS_Conn *) {}
+}
+TEST(TlsSettings, TheFetcherIsCopiedForLaterContexts) {
+  Endpoint e(true, 0, false);
+  GNIO_TlsRef * trust = nullptr;
+  ASSERT_EQ(gnio_tls_ref_create(nullptr, pki().trust, nullptr, nullptr,
+      &trust), GNIO_OK);
+  e.settings.trust = trust;
+  e.sc->cfg.client_auth = GTLS_CLIENT_AUTH_REQUIRE;
+  e.sc->cfg.revocation_fetch = GTLS_REVOCATION_FETCH_ON;
+  int user = 0;
+  GNIO_TlsFetcher f{&user, fetchcopy::start, nullptr};
+  e.settings.fetcher = &f;
+  ASSERT_EQ(e.make(), GNIO_OK);
+  // The caller's struct is reused for something else.
+  std::memset(&f, 0, sizeof f);
+  GTLS_TicketKey k;
+  std::memset(&k, 0, sizeof k);
+  std::memset(k.name, 'k', sizeof k.name);
+  std::memset(k.key, 0x33, sizeof k.key);
+  k.not_before = 1700000000;
+  k.not_after = 1700000000 + 86400;
+  ASSERT_EQ(gnio_tls_endpoint_rotate_ticket_key(e.ep, &k, 1700000000), GNIO_OK)
+      << "the rotation read the caller's struct";
+  GNIO_TlsCtx * t = gnio_tls_endpoint_acquire(e.ep);
+  const GNIO_TlsFetcher * got = gnio_tls_ctx_fetcher(t);
+  ASSERT_NE(got, nullptr);
+  EXPECT_EQ(got->ctx, &user);
+  EXPECT_EQ(got->start, fetchcopy::start);
+  gnio_tls_ctx_release(t);
+  EXPECT_EQ(gnio_tls_ref_release(trust), GNIO_OK);
 }
 
 TEST(TlsSettings, FetchWithoutFetcherIsRefused) {

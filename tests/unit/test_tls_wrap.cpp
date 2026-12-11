@@ -15,6 +15,7 @@
 #include "tls_fixture.h"
 
 #include <algorithm>
+#include <cstdio>
 
 using namespace tlsfx;
 
@@ -119,10 +120,25 @@ TEST(TlsWrap, TheProtocolsAlpnIsSelected) {
   EXPECT_EQ(std::string(reinterpret_cast<const char *>(p), len), "toyline");
 }
 
+// ALPN is negotiated only with a client that offers it: one that offers no
+// list is served without a protocol selected (RFC 7301 section 3.2 leaves
+// the choice to the server), and a protocol that needs ALPN refuses it
+// itself, on reading that none was selected.
+TEST(TlsWrap, AClientOfferingNoAlpnIsServedWithNoneSelected) {
+  Session s(GNIO_SCRIPT_UNLIMITED, 1, {});
+  s.open();
+  ASSERT_TRUE(s.c.connected());
+  const unsigned char * p = nullptr;
+  size_t len = 7;
+  EXPECT_EQ(gnio_conn_tls_alpn(s.n.conn, &p, &len), GTLS_OK);
+  EXPECT_EQ(p, nullptr);
+  EXPECT_EQ(len, 0u);
+}
+
 TEST(TlsWrap, WriteBeforeTheHandshakeIsRefused) {
   Session s;
   s.open(false, false);
-  EXPECT_EQ(gnio_conn_write(s.n.conn, u8("early"), 5), GNIO_ERR_INVALID);
+  EXPECT_EQ(gnio_conn_write(s.n.conn, u8("early"), 5), GNIO_ERR_REFUSED);
   EXPECT_EQ(gnio_conn_output_room(s.n.conn), 0u);
   exchange(s.n, s.c);
   ASSERT_TRUE(s.c.connected());
@@ -167,6 +183,63 @@ TEST(TlsWrap, ShutdownSendsCloseNotifyBeforeFin) {
   EXPECT_EQ(s.r.end_reason, GNIO_END_CLOSED);
   EXPECT_TRUE(has(s.r.events, "eof"));
   EXPECT_FALSE(gnio_script_closed_abortively(s.n.script));
+}
+
+// A staged close sends what was written, then the close_notify, then the
+// FIN, and waits for the peer's end as a staged close does.
+TEST(TlsWrap, StagedCloseOverTlsSendsCloseNotifyThenFin) {
+  Session s;
+  s.open();
+  ASSERT_EQ(gnio_conn_write(s.n.conn, u8("bye"), 3), GNIO_OK);
+  ASSERT_EQ(gnio_conn_close_staged(s.n.conn, 5000, 1 << 16), GNIO_OK);
+  s.n.run();
+  EXPECT_TRUE(gnio_script_peer_saw_fin(s.n.script));
+  s.c.step(s.n);
+  EXPECT_EQ(s.c.plain, "bye");
+  EXPECT_EQ(gtls_conn_peer_closed(s.c.conn), 1)
+      << "the FIN came without a close_notify";
+  EXPECT_FALSE(s.r.ended) << "a staged close waits for the peer";
+  ASSERT_EQ(gnio_script_fin(s.n.script), GNIO_OK);
+  s.n.run();
+  EXPECT_TRUE(s.r.ended);
+  EXPECT_FALSE(gnio_script_closed_abortively(s.n.script));
+}
+
+// With tls holding at most 1 KiB of plaintext for a paused protocol, the
+// ciphertext it cannot take yet waits in the connection: none of it is
+// lost, and every byte arrives once the protocol resumes.
+TEST(TlsWrap, CiphertextTlsCannotTakeWaitsForThePausedProtocol) {
+  Recorder r;
+  GTLS_Limits lim;
+  gtls_limits_default(&lim);
+  lim.max_app_buffer = 1024;
+  Endpoint e(true, 0, false);
+  e.sc->cfg.limits = &lim;
+  ASSERT_EQ(e.make(), GNIO_OK);
+  Net n;
+  Client c;
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  r.conn = n.conn;
+  c.step(n);
+  ASSERT_EQ(start_tls(n, e), GNIO_OK);
+  exchange(n, c);
+  ASSERT_TRUE(c.connected());
+  ASSERT_EQ(gnio_conn_pause_read(n.conn), GNIO_OK);
+  std::string sent;
+  for (int i = 0; i < 5; i++) {
+    std::string part(4000, static_cast<char>('a' + i));
+    c.write(part);
+    sent += part;
+    c.step(n);
+    n.run();
+  }
+  EXPECT_LT(r.data.size(), sent.size());
+  ASSERT_EQ(gnio_conn_resume_read(n.conn), GNIO_OK);
+  for (int i = 0; i < 100 && r.data.size() < sent.size(); i++) {
+    n.run();
+  }
+  EXPECT_EQ(r.data.size(), sent.size());
+  EXPECT_TRUE(r.data == sent) << "bytes lost or reordered";
 }
 
 // tls keeps room in its output for a close_notify after any application
@@ -365,6 +438,38 @@ TEST(TlsWrap, ATruncatedStreamEndsOnlyOnceTheReplyIsSent) {
   EXPECT_EQ(s.c.plain, std::string(3000, 'r'));
 }
 
+// Small writes to a peer that reads nothing: they are counted against the
+// bound by their bytes, not by a record each, so a bound of 1000 admits a
+// little under 1000 bytes of 8-byte writes; and once the peer reads, every
+// byte arrives, in order.
+TEST(TlsWrap, SmallWritesFillTheBoundWithTheirBytes) {
+  Session s(0);
+  s.n.limits.max_output_bytes = 1000;
+  s.open(false, false);
+  s.exchange_granted();
+  ASSERT_TRUE(s.c.connected());
+  std::string sent;
+  GNIO_Result w = GNIO_OK;
+  for (int i = 0; i < 200; i++) {
+    char chunk[16];
+    std::snprintf(chunk, sizeof chunk, "%07d,", i);
+    w = gnio_conn_write(s.n.conn, u8(chunk), 8);
+    if (w != GNIO_OK) {
+      break;
+    }
+    sent += chunk;
+  }
+  EXPECT_EQ(w, GNIO_ERR_LIMIT);
+  // The first write went out sealed (about 30 bytes); the rest wait.
+  EXPECT_GE(sent.size(), 950u) << "record framing counted as data";
+  // Measured apart from the connection's own count: what was accepted.
+  EXPECT_LE(sent.size(), 1000u) << "queued plaintext not counted";
+  EXPECT_LE(gnio_conn_output_buffered(s.n.conn), 1000u);
+  s.exchange_granted();
+  s.c.step(s.n);
+  EXPECT_EQ(s.c.plain, sent);
+}
+
 TEST(TlsWrap, AbortiveEndSendsNoAlert) {
   Session s;
   s.open();
@@ -433,6 +538,31 @@ TEST(TlsWrap, ConnectionDestroyedInOnOpenCancelsTheCall) {
   EXPECT_TRUE(r.ended);
   EXPECT_EQ(r.end_reason, GNIO_END_LOCAL);
   n.conn = nullptr;
+}
+
+// A close inside on_open is an ordinary end: the connection ends, the
+// protocol hears nothing more, and the call it came from is not cancelled.
+TEST(TlsWrap, ConnectionClosedInOnOpenEndsIt) {
+  Recorder r;
+  Endpoint e;
+  Net n;
+  Client c;
+  GNIO_ConnHandler h = Recorder::handler();
+  h.on_open = [](GNIO_Conn * conn, void * ctx) {
+    static_cast<Recorder *>(ctx)->note("open");
+    EXPECT_EQ(gnio_conn_close(conn, GNIO_END_LOCAL), GNIO_OK);
+  };
+  ASSERT_EQ(n.open(h, &r), GNIO_OK);
+  r.conn = n.conn;
+  c.step(n);
+  ASSERT_EQ(start_tls(n, e), GNIO_OK);
+  exchange(n, c);
+  EXPECT_TRUE(r.ended);
+  EXPECT_EQ(r.end_reason, GNIO_END_LOCAL);
+  ASSERT_EQ(r.events.size(), 2u);
+  EXPECT_EQ(r.events[0], "open");
+  EXPECT_EQ(r.events[1].rfind("end:", 0), 0u);
+  EXPECT_EQ(gnio_conn_readable(n.conn), GNIO_ERR_INVALID);
 }
 
 int main(int argc, char ** argv) {

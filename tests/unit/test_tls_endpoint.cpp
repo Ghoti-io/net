@@ -59,6 +59,36 @@ struct Live {
 
 } // namespace
 
+// The endpoint's allocator carries all of TLS's state: its contexts, and
+// each connection's handshake and record state, which is charged while the
+// connection lives and given back when it ends.
+TEST(TlsEndpoint, TlsStateIsChargedToTheEndpointsAllocator) {
+  GNIO_Budget * b = nullptr;
+  ASSERT_EQ(gnio_budget_create(nullptr, 1 << 24, &b), GNIO_OK);
+  {
+    Endpoint e;
+    ASSERT_EQ(e.make(gnio_budget_allocator(b)), GNIO_OK);
+    size_t base = gnio_budget_in_use(b);
+    EXPECT_GT(base, 0u) << "the context is not charged";
+    {
+      Recorder r;
+      Net n;
+      Client c;
+      ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+      c.step(n);
+      ASSERT_EQ(start_tls(n, e), GNIO_OK);
+      size_t started = gnio_budget_in_use(b);
+      EXPECT_GT(started, base) << "the connection's tls state is not charged";
+      exchange(n, c);
+      ASSERT_TRUE(c.connected());
+      EXPECT_GT(gnio_budget_in_use(b), base);
+    }
+    EXPECT_EQ(gnio_budget_in_use(b), base) << "the connection's state stayed";
+  }
+  EXPECT_EQ(gnio_budget_in_use(b), 0u);
+  EXPECT_EQ(gnio_budget_destroy(b), GNIO_OK);
+}
+
 TEST(TlsEndpoint, OldContextLivesUntilItsLastConnectionEnds) {
   Quarantine q;
   {

@@ -181,8 +181,10 @@ the same number in every Ghoti.io library that uses it:
   `refused_pressure`), since nobody called anything that
   could return a code; the code itself is returned by
   `gnio_server_destroy` while the server holds anything,
-  `gnio_server_detach_loop` while the loop is in use, and
-  `gnio_budget_destroy` while a block is live. The dialer, built in a later
+  `gnio_server_detach_loop` while the loop is in use,
+  `gnio_budget_destroy` while a block is live, and `gnio_conn_write` during a
+  TLS handshake (the write is well-formed and is taken once the handshake
+  has completed; nothing is queued). The dialer, built in a later
   stage, will return it too.
 - `GNIO_ERR_CANCELLED` (10): the operation was withdrawn before it finished, by
   its caller or because the object it was waiting on went away. A connection
@@ -1021,11 +1023,28 @@ received before the TLS negotiation completes must be discarded, since an
 attacker could have injected them). The bytes of the delivery past the
 command (`GNIO_TlsStart.trailing`), or bytes held while the protocol had
 paused reading, make the upgrade `GNIO_ERR_REFUSED`, and the connection ends
-at once, abortively, with `GNIO_END_TLS_INJECTED`. No byte read before the
-upgrade is ever given to `tls`, and none is delivered after it.
+at once, abortively, with `GNIO_END_TLS_INJECTED`. No byte the connection
+read before the upgrade is ever given to `tls`, and none is delivered after
+it. What the connection can see is only what it has read: it reads at most
+`hold_bytes` at a time, so bytes past the command that are still in the
+transport (the system's receive buffer, or a read the link has made and
+the connection not yet taken) when the upgrade starts are read after it, as
+TLS. They are not a ClientHello, so the handshake fails
+(`GNIO_END_TLS_FAILED`, not `GNIO_END_TLS_INJECTED`); nothing is delivered
+as plaintext either way, so the difference is only in the end reason.
 
 **Until the handshake completes** nothing is delivered, and
-`gnio_conn_write` is `GNIO_ERR_INVALID`. The transport is read and fed to
+`gnio_conn_write` is `GNIO_ERR_REFUSED` (well-formed, and taken once the
+handshake has completed; `on_drain` waits for it too, and comes once
+after `on_tls_ready`). The peer's end of stream during the handshake ends
+the connection with `GNIO_END_CLOSED`, abortively, and neither `on_open`
+nor `on_tls_ready` is called: the handshake cannot complete without the
+peer, and a FIN carries no `close_notify` to answer. During a revocation
+suspension after the handshake (a client certificate checked
+post-handshake) the end is the same, and a request the peer sent before its
+FIN is dropped with the connection, since nothing is delivered until the
+verdict; net offers no post-handshake authentication today, so this case is
+not reachable yet, and is stated so that it is decided when it is. The transport is read and fed to
 `tls` whatever the protocol's pause, so that a protocol paused before its
 greeting cannot stall its own handshake; when `tls` takes fewer bytes than
 offered, the rest is kept and the transport is not read again until `tls`
@@ -1042,6 +1061,21 @@ a 5-byte header per record of up to 2^14 bytes (RFC 8446, section 5.2), and
 `tls`'s own messages (the handshake flight, session tickets). That overage is
 `tls`'s, bounded by its limits; the bound on what a protocol may queue is
 exact.
+
+Plaintext is sealed only when `tls` holds no ciphertext the transport has
+not taken. Sealing each write at once made every small write a record of
+its own, and the bound counted each record's framing as if it were data:
+with a bound of 1000 bytes and a peer that read nothing, writes of 8 bytes
+were refused after 272 bytes, 34 records of about 30 bytes each. Now writes
+made while the peer is slow wait as plaintext, counted byte for byte, and
+are sealed together, up to 2^14 bytes a record, once the transport has
+taken what was before them: the same case admits a little under 1000 bytes.
+Sealing later costs no latency, since nothing sealed sooner could have gone
+out sooner. The other choices were rejected: charging the record overhead
+in the admission check (`output_room`) would refuse small writes for
+framing that need not exist, and narrowing the documentation would leave a
+bound that means less the smaller the writes. At small bounds the framing
+is still a large share of the bound: up to 261 bytes over it per record.
 
 **The end of the peer's stream.** On transport EOF every plaintext byte
 `tls` holds is read out and delivered first (counted as held, with
@@ -1065,8 +1099,26 @@ send it after every plaintext byte the protocol queued has been sealed, and
 before the FIN. Should `tls` have no room for it (`GTLS_ERR_LIMIT`), it is
 asked for again once the transport has taken output, never dropped; `tls`
 keeps room for one after any application data, so this does not happen
-today, and the retry is there because `tls`'s interface allows it. An
-abortive end (`gnio_conn_close`, a reset, a deadline) sends no alert.
+today, and the retry is there because `tls`'s interface allows it: it is
+kept, not removed, and no test reaches it. An abortive end
+(`gnio_conn_close`, a reset, a deadline after the handshake) sends no alert.
+The handshake deadline, a revocation suspension included, ends the
+connection with a FIN and no alert, not a reset: no alert can be sent before
+the handshake completes, and nothing of the protocol's is cut (an abort
+only when plaintext queued before an upgrade is still unsent).
+
+A staged close while the handshake is still running (a STARTTLS upgrade the
+protocol gives up on, or a revocation suspension) cannot send a
+`close_notify`: `tls` has none before the handshake completes, and offers no
+other alert to send then. Nor has the protocol written anything under TLS,
+since writes are refused until the handshake completes. So nothing is left to
+linger for: the connection ends at once with `GNIO_END_LOCAL`, with a FIN
+and no alert, as at the handshake deadline (an abort, if plaintext queued
+before the upgrade is still unsent), and the handshake count comes back in
+the call. Part of the server's flight may still be unsent; the peer sees its
+stream end mid-handshake, which its handshake reports as a failure, and
+nothing it could take for complete data was cut. A server's stop does the
+same with `GNIO_END_STOPPED`.
 
 **Failure.** A handshake or record failure ends the connection with
 `GNIO_END_TLS_FAILED`, after the alert `tls` queued goes out if the transport
@@ -1142,7 +1194,12 @@ the listener's decisions, so a `GTLS_ContextConfig` that sets `tls`'s own
 list comes through `GNIO_TlsSettings.alpn`; a server selects the first of its
 own protocols the client offered and refuses a client that offers none of
 them (`no_application_protocol`). A `GTLS_ContextConfig` that sets `alpn`
-itself is refused, since the choice is the protocol's.
+itself is refused, since the choice is the protocol's. A client that offers
+no list is served with none selected: RFC 7301 lets a server go on without
+ALPN, `tls` has no setting to refuse such a client in the handshake, and net
+adds none, since it cannot send the alert itself. A protocol that requires
+ALPN (HTTP/2 over TLS, for one) reads `gnio_conn_tls_alpn` in `on_open` or
+`on_tls_ready`, finds nothing selected, and closes.
 
 **The NIST preset.** `gnio_tls_nist_preset` sets a configuration's suites
 and groups to NIST SP 800-52 Rev. 2's and changes nothing else: for TLS 1.3,
@@ -1240,8 +1297,13 @@ ticket_lifetime)`, where `s` is the second the new key starts sealing,
 opens with every unexpired one, and refuses a ticket whose age has reached its
 lifetime; so a ticket sealed under an old key just before `s` opens for its
 whole lifetime, and no longer, and the cut needs no second added. Keys
-dropped are wiped (`gsec_wipe`), here; `tls` wipes its own copy when a
-context is freed. A keyring past `GTLS_TICKET_KEYS_MAX` (8) is refused
+dropped are wiped (`gsec_wipe`) in the endpoint's keyring; `tls` wipes its
+own copy when a context is freed. A context built before the rotation keeps
+its keyring, the dropped key among it, until it is freed, which is when the
+last connection started under it ends: the endpoint cannot reach into a
+context a connection holds. So a dropped key's bytes stay in memory as long
+as the longest-lived connection from before the rotation; a deployment that
+needs a key gone at once ends those connections (or stops the listener). A keyring past `GTLS_TICKET_KEYS_MAX` (8) is refused
 (`GNIO_ERR_LIMIT`) and nothing changes; a key whose name is already in it is
 `GNIO_ERR_INVALID`, since `tls` picks the key to open a ticket by its name. Until a key is given, no tickets are sealed: the key material is the
 caller's to make and keep.
@@ -1287,10 +1349,22 @@ protocol chosen by ALPN with a line echoed after the handshake, an unknown
 name refused with `unrecognized_name`, a client sending no name served, and
 the NIST preset refusing a client that offers ChaCha20-Poly1305 alone, with a
 client offering AES-GCM served as its control. Before each case the client's
-own version string is read and compared with the pin: a difference, or a
-missing image, fails the case, and nothing is skipped. `make interop-plants`
-plants four defects, one at a time, in a scratch copy, and requires each to
-be caught:
+own version string is read and compared with the pin, and the image's
+local ID with the one recorded beside it: a difference in either, or a
+missing image, fails the case, and nothing is skipped (an image rebuilt from
+the same pins has another ID, and is recorded again deliberately).
+`make interop-plants` plants four defects, one at a time, in a scratch copy,
+and requires each to be caught.
+
+The interop gates run on the host, outside the build image: the clients
+run in containers, which the build image cannot start. `make test` does not
+run them; a result from them is the host compiler's, not a result of the
+image's compiler, and is recorded with the commit it ran on. What they do
+not check yet: that each client saw the server's close_notify before its
+FIN; that a plant's other checks still pass, and that a refusal came for the
+reason expected; TLS 1.2 with either client; a transfer larger than the
+output bound; ALPN with no protocol in common (alert 120, checked in the unit
+tests only); and resumption with a real client.
 
 | Plant | The defect | Caught by |
 | --- | --- | --- |
@@ -1479,7 +1553,8 @@ the calls `tls` forbids while suspended - and a broken one is printed as
 `fuzz_net_tls: invariant: <name>`:
 
 - **plaintext before the handshake**: nothing is delivered before `on_open`;
-- **end once**: `on_end` comes at most once, and nothing after it;
+- **end once**: `on_end` comes exactly once by the end of the input (the
+  destroy that closes every run counts), and nothing after it;
 - **handshake count**: the count never passes 1, and is 0 once the
   connection has ended;
 - **context released**: once the connection is gone, the endpoint can be
@@ -1488,7 +1563,15 @@ the calls `tls` forbids while suspended - and a broken one is printed as
   close is called on a suspended handshake;
 - **output bound**: a write is admitted only when it fits beside what is
   buffered, and once the handshake is done the buffered count passes the
-  bound by no more than the record framing of a bound's worth of records.
+  bound by no more than the record framing of a bound's worth of records;
+  and, measured without the connection's own count, plaintext written and
+  not yet read by the peer (once it has fed everything sent to it) is at
+  most the bound and one record the peer holds in part.
+
+What it does not reach, measured instead by unit tests and plants: the
+staged close, an upgrade from plaintext (STARTTLS), a context swap or key
+rotation during the run, and failed allocations (the handshake suite's
+allocation sweep fails each allocation of a whole life in turn).
 
 Its corpus, `tests/fuzz/corpus/net_tls/`, holds a seed for each path: a
 handshake and echo, records in cuts, each fetch outcome and each end of a
@@ -1611,6 +1694,24 @@ rules out:
 | `upgrade-ignores-held` | bytes held while paused do not refuse the upgrade | `TlsUpgrade.HeldBytesRefuseTheUpgrade` |
 | `upgrade-twice` | a second start on a connection in TLS is taken | `TlsUpgrade.SecondUpgradeIsRefused` |
 | `write-before-handshake` | plaintext is taken before the handshake completes | `TlsWrap.WriteBeforeTheHandshakeIsRefused` |
+| `partial-feed-dropped` | ciphertext `tls` took only in part is dropped past what it took | `TlsWrap.CiphertextTlsCannotTakeWaitsForThePausedProtocol` |
+| `admission-ignores-queued-plaintext` | over TLS the admission check leaves out plaintext still queued in the connection | `TlsWrap.SmallWritesFillTheBoundWithTheirBytes` |
+| `tls-before-upgrade-reply` | `tls` output is sent ahead of plaintext still queued from before the upgrade | `TlsUpgrade.TheReplyGoesOutWholeBeforeTheFirstTlsByte` |
+| `no-feed-while-suspended` | nothing is fed to `tls` while its handshake is suspended | `TlsSuspension.BytesKeepBeingFedWhileSuspended` |
+| `tls-state-uncharged` | a context is made on the default allocator, so no TLS state is charged | `TlsEndpoint.TlsStateIsChargedToTheEndpointsAllocator` |
+| `fetcher-not-copied` | the endpoint keeps the caller's fetcher pointer, so a later rotation reads the caller's struct | `TlsSettings.TheFetcherIsCopiedForLaterContexts` |
+| `server-handshake-deadline-shortened` | the server hands its connections a hundredth of its handshake time | `ServerTls.TheHandshakeMustCompleteInTheServersTime` |
+| `count-leak-<reason>` | the handshake count is not given back on an end for that reason; one plant for each of io, reset, closed, local, handshake-deadline, tls-failed, oom and stopped | `TlsHandshake.CountReturnsOn*`, and `ServerTls.AStopEndsAHandshakeAtOnce` for stopped |
+| `accessor-peer-chain-invalid`, `accessor-revocation-empty`, `accessor-alert-zero` | an accessor answers nothing instead of `tls`'s answer | `TlsSuspension.AnAnsweredFetchCompletesTheHandshake`, `TlsSuspension.AnUnavailableFetchRefusesUnderHardMode` |
+| `nist-touches-other-field` | the NIST preset changes a field it does not own | `TlsSettings.NistPresetHasNoChaChaAndNoX25519` |
+| `rotation-keeps-key-at-not-after`, `rotation-cut-from-not-before` | a key at its `not_after` is kept; older keys are cut from a past `not_before` rather than from the rotation | `TicketRotation.TheBoundariesAreTheRotationsSecond` |
+| `staged-close-no-close-notify` | a staged close sends no close_notify before its FIN | `TlsWrap.StagedCloseOverTlsSendsCloseNotifyThenFin` |
+| `shutdown-during-suspension-not-deferred` | a shutdown during a suspension is attempted before the handshake completes | `TlsSuspension.AShutdownDuringTheSuspensionIsSentAfterTheHandshake` |
+| `seal-each-write` | each write is sealed at once, so small writes to a slow peer each cost the bound a record's framing | `TlsWrap.SmallWritesFillTheBoundWithTheirBytes` |
+| `write-before-handshake-invalid` | a write during the handshake is refused as invalid, not declined for now | `TlsWrap.WriteBeforeTheHandshakeIsRefused` |
+| `drain-during-handshake` | `on_drain` comes during a STARTTLS handshake, where nothing can be written | `TlsUpgrade.OnDrainWaitsForTheHandshake` |
+| `staged-close-lingers-through-handshake` | a staged close during the handshake waits for the handshake deadline, holding the count | `TlsHandshake.AStagedCloseDuringTheHandshakeEndsAtOnce` |
+| `staged-close-handshake-abortive` | a staged close during the handshake resets rather than closing with a FIN | the same |
 | `no-close-notify` | the shutdown sends its FIN without a close_notify | `TlsWrap.ShutdownSendsCloseNotifyBeforeFin` |
 | `close-notify-before-the-data` | the close_notify is queued before every plaintext byte is sealed | `TlsWrap.CloseNotifyComesAfterAFullOutput` |
 | `eof-with-plaintext-unread` | `tls` is told of the peer's end before its plaintext is read out | `TlsWrap.PeerEofDeliversEveryPlaintextByteFirst` |
@@ -1628,7 +1729,7 @@ rules out:
 | `feeding-stopped-while-suspended` | nothing is read while a fetch is open | `TlsSuspension.BytesKeepBeingFedWhileSuspended` |
 | `resume-unsuspended` | a resume with nothing suspended goes on to `tls`; its own refusal shadows this guard, so the plant removes both | `TlsSuspension.ResumeWithoutSuspensionIsRefused` |
 | `fetcher-cancel-twice` | the fetcher is told to cancel at the end and again at the destroy | `TlsSuspension.FetcherCancelRunsOnce` |
-| `oom-want-hangs` | the scripted fetcher leaves a want open after `tls` ran out of memory | `TlsSuspension.OomAnswerEndsByTheHandshakeDeadline` |
+| `oom-want-hangs` | the scripted fetcher leaves a want open after `tls` ran out of memory (the scripted fetcher is part of the library, `script.h`, so this is a plant on the library) | `TlsSuspension.AnOomAnswerIsMarkedUnavailableAndTheHandshakeResumes` |
 | `alpn-by-hand-accepted` | ALPN set in the configuration is taken | `TlsSettings.AlpnSetByHandIsRefused` |
 | `sni-fields-by-hand-accepted` | `tls`'s own server-name fields set in the configuration are taken | `TlsSettings.TlsOwnSniFieldsAreRefused` |
 | `strict-unnamed-accepted` | strict ON with no named identity is taken | `TlsSettings.StrictWithNoNamedIdentityIsRefused` |

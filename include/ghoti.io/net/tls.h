@@ -198,7 +198,11 @@ typedef struct GNIO_TlsSettings {
   /** The application protocols, from the protocol: a server selects the
    *  first of these the client offered, and refuses a client whose list
    *  holds none of them (`no_application_protocol`, RFC 7301 section 3.2).
-   *  Copied when a context is built. NULL with 0 for none. */
+   *  A client that offers no list at all is served with no protocol
+   *  selected (gnio_conn_tls_alpn() gives NULL and 0): there is no setting
+   *  to refuse it in the handshake, so a protocol that needs ALPN checks
+   *  that one was selected and closes otherwise. Copied when a context is
+   *  built. NULL with 0 for none. */
   const char * const * alpn;
   /** How many. */
   size_t alpn_count;
@@ -218,8 +222,11 @@ typedef struct GNIO_TlsSettings {
    *  callbacks' user data and anything else the configuration borrows; its
    *  object is not read. NULL for none. */
   GNIO_TlsRef * user_data;
-  /** The revocation fetcher; copied into each context built. Required when
-   *  `config` sets `revocation_fetch`, and not used otherwise. */
+  /** The revocation fetcher. Required when `config` sets
+   *  `revocation_fetch`, and not used otherwise. The struct is copied by the
+   *  call that takes the settings (the endpoint keeps its own copy for the
+   *  contexts it builds later, at a key rotation); its `ctx` is not, and
+   *  must outlive every connection started under a context built from it. */
   const GNIO_TlsFetcher * fetcher;
 } GNIO_TlsSettings;
 
@@ -343,7 +350,10 @@ GNIO_API GNIO_Result gnio_tls_endpoint_swap(GNIO_TlsEndpoint * endpoint,
  * @p now_unix) and `ticket_lifetime` the configuration's (or `tls`'s
  * default). A ticket sealed under an older key just before `s` keeps opening
  * for its whole lifetime, and no longer. A key past its `not_after` is
- * dropped and its bytes in the endpoint are wiped.
+ * dropped and its bytes in the endpoint are wiped. A context built before
+ * this keeps its own copy of the keyring, the dropped key among it, until
+ * the last connection started under it ends and it is freed (`tls` wipes
+ * it then).
  *
  * @param endpoint The endpoint.
  * @param key The new key; copied.
@@ -414,8 +424,10 @@ typedef struct GNIO_TlsStart {
    *  `GNIO_Timeouts.handshake_ms` for a listener's connection, and that
    *  field's default otherwise. */
   uint64_t handshake_ms;
-  /** The per-loop handshake count; copied. NULL means the loop's, for a
-   *  listener's connection, and none otherwise. */
+  /** The per-loop handshake count; the struct is copied, and its `ctx`
+   *  must outlive the connection (its `end` is called when the connection's
+   *  handshake ends, which may be at the connection's end). NULL means the
+   *  loop's, for a listener's connection, and none otherwise. */
   const GNIO_HandshakeCounter * counter;
   /** Reserved for the client role: NULL and 0. */
   const char * host;

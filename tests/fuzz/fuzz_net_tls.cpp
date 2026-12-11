@@ -34,8 +34,9 @@
  * forbids while a handshake is suspended. A failed one is printed as
  * "fuzz_net_tls: invariant: <name>" before the harness aborts:
  *   plaintext before the handshake  on_data or on_read_eof before on_open
- *   end once                        on_end at most once, and no callback
- *                                   after it
+ *   end once                        on_end exactly once by the end of the
+ *                                   input (the destroy at the end counts),
+ *                                   and no callback after it
  *   handshake count                 the counter never passes 1, and is back
  *                                   at 0 once the connection has ended
  *   context released                once the connection is gone, the
@@ -151,12 +152,16 @@ struct Counter {
 struct Proto {
   GNIO_Conn * conn = nullptr;
   uint64_t max_output = 0;
+  uint64_t accepted = 0; // plaintext bytes written
   // A write, checked against the bound as it is admitted.
   GNIO_Result write(const uint8_t * d, size_t n) {
     size_t before = gnio_conn_output_buffered(conn);
     GNIO_Result r = gnio_conn_write(conn, d, n);
     if (r == GNIO_OK && before + n > max_output) {
       broken("output bound");
+    }
+    if (r == GNIO_OK) {
+      accepted += n;
     }
     return r;
   }
@@ -230,6 +235,7 @@ struct Peer {
   const void * chain[1];
   size_t lens[1];
   size_t taken = 0;
+  uint64_t got = 0; // plaintext read
   bool failed = false;
   int flip = -1;
   bool make(bool with_cert) {
@@ -267,6 +273,7 @@ struct Peer {
         char buf[4096];
         size_t n = 0;
         while (gtls_conn_read(conn, buf, sizeof buf, &n) == GTLS_OK && n > 0) {
+          got += n;
         }
         if (k == 0) {
           break;
@@ -328,6 +335,17 @@ void check(World & w, uint64_t forbidden_before) {
   if (w.proto.opened && !w.proto.destroyed
       && gnio_conn_output_buffered(w.conn) > w.max_output + framing) {
     broken("output bound");
+  }
+  // The same bound measured without the connection's own count: plaintext
+  // written and not yet read by the peer, once the peer has fed everything
+  // sent to it, is what the connection holds plus at most one record the
+  // peer holds in part.
+  size_t sent = 0;
+  (void)gnio_script_received(w.script, &sent);
+  if (w.proto.opened && !w.proto.destroyed && !w.peer.failed
+      && w.peer.taken == sent && w.proto.accepted >= w.peer.got
+      && w.proto.accepted - w.peer.got > w.max_output + 16384) {
+    broken("output bound, measured at the peer");
   }
   if (gnio_conn_end_reason(w.conn) != GNIO_END_OPEN
       && w.counter.in_progress != 0) {
@@ -537,7 +555,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     w.conn = nullptr;
   }
   check(w, forbidden_before);
-  if (w.proto.ends > 1) {
+  // Every connection, however it went, was ended and told so once: by its
+  // own end, or by the destroy above.
+  if (w.proto.ends != 1) {
     broken("end once");
   }
   size_t outstanding = 0;

@@ -993,10 +993,210 @@ plant upgrade-twice src/conn/conn.c testTls_upgrade \
 plant write-before-handshake src/conn/conn.c testTls_wrap \
   'TlsWrap.WriteBeforeTheHandshakeIsRefused' \
   '  if (c->tls && !c->tls_ready) {
-    return GNIO_ERR_INVALID;
+    return GNIO_ERR_REFUSED;
   }
   if (len == 0) {' \
   '  if (len == 0) {'
+
+# Ciphertext tls could take only in part is dropped past what it took,
+# losing the protocol's bytes while it is paused.
+plant partial-feed-dropped src/conn/conn.c testTls_wrap \
+  'TlsWrap.CiphertextTlsCannotTakeWaitsForThePausedProtocol' \
+  '      memmove(c->hold, c->hold + k, c->cin - k);
+      c->cin -= k;
+    }
+    if (r != GTLS_OK) {
+      tls_fail(c, r);
+      return true;
+    }
+    if (k > 0) {
+      return true;' \
+  '      c->cin = 0;
+    }
+    if (r != GTLS_OK) {
+      tls_fail(c, r);
+      return true;
+    }
+    if (k > 0) {
+      return true;'
+
+# Over TLS the admission check leaves out the plaintext still queued in the
+# connection, so writes made while the peer is slow pass the bound.
+plant admission-ignores-queued-plaintext src/conn/conn.c testTls_wrap \
+  'TlsWrap.SmallWritesFillTheBoundWithTheirBytes' \
+  '  size_t buffered = c->out_len + tls_out(c);
+  if (buffered > c->out_max || len > c->out_max - buffered) {' \
+  '  size_t buffered = (c->tls ? 0 : c->out_len) + tls_out(c);
+  if (buffered > c->out_max || len > c->out_max - buffered) {'
+
+# Once tls has output, it is sent ahead of plaintext still queued from
+# before the upgrade: a TLS byte lands inside the protocol's reply.
+plant tls-before-upgrade-reply src/conn/conn.c testTls_upgrade \
+  'TlsUpgrade.TheReplyGoesOutWholeBeforeTheFirstTlsByte' \
+  '    bool from_tls = c->tls && c->raw_len == 0;' \
+  '    bool from_tls = c->tls && (c->raw_len == 0 || tls_out(c) > 0);'
+
+# Nothing is fed to tls while its handshake is suspended, so the connection
+# stops reading once its own buffer is full.
+plant no-feed-while-suspended src/conn/conn.c testTls_suspension \
+  'TlsSuspension.BytesKeepBeingFedWhileSuspended' \
+  '  if (c->cin > 0 && !discarding) {' \
+  '  if (c->cin > 0 && !discarding && !c->suspended) {'
+
+# A context is made on the default allocator, not the endpoint's: no TLS
+# state is charged to the budget.
+plant tls-state-uncharged src/tls/endpoint.c testTls_endpoint \
+  'TlsEndpoint.TlsStateIsChargedToTheEndpointsAllocator' \
+  '  GTLS_Result r = gtls_context_new(ep->alloc, &cfg, &t->tls);' \
+  '  GTLS_Result r = gtls_context_new(NULL, &cfg, &t->tls);'
+
+# The endpoint keeps the caller's fetcher pointer, not a copy: a context
+# built at a later rotation reads whatever the caller's struct holds then.
+plant fetcher-not-copied src/tls/endpoint.c testTls_settings \
+  'TlsSettings.TheFetcherIsCopiedForLaterContexts' \
+  '    ep->settings.fetcher = &ep->fetcher;' \
+  '    (void)0;'
+
+# The handshake count is not given back when the connection ends for one
+# reason: one plant per reason a handshake can end with, each caught by the
+# test that ends a handshake that way.
+# The server gives its connections a tenth of a percent of its handshake
+# time.
+plant server-handshake-deadline-shortened src/server/server.c testServer \
+  'ServerTls.TheHandshakeMustCompleteInTheServersTime' \
+  '  st.handshake_ms = s->timeouts.handshake_ms;' \
+  '  st.handshake_ms = s->timeouts.handshake_ms / 100;'
+
+count_leak() {
+  plant "count-leak-$(printf %s "$1" | tr 'A-Z_' 'a-z-')" src/conn/conn.c "$2" \
+    "$3" \
+    '  hs_release(c);
+  c->ended = true;' \
+    "  if (reason != GNIO_END_$1) {
+    hs_release(c);
+  }
+  c->ended = true;"
+}
+count_leak IO testTls_handshake TlsHandshake.CountReturnsOnIoError
+count_leak RESET testTls_handshake TlsHandshake.CountReturnsOnReset
+count_leak CLOSED testTls_handshake TlsHandshake.CountReturnsOnPeerClose
+count_leak LOCAL testTls_handshake TlsHandshake.CountReturnsOnClose
+count_leak HANDSHAKE_DEADLINE testTls_handshake TlsHandshake.CountReturnsOnDeadline
+# A TLS failure gives the count back in tls_fail, before the alert is
+# flushed, as well as in the end that follows: both are planted away.
+plant count-leak-tls-failed src/conn/conn.c testTls_handshake \
+  'TlsHandshake.CountReturnsOnFailure' \
+  '  c->tls_failed = true;
+  hs_release(c);' \
+  '  c->tls_failed = true;' \
+  '  hs_release(c);
+  c->ended = true;' \
+  '  if (reason != GNIO_END_TLS_FAILED) {
+    hs_release(c);
+  }
+  c->ended = true;'
+count_leak OOM testTls_handshake TlsHandshake.CountReturnsOnOom
+count_leak STOPPED testServer ServerTls.AStopEndsAHandshakeAtOnce
+
+# The accessors pass tls's answers through: each planted to answer nothing.
+plant accessor-peer-chain-invalid src/conn/conn.c testTls_suspension \
+  'TlsSuspension.AnAnsweredFetchCompletesTheHandshake' \
+  '  return c && c->tls ? gtls_conn_peer_chain(c->tls, out) : GTLS_ERR_INVALID;' \
+  '  (void)out;
+  return c && c->tls ? GTLS_ERR_INVALID : GTLS_ERR_INVALID;'
+plant accessor-revocation-empty src/conn/conn.c testTls_suspension \
+  'TlsSuspension.AnAnsweredFetchCompletesTheHandshake' \
+  '  return c && c->tls ? gtls_conn_revocation(c->tls, out) : GTLS_ERR_INVALID;' \
+  '  if (out) {
+    memset(out, 0, sizeof *out);
+  }
+  return c && c->tls ? GTLS_OK : GTLS_ERR_INVALID;'
+plant accessor-alert-zero src/conn/conn.c testTls_suspension \
+  'TlsSuspension.AnUnavailableFetchRefusesUnderHardMode' \
+  '  return c && c->tls ? gtls_conn_alert(c->tls) : 0;' \
+  '  return c && c->tls ? 0 : 0;'
+
+# The NIST preset changes a field it does not own.
+plant nist-touches-other-field src/tls/endpoint.c testTls_settings \
+  'TlsSettings.NistPresetHasNoChaChaAndNoX25519' \
+  '  config->group_count = sizeof NIST_GROUPS / sizeof NIST_GROUPS[0];' \
+  '  config->group_count = sizeof NIST_GROUPS / sizeof NIST_GROUPS[0];
+  config->ticket_lifetime = 1;'
+
+# A ticket key at its not_after second is kept at a rotation.
+plant rotation-keeps-key-at-not-after src/tls/endpoint.c testTicket_rotation \
+  'TicketRotation.TheBoundariesAreTheRotationsSecond' \
+  '    if (old->not_after <= now_unix) {' \
+  '    if (old->not_after < now_unix) {'
+
+# The older keys are cut from the new key's not_before even when that is
+# before the rotation.
+plant rotation-cut-from-not-before src/tls/endpoint.c testTicket_rotation \
+  'TicketRotation.TheBoundariesAreTheRotationsSecond' \
+  '  int64_t s = key->not_before > now_unix ? key->not_before : now_unix;' \
+  '  int64_t s = key->not_before;'
+
+# A staged close never sends its close_notify: the peer sees a FIN that
+# could be a truncation.
+plant staged-close-no-close-notify src/conn/conn.c testTls_wrap \
+  'TlsWrap.StagedCloseOverTlsSendsCloseNotifyThenFin' \
+  '  if (c->shut_requested && c->out_len == 0 && !c->notify_sent) {' \
+  '  if (c->shut_requested && c->out_len == 0 && !c->notify_sent
+      && !c->lingering) {'
+
+# A shutdown asked for during a suspension is sent at once, before the
+# handshake has completed (tls refuses it then, and the connection fails).
+plant shutdown-during-suspension-not-deferred src/conn/conn.c testTls_suspension \
+  'TlsSuspension.AShutdownDuringTheSuspensionIsSentAfterTheHandshake' \
+  '  if (c->tls_failed || !c->tls_ready) {
+    return false;
+  }
+  bool progressed = false;' \
+  '  if (c->tls_failed || (!c->tls_ready && !c->shut_requested)) {
+    return false;
+  }
+  bool progressed = false;'
+
+# Each write is sealed at once, so small writes to a slow peer each cost
+# the output bound a record's framing.
+plant seal-each-write src/conn/conn.c testTls_wrap \
+  'TlsWrap.SmallWritesFillTheBoundWithTheirBytes' \
+  '  if (c->out_len > 0 && !c->notify_sent && tls_out(c) == 0) {' \
+  '  if (c->out_len > 0 && !c->notify_sent) {'
+
+# A write during the handshake is refused as an invalid call, not declined
+# for now.
+plant write-before-handshake-invalid src/conn/conn.c testTls_wrap \
+  'TlsWrap.WriteBeforeTheHandshakeIsRefused' \
+  '  if (c->tls && !c->tls_ready) {
+    return GNIO_ERR_REFUSED;
+  }
+  if (len == 0) {' \
+  '  if (c->tls && !c->tls_ready) {
+    return GNIO_ERR_INVALID;
+  }
+  if (len == 0) {'
+
+# on_drain comes during a STARTTLS handshake, where nothing can be written.
+plant drain-during-handshake src/conn/conn.c testTls_upgrade \
+  'TlsUpgrade.OnDrainWaitsForTheHandshake' \
+  '  if (c->drain_due && !(c->tls && !c->tls_ready)) {' \
+  '  if (c->drain_due) {'
+
+# A staged close during the handshake lingers, though no close_notify can
+# be sent, until the handshake deadline, holding the handshake count.
+plant staged-close-lingers-through-handshake src/conn/conn.c testTls_handshake \
+  'TlsHandshake.AStagedCloseDuringTheHandshakeEndsAtOnce' \
+  '  if (c->tls && !c->tls_ready) {
+    // A handshake not yet finished' \
+  '  if (false) {
+    // A handshake not yet finished'
+
+# A staged close during the handshake resets rather than closing with a FIN.
+plant staged-close-handshake-abortive src/conn/conn.c testTls_handshake \
+  'TlsHandshake.AStagedCloseDuringTheHandshakeEndsAtOnce' \
+  '    end_conn_as(c, GNIO_END_LOCAL, true);' \
+  '    end_conn_as(c, GNIO_END_LOCAL, false);'
 
 # The shutdown sends its FIN without a close_notify.
 plant no-close-notify src/conn/conn.c testTls_wrap \
@@ -1186,7 +1386,7 @@ plant fetcher-cancel-twice src/conn/conn.c testTls_suspension \
 
 # The scripted fetcher leaves a want open after tls ran out of memory.
 plant oom-want-hangs src/script/fetcher.c testTls_suspension \
-  'TlsSuspension.OomAnswerEndsByTheHandshakeDeadline' \
+  'TlsSuspension.AnOomAnswerIsMarkedUnavailableAndTheHandshakeResumes' \
   '      if (r == GTLS_ERR_OOM) {
         f->counts.oom++;
       }' \

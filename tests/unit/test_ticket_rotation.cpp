@@ -190,6 +190,30 @@ TEST(TicketRotation, ExpiredKeyIsDroppedAndWiped) {
   gtls_session_free(after.ticket);
 }
 
+// The boundaries, by the keyring alone: a key whose not_after is the
+// rotation's second is expired (tls opens with a key only before its
+// not_after); and a new key valid since before the rotation starts sealing
+// at the rotation, so the older keys are cut to the rotation plus a
+// lifetime, not to its not_before plus one.
+TEST(TicketRotation, TheBoundariesAreTheRotationsSecond) {
+  Endpoint e;
+  GTLS_TicketKey a = make_key('A', B, B + 100);
+  GTLS_TicketKey b = make_key('B', B, B + 864000);
+  ASSERT_EQ(gnio_tls_endpoint_rotate_ticket_key(e.ep, &a, B), GNIO_OK);
+  ASSERT_EQ(gnio_tls_endpoint_rotate_ticket_key(e.ep, &b, B), GNIO_OK);
+  // C at A's not_after exactly: A is dropped; and C, valid since B, starts
+  // sealing at B + 100, so B is cut to B + 100 + L.
+  GTLS_TicketKey c = make_key('C', B, B + 864000);
+  ASSERT_EQ(gnio_tls_endpoint_rotate_ticket_key(e.ep, &c, B + 100), GNIO_OK);
+  EXPECT_EQ(names(e), (std::vector<char>{'C', 'B'}))
+      << "a key at its not_after was kept";
+  size_t count = 0;
+  const GTLS_TicketKey * ring = gnio_tls_endpoint_keyring(e.ep, &count);
+  ASSERT_EQ(count, 2u);
+  EXPECT_EQ(ring[1].not_after, B + 100 + L)
+      << "the cut ran from the new key's not_before";
+}
+
 TEST(TicketRotation, PastEightKeysIsRefusedAndChangesNothing) {
   Endpoint e;
   for (unsigned i = 0; i < GTLS_TICKET_KEYS_MAX; i++) {

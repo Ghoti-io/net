@@ -140,9 +140,12 @@ def check_pin(name, pin):
                        capture_output=True, text=True)
     got = r.stdout.strip()
     if got != pin["id"]:
-        # The id is a fact of the build recorded here, not the guarantee (a
-        # rebuild from the same pins gets another); the version is. Say so.
-        print("  note: %s image id is %s, IMAGES records %s" % (name, got or "(none)", pin["id"]))
+        # The id names the exact build the recorded results came from; a
+        # rebuild from the same pins gets another, which may differ in what
+        # the version string does not say. So a different id is drift too:
+        # rebuild and record the new id in IMAGES, deliberately.
+        return "%s: drift: image id is %s, IMAGES records %s" % (
+            name, got or "(none)", pin["id"])
     return None
 
 

@@ -344,6 +344,7 @@ struct GNIO_TlsEndpoint {
   GTLS_Role role;
   GCU_MUTEX_T lock;
   GNIO_TlsSettings settings;          // (lock) the current settings
+  GNIO_TlsFetcher fetcher;            // (lock) settings.fetcher points here
   GNIO_TlsRef * status_store;
   GNIO_TlsRef * revocation_store;
   GTLS_TicketKey keys[GTLS_TICKET_KEYS_MAX]; // (lock)
@@ -355,6 +356,17 @@ struct GNIO_TlsEndpoint {
   // ctx_free, which reads the endpoint and runs ref release callbacks
   size_t freeing;
 };
+
+/* Keep @p s as the endpoint's settings, with its own copy of the fetcher:
+ * a rotation builds a context from them long after the caller's call has
+ * returned. (lock, or before the endpoint is shared) */
+static void settings_keep(GNIO_TlsEndpoint * ep, const GNIO_TlsSettings * s) {
+  ep->settings = *s;
+  if (s->fetcher) {
+    ep->fetcher = *s->fetcher;
+    ep->settings.fetcher = &ep->fetcher;
+  }
+}
 
 static void ctx_free(GNIO_TlsCtx * t) {
   const GNIO_Allocator * a = t->ep->alloc;
@@ -476,7 +488,7 @@ GNIO_Result gnio_tls_endpoint_create(const GNIO_TlsEndpointConfig * config,
   memset(ep, 0, sizeof *ep);
   ep->alloc = a;
   ep->role = config->role;
-  ep->settings = *s;
+  settings_keep(ep, s);
   ep->status_store = config->status_store;
   ep->revocation_store = config->revocation_store;
   keys_set(ep, s->config->ticket_keys, s->config->ticket_key_count);
@@ -524,7 +536,7 @@ GNIO_Result gnio_tls_endpoint_swap(GNIO_TlsEndpoint * ep,
     if (keys != ep->keys) {
       keys_set(ep, keys, count);
     }
-    ep->settings = *s;
+    settings_keep(ep, s);
     old = make_current(ep, t);
   }
   unlock(ep);

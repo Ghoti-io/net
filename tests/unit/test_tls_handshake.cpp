@@ -127,6 +127,9 @@ TEST(TlsHandshake, DeadlineCoversASuspension) {
   EXPECT_EQ(r.end_reason, GNIO_END_HANDSHAKE_DEADLINE);
   EXPECT_EQ(n.now() - t0, 10000u);
   EXPECT_EQ(gnio_script_fetcher_counts(f).cancels, 1u);
+  // Orderly: closed, not reset.
+  EXPECT_TRUE(gnio_script_closed(n.script));
+  EXPECT_FALSE(gnio_script_closed_abortively(n.script));
   ASSERT_EQ(gnio_script_advance(n.script, 1000), GNIO_OK);
   n.run();
   gnio_conn_destroy(n.conn);
@@ -207,6 +210,36 @@ TEST(TlsHandshake, CountReturnsOnReset) {
   EXPECT_EQ(h.k.in_progress, 0u);
 }
 
+TEST(TlsHandshake, CountReturnsOnIoError) {
+  {
+    SCOPED_TRACE("read error");
+    Hs h;
+    ASSERT_EQ(gnio_script_read_error(h.n.script), GNIO_OK);
+    h.n.run();
+    EXPECT_EQ(h.r.end_reason, GNIO_END_IO);
+    EXPECT_EQ(h.k.in_progress, 0u);
+    EXPECT_EQ(h.k.ended, 1u);
+  }
+  {
+    SCOPED_TRACE("write error, on the server's first flight");
+    Recorder r;
+    Counter k;
+    Endpoint e;
+    Net n;
+    ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+    r.conn = n.conn;
+    Client c;
+    // The script's actions run in order: writing fails before the hello.
+    ASSERT_EQ(gnio_script_write_error(n.script), GNIO_OK);
+    c.step(n);
+    ASSERT_EQ(start_tls(n, e, &k), GNIO_OK);
+    n.run();
+    EXPECT_EQ(r.end_reason, GNIO_END_IO);
+    EXPECT_EQ(k.begun, 1u);
+    EXPECT_EQ(k.in_progress, 0u);
+  }
+}
+
 TEST(TlsHandshake, CountReturnsOnClose) {
   for (bool destroy : {false, true}) {
     SCOPED_TRACE(destroy ? "destroy" : "close");
@@ -283,6 +316,44 @@ TEST(TlsHandshake, OomSealingAWriteEndsWithOom) {
   EXPECT_TRUE(w == GNIO_OK || w == GNIO_ERR_CANCELLED) << w;
   EXPECT_TRUE(r.ended);
   EXPECT_EQ(r.end_reason, GNIO_END_OOM);
+}
+
+// A staged close while the handshake is still running: no close_notify can
+// be sent before it completes, so the connection ends at once, with a FIN
+// and no alert, and gives the handshake count back then, not at the
+// deadline. With part of the server's flight still unsent too.
+TEST(TlsHandshake, AStagedCloseDuringTheHandshakeEndsAtOnce) {
+  for (bool half_written : {false, true}) {
+    SCOPED_TRACE(half_written ? "half the flight unsent" : "flight sent");
+    Recorder r;
+    Counter k;
+    Endpoint e;
+    Net n(half_written ? 200 : GNIO_SCRIPT_UNLIMITED);
+    ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+    r.conn = n.conn;
+    Client c;
+    c.step(n);
+    ASSERT_EQ(start_tls(n, e, &k), GNIO_OK);
+    n.run(); // the ClientHello is read and the server's flight queued
+    ASSERT_FALSE(r.ended);
+    ASSERT_EQ(k.in_progress, 1u);
+    if (half_written) {
+      ASSERT_GT(gnio_conn_output_buffered(n.conn), 0u)
+          << "the flight went out whole";
+    }
+    uint64_t t0 = n.now();
+    ASSERT_EQ(gnio_conn_close_staged(n.conn, 5000, 1 << 20), GNIO_OK);
+    EXPECT_TRUE(r.ended) << "left to the handshake deadline";
+    EXPECT_EQ(r.end_reason, GNIO_END_LOCAL);
+    EXPECT_EQ(k.in_progress, 0u);
+    EXPECT_EQ(n.now(), t0);
+    n.run();
+    EXPECT_TRUE(gnio_script_closed(n.script));
+    EXPECT_FALSE(gnio_script_closed_abortively(n.script));
+    ASSERT_FALSE(r.events.empty());
+    EXPECT_EQ(r.events.back(), "end:" + std::string(
+        gnio_end_reason_string(GNIO_END_LOCAL)));
+  }
 }
 
 // One whole life of a TLS connection, from the start of TLS to the close:
