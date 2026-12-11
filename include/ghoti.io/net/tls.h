@@ -364,9 +364,11 @@ GNIO_API bool gnio_tls_strict_in_effect(const GNIO_TlsEndpoint * endpoint);
 /**
  * @brief Destroy an endpoint, unless a context it built is still held.
  *
- * A context is held by each connection that started under it, and the
- * endpoint is held by each listener that serves it (until the server is
- * destroyed). While any is, nothing is destroyed.
+ * A context is held by each connection that started under it, and counts
+ * until it has been freed, its refs' release callbacks included (which run
+ * on the thread the last connection ended on); the endpoint is held by each
+ * listener that serves it, until the listener has closed and every
+ * connection it accepted has ended. While any is, nothing is destroyed.
  *
  * @param endpoint The endpoint; NULL is ::GNIO_OK.
  * @param out_outstanding Receives how many holds remain (0 on success); may

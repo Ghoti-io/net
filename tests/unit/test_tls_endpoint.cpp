@@ -12,7 +12,10 @@
 
 #include "tls_fixture.h"
 
+#include <atomic>
+#include <chrono>
 #include <memory>
+#include <thread>
 
 using namespace tlsfx;
 
@@ -260,6 +263,74 @@ TEST(TlsRef, ReleaseCallbackRunsOnceAtTheLastRelease) {
     EXPECT_EQ(released_count, 0u) << "released while a context holds it";
   }
   EXPECT_EQ(released_count, 1u);
+}
+
+// A release callback that blocks until the test lets it go.
+// A release callback that holds the thread it runs on until the test opens
+// the gate. It holds only the thread that ends the connection, never the
+// test's own, and never for more than ten seconds: a release in the wrong
+// place fails the test rather than hanging it.
+namespace gate {
+std::atomic<bool> entered{false};
+std::atomic<bool> open{false};
+std::thread::id test_thread;
+void blocking_release(void *, void *) {
+  if (std::this_thread::get_id() == test_thread) {
+    ADD_FAILURE() << "the release callback ran on the test's thread";
+    return;
+  }
+  entered = true;
+  auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!open && std::chrono::steady_clock::now() < until) {
+    std::this_thread::yield();
+  }
+}
+} // namespace gate
+
+// The last connection on an old context ends on another thread, and the
+// context's last ref is released there: until the release callback has
+// returned and the context is freed, the endpoint counts it as outstanding,
+// and its destruction is refused.
+TEST(TlsEndpoint, DestroyIsRefusedUntilAContextHasBeenFreed) {
+  Quarantine q;
+  gate::entered = false;
+  gate::open = false;
+  gate::test_thread = std::this_thread::get_id();
+  int object = 0;
+  GNIO_TlsRef * ref = nullptr;
+  ASSERT_EQ(gnio_tls_ref_create(&q.a, &object, gate::blocking_release,
+      nullptr, &ref), GNIO_OK);
+  Endpoint e(true, 0, false);
+  e.settings.user_data = ref;
+  ASSERT_EQ(e.make(&q.a), GNIO_OK);
+  ASSERT_EQ(gnio_tls_ref_release(ref), GNIO_OK); // the context holds it
+  std::unique_ptr<Live> l(new Live(e));
+  e.settings.user_data = nullptr;
+  ASSERT_EQ(gnio_tls_endpoint_swap(e.ep, &e.settings), GNIO_OK);
+  // Only the old context, held by the connection, holds the ref now.
+  GNIO_Conn * conn = l->n.conn;
+  l->n.conn = nullptr;
+  std::thread ender([conn] { gnio_conn_destroy(conn); });
+  auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!gate::entered && std::chrono::steady_clock::now() < until) {
+    std::this_thread::yield();
+  }
+  EXPECT_TRUE(gate::entered) << "the release callback never ran";
+  size_t out = 99;
+  GNIO_Result r = gnio_tls_endpoint_destroy(e.ep, &out);
+  EXPECT_EQ(r, GNIO_ERR_REFUSED) << "destroyed under the release callback";
+  EXPECT_EQ(out, 1u);
+  if (r == GNIO_OK) {
+    e.ep = nullptr; // freed: never touched again
+  }
+  gate::open = true;
+  ender.join();
+  if (e.ep) {
+    EXPECT_EQ(gnio_tls_endpoint_destroy(e.ep, &out), GNIO_OK) << out;
+    e.ep = nullptr;
+  }
+  l.reset();
+  EXPECT_EQ(q.double_frees, 0u);
 }
 
 TEST(TlsRef, ReleasePastZeroIsRefused) {

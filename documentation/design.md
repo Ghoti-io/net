@@ -1152,7 +1152,12 @@ end. `gnio_tls_endpoint_swap` builds a new context from new settings and makes
 it current for new connections; the old one is freed when its last connection
 ends, never before. `gnio_tls_endpoint_destroy` is refused
 (`GNIO_ERR_REFUSED`, with the count of what is outstanding) while any context
-it built is held, and while a listener serves it. Contexts and `tls`
+it built is held, and while a listener serves it. A context's last release
+unlinks it under the endpoint's lock and frees it outside the lock (its
+refs' release callbacks may take time, and must not run under it); it is
+counted as outstanding until that free has returned, since the free reads
+the endpoint and a destroy on another thread could otherwise free it
+first. Contexts and `tls`
 connections are allocated with the endpoint's allocator; given the server's
 budget allocator (`gnio_budget_allocator(gnio_server_budget(server))`), TLS
 state is counted with everything else the server holds.
@@ -1585,6 +1590,7 @@ rules out:
 | `revocation-store-in-every-context` | the revocation store goes into a context that checks no client | `TlsEndpoint.StoresAreTheSameAcrossSwaps` |
 | `old-context-freed-early` | a swap frees the old context under its connections | `TlsEndpoint.OldContextLivesUntilItsLastConnectionEnds` |
 | `destroy-ignores-references` | the endpoint is destroyed while a connection holds a context | `TlsEndpoint.DestroyIsRefusedWhileAConnectionHoldsAContext` |
+| `context-uncounted-while-freed` | a context released for the last time stops counting before it is freed, so the endpoint can be destroyed under a running release callback | `TlsEndpoint.DestroyIsRefusedUntilAContextHasBeenFreed` |
 | `ref-released-twice` | a ref's release callback runs at every release, not the last | `TlsRef.ReleaseCallbackRunsOnceAtTheLastRelease` |
 | `ref-release-past-zero` | the owner can release its reference twice | `TlsRef.ReleasePastZeroIsRefused` |
 | `overlap-ticket-refused` | a rotation drops every old key | `TicketRotation.OldTicketOpensInsideTheOverlap` |

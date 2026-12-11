@@ -312,6 +312,9 @@ struct GNIO_TlsEndpoint {
   GNIO_TlsCtx * current;              // (lock)
   GNIO_TlsCtx * live;                 // (lock) every context not yet freed
   size_t holds;                       // (lock) listeners serving it
+  // (lock) contexts unlinked by their last release and not yet through
+  // ctx_free, which reads the endpoint and runs ref release callbacks
+  size_t freeing;
 };
 
 static void ctx_free(GNIO_TlsCtx * t) {
@@ -559,7 +562,7 @@ bool gnio_tls_strict_in_effect(const GNIO_TlsEndpoint * endpoint) {
 }
 
 static size_t outstanding(const GNIO_TlsEndpoint * ep) {
-  size_t n = ep->holds;
+  size_t n = ep->holds + ep->freeing;
   for (const GNIO_TlsCtx * t = ep->live; t; t = t->next) {
     n += t->users;
   }
@@ -617,10 +620,16 @@ void gnio_tls_ctx_release(GNIO_TlsCtx * t) {
     if (t->next) {
       t->next->prev = t->prev;
     }
+    ep->freeing++;
   }
   unlock(ep);
   if (free_it) {
+    // Still counted as outstanding, so the endpoint cannot be destroyed
+    // while ctx_free reads it or a release callback runs.
     ctx_free(t);
+    lock(ep);
+    ep->freeing--;
+    unlock(ep); // the endpoint is not touched after this
   }
 }
 

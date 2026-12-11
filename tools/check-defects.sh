@@ -1226,6 +1226,14 @@ plant destroy-ignores-references src/tls/endpoint.c testTls_endpoint \
   '  if (n > 0 && false) {
     if (out_outstanding) {'
 
+# A context released for the last time is unlinked and no longer counted
+# before it is freed: the endpoint can be destroyed while ctx_free reads it
+# and a ref's release callback runs.
+plant context-uncounted-while-freed src/tls/endpoint.c testTls_endpoint \
+  'TlsEndpoint.DestroyIsRefusedUntilAContextHasBeenFreed' \
+  '  size_t n = ep->holds + ep->freeing;' \
+  '  size_t n = ep->holds;'
+
 # A ref's release callback runs at every release, not the last.
 plant ref-released-twice src/tls/endpoint.c testTls_endpoint \
   'TlsRef.ReleaseCallbackRunsOnceAtTheLastRelease' \
