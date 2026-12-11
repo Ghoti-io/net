@@ -1067,6 +1067,15 @@ plant server-handshake-deadline-shortened src/server/server.c testServer \
   '  st.handshake_ms = s->timeouts.handshake_ms;' \
   '  st.handshake_ms = s->timeouts.handshake_ms / 100;'
 
+# The settings' responders never reach the context (the list and its count
+# both dropped, so that tls takes the configuration): an answer signed by a
+# locally trusted responder is from an unknown signer.
+plant responders-not-passed src/tls/endpoint.c testTls_suspension \
+  'TlsSuspension.ALocallyTrustedResponderDecidesTheCheck' \
+  '  cfg->revocation_responders = s->responders ? s->responders->object : NULL;' \
+  '  cfg->revocation_responders = NULL;
+  cfg->revocation_responder_count = 0;'
+
 count_leak() {
   plant "count-leak-$(printf %s "$1" | tr 'A-Z_' 'a-z-')" src/conn/conn.c "$2" \
     "$3" \

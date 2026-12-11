@@ -30,6 +30,8 @@
 #                             revocation check of the client leaf
 #   *.pem                     the same certificates and keys as PEM, for
 #                             the example program and the interop peers
+# tools/make-ocsp-fixture.sh adds responder.der and client.ocsp, from these;
+# run it again after this script.
 #
 # Usage (from the library root): tools/make-tls-fixtures.sh
 

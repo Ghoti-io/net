@@ -11,6 +11,9 @@
 
 #include "tls_fixture.h"
 
+#include <ghoti.io/certificate/revocation.h>
+#include <ghoti.io/certificate/x509.h>
+
 #include "../src/conn/conn_internal.h"
 
 #include <algorithm>
@@ -175,6 +178,85 @@ TEST(TlsSuspension, AStagedCloseDuringTheSuspensionEndsAtOnce) {
   EXPECT_FALSE(gnio_script_closed_abortively(s.n.script));
   EXPECT_EQ(s.counts().cancels, 1u);
   EXPECT_EQ(s.counts().pending, 0u);
+}
+
+// An OCSP answer signed by a responder the server trusts only locally
+// (tests/data/tls/client.ocsp, made by tools/make-ocsp-fixture.sh): with the
+// settings' responders ref naming it, the client's leaf is checked good and
+// the handshake completes under hard revocation; without it the answer's
+// signer is unknown, nothing else decides, and the client is refused. Read
+// at a second after the response was made (see the script).
+namespace localresp {
+const int64_t kWhen = 2400000000;
+struct Run {
+  bool opened = false;
+  GNIO_EndReason end = GNIO_END_OPEN;
+  GTLS_RevocationReport rep{};
+};
+Run run(bool with_responders) {
+  Run out;
+  std::vector<uint8_t> answer = load("client.ocsp");
+  std::vector<uint8_t> rder = load("responder.der");
+  GCERT_X509 rx;
+  EXPECT_EQ(gcert_x509_parse(rder.data(), rder.size(), &rx), GCERT_OK);
+  GCERT_OcspLocalResponder lr{&rx, nullptr};
+  Recorder r;
+  GNIO_ScriptFetcher * f = nullptr;
+  Endpoint e(true, 0, false);
+  Net n(GNIO_SCRIPT_UNLIMITED, 1 << 24, nullptr, kWhen);
+  Client c("toy.test", {}, nullptr, true, nullptr, kWhen);
+  EXPECT_EQ(gnio_script_fetcher_create(nullptr, n.script,
+      GNIO_SCRIPT_FETCH_ANSWER, 0, &f), GNIO_OK);
+  EXPECT_EQ(gnio_script_fetcher_set_answer(f, GCERT_EVIDENCE_OCSP,
+      answer.data(), answer.size()), GNIO_OK);
+  GNIO_TlsRef * trust = nullptr;
+  GNIO_TlsRef * responders = nullptr;
+  EXPECT_EQ(gnio_tls_ref_create(nullptr, pki().trust, nullptr, nullptr,
+      &trust), GNIO_OK);
+  e.settings.trust = trust;
+  if (with_responders) {
+    EXPECT_EQ(gnio_tls_ref_create(nullptr, &lr, nullptr, nullptr,
+        &responders), GNIO_OK);
+    e.settings.responders = responders;
+    e.sc->cfg.revocation_responder_count = 1;
+  }
+  e.settings.fetcher = gnio_script_fetcher_fetcher(f);
+  e.sc->cfg.client_auth = GTLS_CLIENT_AUTH_REQUIRE;
+  e.sc->cfg.revocation_fetch = GTLS_REVOCATION_FETCH_ON;
+  e.sc->cfg.revocation_mode = GTLS_REVOCATION_HARD;
+  EXPECT_EQ(e.make(), GNIO_OK);
+  EXPECT_EQ(gnio_tls_ref_release(trust), GNIO_OK);
+  if (responders) {
+    EXPECT_EQ(gnio_tls_ref_release(responders), GNIO_OK);
+  }
+  EXPECT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  r.conn = n.conn;
+  c.step(n);
+  EXPECT_EQ(start_tls(n, e), GNIO_OK);
+  exchange(n, c);
+  out.opened = has(r.events, "open");
+  out.end = r.end_reason;
+  if (out.opened) {
+    EXPECT_EQ(gnio_conn_tls_revocation(n.conn, &out.rep), GTLS_OK);
+  }
+  gnio_conn_destroy(n.conn);
+  n.conn = nullptr;
+  gnio_script_fetcher_destroy(f);
+  return out;
+}
+} // namespace localresp
+
+TEST(TlsSuspension, ALocallyTrustedResponderDecidesTheCheck) {
+  localresp::Run with = localresp::run(true);
+  ASSERT_TRUE(with.opened) << "refused though the answer's signer is trusted "
+                              "locally: end " << gnio_end_reason_string(with.end);
+  ASSERT_GE(with.rep.count, 1u);
+  EXPECT_EQ(with.rep.outcome[0].status, GCERT_OUTCOME_GOOD);
+  EXPECT_EQ(with.rep.outcome[0].source, GCERT_SOURCE_LOCAL_RESPONDER);
+  EXPECT_EQ(with.rep.outcome[0].fetched, GTLS_FETCH_ANSWERED);
+  localresp::Run without = localresp::run(false);
+  EXPECT_FALSE(without.opened) << "served on an answer from an unknown signer";
+  EXPECT_EQ(without.end, GNIO_END_TLS_FAILED);
 }
 
 TEST(TlsSuspension, AnUnavailableFetchRefusesUnderHardMode) {

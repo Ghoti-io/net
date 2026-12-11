@@ -1701,6 +1701,7 @@ rules out:
 | `tls-state-uncharged` | a context is made on the default allocator, so no TLS state is charged | `TlsEndpoint.TlsStateIsChargedToTheEndpointsAllocator` |
 | `fetcher-not-copied` | the endpoint keeps the caller's fetcher pointer, so a later rotation reads the caller's struct | `TlsSettings.TheFetcherIsCopiedForLaterContexts` |
 | `server-handshake-deadline-shortened` | the server hands its connections a hundredth of its handshake time | `ServerTls.TheHandshakeMustCompleteInTheServersTime` |
+| `responders-not-passed` | the settings' responders ref never reaches the context, so an answer signed by a locally trusted responder is from an unknown signer | `TlsSuspension.ALocallyTrustedResponderDecidesTheCheck` |
 | `count-leak-<reason>` | the handshake count is not given back on an end for that reason; one plant for each of io, reset, closed, local, handshake-deadline, tls-failed, oom and stopped | `TlsHandshake.CountReturnsOn*`, and `ServerTls.AStopEndsAHandshakeAtOnce` for stopped |
 | `accessor-peer-chain-invalid`, `accessor-revocation-empty`, `accessor-alert-zero` | an accessor answers nothing instead of `tls`'s answer | `TlsSuspension.AnAnsweredFetchCompletesTheHandshake`, `TlsSuspension.AnUnavailableFetchRefusesUnderHardMode` |
 | `nist-touches-other-field` | the NIST preset changes a field it does not own | `TlsSettings.NistPresetHasNoChaChaAndNoX25519` |

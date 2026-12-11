@@ -79,12 +79,14 @@ struct Net {
   GNIO_Conn * conn = nullptr;
   GNIO_Limits limits;
 
+  // @p unix_start is the virtual clock's Unix second at the start.
   explicit Net(size_t window = GNIO_SCRIPT_UNLIMITED,
       uint64_t budget_bytes = 1 << 24,
-      const GNIO_Allocator * base = nullptr) {
+      const GNIO_Allocator * base = nullptr,
+      int64_t unix_start = 1700000000) {
     gnio_limits_default(&limits);
     EXPECT_EQ(gnio_budget_create(base, budget_bytes, &budget), GNIO_OK);
-    EXPECT_EQ(gnio_virtual_clock_create(nullptr, 1000, 1700000000, &vc),
+    EXPECT_EQ(gnio_virtual_clock_create(nullptr, 1000, unix_start, &vc),
         GNIO_OK);
     EXPECT_EQ(gnio_script_create(nullptr, vc, window, &script), GNIO_OK);
   }
