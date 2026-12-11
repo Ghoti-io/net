@@ -663,7 +663,7 @@ static void tls_fail(GNIO_Conn * c, GTLS_Result r) {
  * 6.1). Not while a suspension is open, when tls refuses the close.
  */
 static bool tls_seal(GNIO_Conn * c) {
-  if (c->tls_failed || !c->tls_ready || c->truncated) {
+  if (c->tls_failed || !c->tls_ready) {
     return false;
   }
   bool progressed = false;
@@ -928,14 +928,19 @@ static bool tls_peer_eof(GNIO_Conn * c) {
       break;
     }
   }
-  GTLS_Result r = tls_stream_eof(c);
-  if (r == GTLS_OK) {
+  if (gtls_conn_peer_closed(c->tls)) {
+    GTLS_Result r = tls_stream_eof(c);
+    if (r != GTLS_OK) {
+      tls_fail(c, r);
+      return true;
+    }
     c->eof_pending = true;
-  } else if (r == GTLS_ERR_TRUNCATED) {
-    c->truncated = true;
   } else {
-    tls_fail(c, r);
-    return true;
+    // Cut short. tls is not told: it would fail the connection, and the
+    // protocol's reply to bytes it has yet to read could not be sealed. It
+    // ends with GNIO_END_TLS_TRUNCATED once those bytes are delivered and
+    // what the protocol wrote has been sealed and sent.
+    c->truncated = true;
   }
   if (c->paused && !c->lingering && c->h.on_hangup) {
     c->h.on_hangup(c, c->ctx, c->held);
@@ -1082,9 +1087,9 @@ static void pump(GNIO_Conn * c) {
       c->h.on_data(c, c->ctx, c->tls ? c->phold : c->hold, n);
       continue;
     }
-    if (c->truncated && c->held == 0) {
-      // Every byte has been delivered; the stream was cut short, and the
-      // protocol never hears it ended cleanly.
+    if (c->truncated && c->held == 0 && !output_waiting(c)) {
+      // Every byte has been delivered and every reply sent; the stream was
+      // cut short, and the protocol never hears it ended cleanly.
       end_conn(c, GNIO_END_TLS_TRUNCATED);
       break;
     }

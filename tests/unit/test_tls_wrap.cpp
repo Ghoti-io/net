@@ -305,6 +305,66 @@ TEST(TlsWrap, TruncatedStreamEndsWithoutReadEof) {
   }
 }
 
+// A reply to bytes that came just before a truncated end is sealed and
+// sent, whether the protocol read them before the end was seen or only after
+// it resumed: the peer gets the same bytes, and the end reason is the same.
+TEST(TlsWrap, AReplyToTheLastBytesOfATruncatedStreamIsSent) {
+  for (bool paused : {false, true}) {
+    SCOPED_TRACE(paused ? "paused" : "reading");
+    Session s;
+    s.open();
+    s.r.on_data_hook = [](Recorder * r) {
+      std::string reply = "re:" + r->data;
+      ASSERT_EQ(gnio_conn_write(r->conn, u8(reply.c_str()), reply.size()),
+          GNIO_OK);
+    };
+    if (paused) {
+      ASSERT_EQ(gnio_conn_pause_read(s.n.conn), GNIO_OK);
+    }
+    s.c.write("abc");
+    s.c.step(s.n);
+    ASSERT_EQ(gnio_script_fin(s.n.script), GNIO_OK); // no close_notify
+    s.n.run();
+    if (paused) {
+      EXPECT_FALSE(s.r.ended) << "nothing delivered yet";
+      ASSERT_EQ(gnio_conn_resume_read(s.n.conn), GNIO_OK);
+      s.n.run();
+    }
+    ASSERT_TRUE(s.r.ended);
+    EXPECT_EQ(s.r.end_reason, GNIO_END_TLS_TRUNCATED);
+    s.c.step(s.n);
+    EXPECT_EQ(s.c.plain, "re:abc");
+  }
+}
+
+// The reply waits for a peer that is slow to take it: the connection ends
+// once it is sent, not before.
+TEST(TlsWrap, ATruncatedStreamEndsOnlyOnceTheReplyIsSent) {
+  Session s(0); // the peer reads only what it is granted
+  s.open(false, false);
+  s.exchange_granted();
+  ASSERT_TRUE(s.c.connected());
+  s.r.on_data_hook = [](Recorder * r) {
+    std::string reply(3000, 'r');
+    ASSERT_EQ(gnio_conn_write(r->conn, u8(reply.c_str()), reply.size()),
+        GNIO_OK);
+  };
+  ASSERT_EQ(gnio_conn_pause_read(s.n.conn), GNIO_OK);
+  s.c.write("abc");
+  s.c.step(s.n);
+  ASSERT_EQ(gnio_script_fin(s.n.script), GNIO_OK);
+  s.n.run();
+  ASSERT_EQ(gnio_conn_resume_read(s.n.conn), GNIO_OK);
+  s.n.run();
+  EXPECT_FALSE(s.r.ended) << "the reply is still waiting";
+  EXPECT_GT(gnio_conn_output_buffered(s.n.conn), 3000u);
+  s.exchange_granted();
+  ASSERT_TRUE(s.r.ended);
+  EXPECT_EQ(s.r.end_reason, GNIO_END_TLS_TRUNCATED);
+  s.c.step(s.n);
+  EXPECT_EQ(s.c.plain, std::string(3000, 'r'));
+}
+
 TEST(TlsWrap, AbortiveEndSendsNoAlert) {
   Session s;
   s.open();

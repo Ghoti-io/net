@@ -972,10 +972,30 @@ plant eof-with-plaintext-unread src/conn/conn.c testTls_wrap \
 # A stream that ended without a close_notify is reported as a clean end.
 plant truncation-as-eof src/conn/conn.c testTls_wrap \
   'TlsWrap.TruncatedStreamEndsWithoutReadEof' \
-  '  } else if (r == GTLS_ERR_TRUNCATED) {
+  '    // what the protocol wrote has been sealed and sent.
     c->truncated = true;' \
-  '  } else if (r == GTLS_ERR_TRUNCATED) {
+  '    // what the protocol wrote has been sealed and sent.
     c->eof_pending = true;'
+
+# Nothing is sealed once the stream is known to be truncated: the reply to
+# the last bytes is dropped when they were read after the end was seen.
+plant truncated-reply-dropped src/conn/conn.c testTls_wrap \
+  'TlsWrap.AReplyToTheLastBytesOfATruncatedStreamIsSent' \
+  '  if (c->tls_failed || !c->tls_ready) {
+    return false;
+  }
+  bool progressed = false;' \
+  '  if (c->tls_failed || !c->tls_ready || c->truncated) {
+    return false;
+  }
+  bool progressed = false;'
+
+# A truncated stream ends once its bytes are delivered, with the reply still
+# waiting for the transport.
+plant truncated-ends-before-reply-sent src/conn/conn.c testTls_wrap \
+  'TlsWrap.ATruncatedStreamEndsOnlyOnceTheReplyIsSent' \
+  '    if (c->truncated && c->held == 0 && !output_waiting(c)) {' \
+  '    if (c->truncated && c->held == 0) {'
 
 # The transport is read only while the protocol reads, the handshake too.
 plant tls-stalled-by-backpressure src/conn/conn.c testTls_wrap \

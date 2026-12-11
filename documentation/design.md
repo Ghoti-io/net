@@ -1025,13 +1025,20 @@ exact.
 
 **The end of the peer's stream.** On transport EOF every plaintext byte
 `tls` holds is read out and delivered first (counted as held, with
-`on_hangup`, while the protocol is paused); only then is `tls` told the
-stream ended. A `close_notify` received becomes `on_read_eof`. A stream that
-ended without one ends the connection with `GNIO_END_TLS_TRUNCATED`, never
-`on_read_eof`: RFC 8446, section 6.1, has an end of data indicated only by
-`close_notify`, so a truncated stream must not reach the protocol as a
-complete one. The protocol has every byte by then, so it loses nothing it
-could use.
+`on_hangup`, while the protocol is paused). A `close_notify` received
+(`gtls_conn_peer_closed`) is then told to `tls` and becomes `on_read_eof`. A
+stream that ended without one ends the connection with
+`GNIO_END_TLS_TRUNCATED`, never `on_read_eof`: RFC 8446, section 6.1, has an
+end of data indicated only by `close_notify`, so a truncated stream must not
+reach the protocol as a complete one. The protocol has every byte by then,
+so it loses nothing it could use. Nor does the peer: what the protocol
+writes in answer to those bytes is still sealed and sent, and the connection
+ends only once its output has gone, whether the protocol read the bytes
+before the end was seen or after it resumed (the peer's FIN closes only its
+own direction). So `tls` is not told of a truncated end at all, since it
+would fail the connection and refuse to seal the reply; the connection ends
+in its place. A write meanwhile is taken as on any open connection, and a
+peer that never takes the reply is the write rule's (or the deadline's) to end.
 
 **`close_notify`.** `gnio_conn_shutdown_write` and `gnio_conn_close_staged`
 send it after every plaintext byte the protocol queued has been sealed, and
@@ -1551,6 +1558,8 @@ rules out:
 | `close-notify-before-the-data` | the close_notify is queued before every plaintext byte is sealed | `TlsWrap.CloseNotifyComesAfterAFullOutput` |
 | `eof-with-plaintext-unread` | `tls` is told of the peer's end before its plaintext is read out | `TlsWrap.PeerEofDeliversEveryPlaintextByteFirst` |
 | `truncation-as-eof` | a stream without a close_notify is reported as a clean end | `TlsWrap.TruncatedStreamEndsWithoutReadEof` |
+| `truncated-reply-dropped` | nothing is sealed once the stream is known to be truncated, so a reply to bytes read after that is dropped | `TlsWrap.AReplyToTheLastBytesOfATruncatedStreamIsSent` |
+| `truncated-ends-before-reply-sent` | a truncated stream ends once its bytes are delivered, with the reply still waiting | `TlsWrap.ATruncatedStreamEndsOnlyOnceTheReplyIsSent` |
 | `tls-stalled-by-backpressure` | the transport is read only while the protocol reads, the handshake too | `TlsWrap.HandshakeCompletesWhileTheProtocolIsPaused` |
 | `oom-ends-tls-failed` | `tls` running out of memory ends the connection as a TLS failure | `TlsHandshake.CountReturnsOnOom` |
 | `deadline-skips-suspension` | the handshake deadline waits while a fetch is open | `TlsHandshake.DeadlineCoversASuspension` |

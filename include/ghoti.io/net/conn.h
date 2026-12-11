@@ -717,7 +717,7 @@ GNIO_API GNIO_EndReason gnio_conn_end_reason(const GNIO_Conn * conn);
  * abortive end sends no alert. The end of the peer's stream is reported as
  * `on_read_eof` only after its close_notify: without one the connection
  * ends with ::GNIO_END_TLS_TRUNCATED, after every plaintext byte has been
- * delivered.
+ * delivered and everything the protocol wrote meanwhile has been sent.
  *
  * The connection takes a reference to @p endpoint's current context and
  * gives it back when it ends. The server role only.
