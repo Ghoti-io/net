@@ -69,15 +69,15 @@ compared with IMAGES, and the image's ID with the one IMAGES records; a
 difference fails the case, and so does a missing image. Nothing is skipped.
 
 The clients' output never reaches the container engine's log: every client
-container runs with --log-driver=none, under a name of its own, and the
-driver reads its stdout and stderr through pipes, keeping at most OUTPUT_CAP
+container runs with --log-driver=passthrough, under a name of its own, so its
+stdout and stderr are the driver's own pipes, which the driver reads, keeping at most OUTPUT_CAP
 (8 MiB) of each and dropping the rest with a marker that says how many bytes
 went. A client still running at its timeout is killed and removed by name
 (`kill`, then `rm -f`), and the driver checks that the container is gone and
 stops, failing loudly, when it is not; at the end it checks that no container
 it started is left. Before the cases a control runs a client that prints
 without end for FLOOD_SECONDS and requires that its output was capped, that
-nothing was logged, and that the container was removed.
+it was handed to the driver unlogged, and that the container was removed.
 
 --plant NAME builds a scratch copy of the tree with one defect planted (see
 PLANTS), runs every case against the planted toyline with the planted copy's
@@ -146,9 +146,16 @@ PLANTS = {
     "interop-client-output-logged": (
         DRIVER,
         # (The anchors are split so that this entry's own text is not one.)
-        [('    cmd = [ENGINE, "run", "--rm", "--log-' 'driver=none", "--name", name]',
+        [('    cmd = [ENGINE, "run", "--rm", "--log-' 'driver=passthrough", "--name", name]',
           '    cmd = [ENGINE, "run", "--rm", "--name", name]')],
-        {("driver", "flood", "no-log"): r"podman logs"}),
+        {("driver", "flood", "no-log"): r"log driver 'k8s-file'"}),
+    # Client containers run with the none log driver, which keeps no log but
+    # now and then loses the end of a client's output as it exits.
+    "interop-client-output-dropped": (
+        DRIVER,
+        [('    cmd = [ENGINE, "run", "--rm", "--log-' 'driver=passthrough", "--name", name]',
+          '    cmd = [ENGINE, "run", "--rm", "--log-' 'driver=none", "--name", name]')],
+        {("driver", "flood", "no-log"): r"log driver 'none'"}),
     # A client that times out leaves its container running.
     "interop-timeout-leaves-container": (
         DRIVER,
@@ -365,12 +372,16 @@ def container_name():
 
 
 def podman_run(name, interactive=True):
-    """The start of a client's container command. --log-driver=none: podman
-    keeps no log of the container's output (a client's debug output went to
-    its conmon log, which grew without bound when the client was left
-    running); the output reaches the driver through the attached pipes
-    only, which it caps (OUTPUT_CAP)."""
-    cmd = [ENGINE, "run", "--rm", "--log-driver=none", "--name", name]
+    """The start of a client's container command. --log-driver=passthrough:
+    the container's stdout and stderr are the driver's own pipes, which it
+    caps (OUTPUT_CAP), and podman keeps no log of them (a client's debug
+    output once went to its conmon log, which grew without bound when the
+    client was left running). Not --log-driver=none, which keeps no log
+    either but relays the output and now and then loses its end as the
+    client exits: 3 of 940 refused gnutls-cli connections reached the
+    driver cut short, where the default driver lost none of 900 and
+    passthrough none of 900."""
+    cmd = [ENGINE, "run", "--rm", "--log-driver=passthrough", "--name", name]
     if interactive:
         cmd.append("-i")
     return cmd
@@ -681,8 +692,9 @@ def flood_checks(images):
     else:
         results[("driver", "flood", "capped")] = None
     results[("driver", "flood", "no-log")] = (
-        None if run["extra"] == "none"
-        else "podman logs the client's output (log driver %r)" % run["extra"])
+        None if run["extra"] == "passthrough"
+        else "the client's output is not handed straight to the driver (log driver %r)"
+        % run["extra"])
     results[("driver", "flood", "removed")] = (
         None if run["status"] == "timeout" and run["gone"]
         else "the flood's container was left after its timeout (status %s)" % run["status"])

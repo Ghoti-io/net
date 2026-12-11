@@ -434,6 +434,7 @@ INTEROP_PLANTS := interop-starttls-plaintext interop-no-alpn interop-sni-not-str
 	interop-nist-chacha interop-no-close-notify interop-client-close-unseen \
 	interop-tls12-dropped interop-tls-drain-lost interop-no-ticket-keys \
 	interop-client-output-uncapped interop-client-output-logged \
+	interop-client-output-dropped \
 	interop-timeout-leaves-container
 
 interop-plants: $(APP_DIR)/examples/toyline$(EXE_EXTENSION) ## Plant each interop defect in a scratch copy and require check-interop to catch it

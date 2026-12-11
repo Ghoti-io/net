@@ -1382,22 +1382,27 @@ so that close_notify meets a reset; that connection alone may end
 `transport error`. A refusal requires the alert at the client and the
 server's end as `TLS failed` with that alert.
 
-The driver runs each client's container with `--log-driver=none`, so podman
-keeps no copy of what it prints, and reads its stdout and stderr itself,
+The driver runs each client's container with `--log-driver=passthrough`, so
+the client's stdout and stderr are the driver's own pipes and podman keeps no
+copy of what it prints, and reads them itself,
 keeping at most 8 MiB of each and counting the rest behind a marker. A client
 that outlives its 40 s is killed and its container removed by name, and a
 container still there afterwards stops the run. Three checks of the driver
 itself run first, against a client that prints without end for five
-seconds: its output is capped, podman logs none of it, and its container is
+seconds: its output is capped, it reaches the driver with no log driver in
+between, and its container is
 gone after the timeout; and every container the run created must be gone at
 its end. (A client left running once filled the build host's disk through
-podman's log of its debug output.)
+podman's log of its debug output. `--log-driver=none` keeps no log either,
+but relays the output and now and then loses its end as the client exits: 3
+of 940 refused gnutls-cli connections reached the driver cut short, where
+the default driver and passthrough each lost none of 900.)
 
 Before each case the client's own version string is read and compared with
 the pin, and the image's local ID with the one recorded beside it: a
 difference in either, or a missing image, fails the case, and nothing is
 skipped (an image rebuilt from the same pins has another ID, and is recorded
-again deliberately). `make interop-plants` plants twelve defects, one at a
+again deliberately). `make interop-plants` plants thirteen defects, one at a
 time, in a scratch copy; each must fail exactly the checks it names, each
 for the reason it names, and every other check must still pass.
 
@@ -1419,6 +1424,7 @@ image's compiler, and is recorded with the commit it ran on.
 | `interop-no-ticket-keys` | the endpoint's ticket keys never reach the context | both resumption checks, every case |
 | `interop-client-output-uncapped` | the driver keeps every byte a client prints | the flood's cap |
 | `interop-client-output-logged` | client containers run with podman's default log driver | the flood's log driver |
+| `interop-client-output-dropped` | client containers run with the `none` log driver, which loses the end of a client's output now and then | the flood's log driver |
 | `interop-timeout-leaves-container` | a client that times out leaves its container running | the flood's removal, and the end-of-run sweep |
 
 ## The test seam
