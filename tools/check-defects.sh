@@ -15,8 +15,10 @@
 # A gate that has never been seen to fail is not known to be a gate. This
 # copies the tree, plants one defect in the copy by an exact textual edit,
 # builds it and runs the one test program (or the fuzz replay) written to
-# catch it, and requires that the run FAIL and that the failure name the test
-# (or the fuzz invariant) written for that defect. It first runs the unpatched
+# catch it, and requires that the run FAIL, that the failure name the test
+# (or the fuzz invariant) written for that defect, and that the assertion
+# recorded for the plant be among those that failed in that test: a plant
+# that turns its test red at some other assertion has shown something else. It first runs the unpatched
 # copy, which must pass: if the control fails, every "caught" below would only
 # be a build broken for another reason.
 #
@@ -102,7 +104,7 @@ fail=0
 
 # The record of what each plant fails, kept after the scratch copies are
 # removed: one line per plant caught, "<plant> <program> <named test> <every
-# test that failed>", tab-separated.
+# test that failed> <the assertion recorded>", tab-separated.
 RECORD="$ROOT/$BUILD_DIR/check-defects.txt"
 mkdir -p "$ROOT/$BUILD_DIR"
 : > "$RECORD"
@@ -119,7 +121,15 @@ if ! ( cd "$SCRATCH/control" && bounded "$MAKE_CMD" --no-print-directory test TE
 fi
 printf 'check-defects: control passes\n'
 
-# plant <name> <file> <program> <expected failure> <old> <new> [<old> <new>]...
+# plant <name> <file> <program> <expected failure> 'assert: <assertion>' \
+#   <old> <new> [<old> <new>]...
+#
+# <assertion> is one line of what tools/gtest-failure.py prints for the
+# planted run: `FILE: TEXT` for a unit test (the source file and the failed
+# assertion, without its values or line number), or the fuzz harness's
+# `fuzz_net_*: invariant: NAME` line. Every row carries one; a row without
+# it is an error even in a partial run, so the table cannot hold a plant
+# whose failing assertion nobody recorded.
 #
 # Each <old> must occur exactly once in <file> when its edit is applied; the
 # edits are applied in order, so one plant can add a field and use it.
@@ -132,8 +142,18 @@ printf 'check-defects: control passes\n'
 # test named for it.
 skipped=0
 plant() {
-  name=$1 file=$2 exe=$3 expect=$4
-  shift 4
+  name=$1 file=$2 exe=$3 expect=$4 assertion=${5:-}
+  case $assertion in
+    'assert: '?*) ;;
+    *)
+      printf '\033[0;31mcheck-defects: %s: NO FAILING ASSERTION RECORDED: the fifth field must be `assert: ...`, the assertion the plant fails (tools/gtest-failure.py prints the candidates from a run)\033[0m\n' \
+        "$name" >&2
+      fail=1
+      return
+      ;;
+  esac
+  want=${assertion#assert: }
+  shift 5
   if [ -n "${GHOTI_PLANT_ONLY:-}" ] \
       && ! printf '%s\n' "$name" | grep -Eq -- "$GHOTI_PLANT_ONLY"; then
     skipped=$((skipped + 1))
@@ -191,7 +211,24 @@ PY
   elif [ $rc -eq 0 ]; then
     printf '\033[0;31mcheck-defects: %s: %s PASSED with the defect planted\033[0m\n' "$name" "$exe" >&2
     fail=1
-  elif grep -q "$pattern" "$dir.log"; then
+  elif ! grep -q "$pattern" "$dir.log"; then
+    printf '\033[0;31mcheck-defects: %s: the run failed, but not in %s - read %s\033[0m\n' \
+      "$name" "$expect" "$dir.log" >&2
+    tail -20 "$dir.log" >&2
+    trap - EXIT
+    fail=1
+  else
+    if [ "$exe" = fuzz-replay ]; then
+      got=$(python3 "$ROOT/tools/gtest-failure.py" --fuzz "$dir.log")
+    else
+      got=$(python3 "$ROOT/tools/gtest-failure.py" "$dir.log" "$expect")
+    fi
+    if ! printf '%s\n' "$got" | grep -Fxq -- "$want"; then
+      printf '\033[0;31mcheck-defects: %s: %s failed, but not at its recorded assertion\n  recorded: %s\n  failed:   %s\033[0m\n' \
+        "$name" "$expect" "$want" "$(printf '%s\n' "$got" | sed '2,$s/^/            /')" >&2
+      fail=1
+      return
+    fi
     # Every test the plant fails in that program, not only the one named for
     # it: what else turns red is part of what the plant shows.
     if [ "$exe" = fuzz-replay ]; then
@@ -201,20 +238,18 @@ PY
       all=$(sed -n 's/.*\[  FAILED  \] \([A-Za-z0-9_./]*\).*/\1/p' "$dir.log" \
         | sort -u | paste -sd ' ' -)
     fi
-    printf 'check-defects: %s: caught by %s; fails: %s\n' "$name" "$expect" "$all"
-    printf '%s\t%s\t%s\t%s\n' "$name" "$exe" "$expect" "$all" >> "$RECORD"
-  else
-    printf '\033[0;31mcheck-defects: %s: the run failed, but not in %s - read %s\033[0m\n' \
-      "$name" "$expect" "$dir.log" >&2
-    tail -20 "$dir.log" >&2
-    trap - EXIT
-    fail=1
+    printf 'check-defects: %s: caught by %s at %s; fails: %s\n' "$name" "$expect" "$want" "$all"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$exe" "$expect" "$all" "$want" >> "$RECORD"
   fi
+  # The copy is not needed once judged; a full run would otherwise hold one
+  # tree per plant until the end.
+  rm -rf "$dir"
 }
 
 # _default() forgets a field: the field keeps whatever the struct held.
 plant default-field-unset src/core/core.c testLimits \
   'LimitsDefault.SetsEveryFieldWhateverTheStructHeldBefore' \
+  'assert: tests/unit/test_limits.cpp: std::memcmp(&a, &b, sizeof a) == 0' \
   '  limits->max_handshakes_per_loop = 256;
 ' \
   ''
@@ -223,6 +258,7 @@ plant default-field-unset src/core/core.c testLimits \
 # it has.
 plant free-not-counted src/memory/budget.c testBudget \
   'Budget.FreeingEveryBlockReturnsTheCountToZero' \
+  'assert: tests/unit/test_budget.cpp: Expected: (p) != (nullptr)' \
   '  size_t old = size_of(ptr);
   release(budget, old + HEADER);' \
   '  size_t old = size_of(ptr);
@@ -232,6 +268,7 @@ plant free-not-counted src/memory/budget.c testBudget \
 # peer that does not read can make the connection hold without limit.
 plant write-past-output-bound src/conn/conn.c testConn \
   'Conn.AWritePastTheOutputBoundIsRefusedWhole' \
+  'assert: tests/unit/test_conn.cpp: ghotiio_net_0_gnio_conn_write(n.conn, u8("bb"), 2) == GNIO_ERR_LIMIT' \
   '  if (buffered > c->out_max || len > c->out_max - buffered) {' \
   '  if ((void)buffered, len > c->out_max) {'
 
@@ -240,6 +277,7 @@ plant write-past-output-bound src/conn/conn.c testConn \
 # never delivered (RFC 9293, section 3.6), with no end of stream invented.
 plant half-close-stops-reading src/conn/conn.c testConn \
   'Conn.HalfCloseSendsFinAfterTheQueuedBytesAndKeepsReading' \
+  'assert: tests/unit/test_conn.cpp: r.data == "still talking"' \
   '  if (c->read_eof || c->eof_pending) {
     return false;
   }' \
@@ -251,6 +289,7 @@ plant half-close-stops-reading src/conn/conn.c testConn \
 # close goes unseen until the protocol resumes.
 plant peer-close-not-reported-while-paused src/conn/conn.c testConn \
   'Conn.APeerCloseWhilePausedIsReportedBeforeReadingResumes' \
+  'assert: tests/unit/test_conn.cpp: Value of: has(r.events, "hangup:3")' \
   '    if (space == 0) {
       return false;
     }' \
@@ -262,6 +301,7 @@ plant peer-close-not-reported-while-paused src/conn/conn.c testConn \
 # before each window would close keeps the connection forever.
 plant rate-from-last-call src/conn/conn.c testProgress \
   'ReadProgress.TheRateIsMeasuredOverAWindowFromItsStart' \
+  'assert: tests/unit/test_progress.cpp: t.fired.size() == 1u' \
   '    t->window_bytes = sat_add(t->window_bytes, n);' \
   '    t->window_bytes = sat_add(t->window_bytes, n);
     t->window_start = now;'
@@ -272,6 +312,7 @@ plant rate-from-last-call src/conn/conn.c testProgress \
 # so only the wall clock being set forward shows it.
 plant deadline-on-wall-clock src/conn/conn.c testProgress \
   'Deadline.IsKeptOnTheMonotonicClockNotTheWallClock' \
+  'assert: tests/unit/test_progress.cpp: Value of: t.fired.empty()' \
   '  uint64_t deadline; // monotonic ms, or GNIO_NEVER' \
   '  uint64_t deadline; // monotonic ms, or GNIO_NEVER
   int64_t deadline_wall;' \
@@ -290,6 +331,7 @@ plant deadline-on-wall-clock src/conn/conn.c testProgress \
 # so the plant fails it rather than hanging it.
 plant timer-refires-in-one-call src/conn/conn.c testProgress \
   'Deadline.ReArmedForNowFiresOncePerCall' \
+  'assert: tests/unit/test_progress.cpp: t.fired == 1' \
   '  if (c->deadline != GNIO_NEVER && deadline_now >= c->deadline
       && !fired_once(c, GNIO_TIMEOUT_DEADLINE)) {' \
   '  if (c->deadline != GNIO_NEVER && deadline_now >= c->deadline) {'
@@ -299,6 +341,7 @@ plant timer-refires-in-one-call src/conn/conn.c testProgress \
 # waiting at start or on resume) are lost from its first window.
 plant bytes-before-tracker-start-lost src/conn/conn.c testProgress \
   'WriteProgress.BytesTakenByTheWriteThatQueuedThemCount' \
+  'assert: tests/unit/test_progress.cpp: t.fired[0].second == t0 + 2000' \
   '    tracker_start(t, now);
   }
   if (now > t->last_byte) {' \
@@ -311,6 +354,7 @@ plant bytes-before-tracker-start-lost src/conn/conn.c testProgress \
 # test writes would no longer be the cuts the connection sees.
 plant script-joins-cuts src/script/script.c testScript \
   'Script.EachCutIsReadAlone' \
+  'assert: tests/unit/test_script.cpp: r.deliveries == (std::vector<size_t>{2, 1, 3})' \
   '    if (s->cut_off == a->len) {
       s->first_cut = i + 1;
       s->cut_off = 0;
@@ -331,6 +375,7 @@ plant script-joins-cuts src/script/script.c testScript \
 # Timers fired only at the end of an advance, not each at its own time.
 plant script-ticks-only-at-the-end src/script/script.c testProgress \
   'Deadline.FiresAtItsTimeAndNotBefore' \
+  'assert: tests/unit/test_progress.cpp: t.fired[0].second == t0 + 3000' \
   '    if (wake > target) {
       break;
     }' \
@@ -341,6 +386,7 @@ plant script-ticks-only-at-the-end src/script/script.c testProgress \
 # Bytes the peer sent before a reset still delivered after it.
 plant script-reads-past-a-reset src/script/script.c testScript \
   'Script.AResetLosesTheBytesNotYetRead' \
+  'assert: tests/unit/test_script.cpp: r.data == ""' \
   '  GNIO_Script * s = ctx;
   if (s->reset) {
     return GNIO_IO_RESET;
@@ -360,6 +406,7 @@ plant script-reads-past-a-reset src/script/script.c testScript \
 # FIN: a peer slow to take the answer loses the wait meant for after it.
 plant staged-close-time-from-the-call src/conn/conn.c testStaged \
   'StagedClose.TheTimeBoundRunsFromTheFin' \
+  'assert: tests/unit/test_staged.cpp: Value of: before.ended_then' \
   '  c->linger_until = GNIO_NEVER;
   c->ack_waiting = false;' \
   '  c->linger_until = sat_add(now_ms(c), linger_ms);
@@ -370,6 +417,7 @@ plant staged-close-time-from-the-call src/conn/conn.c testStaged \
 # the peer uses up the time it has to read it.
 plant staged-close-time-from-the-fin src/conn/conn.c testStaged \
   'StagedClose.TheTimeBoundRunsFromThePeersAcknowledgment' \
+  'assert: tests/unit/test_staged.cpp: Value of: from_ack.ended_then' \
   '  c->ack_waiting = unacked(c) != 0;' \
   '  c->ack_waiting = false && unacked(c) != 0;'
 
@@ -377,6 +425,7 @@ plant staged-close-time-from-the-fin src/conn/conn.c testStaged \
 # on_timeout, though it has closed.
 plant staged-close-timeout-after-fin src/conn/conn.c testStaged \
   'StagedClose.NoTimeoutReachesTheProtocolAfterTheFin' \
+  'assert: tests/unit/test_staged.cpp: Expected: (e.rfind("timeout:", 0)) != (0u)' \
   '  if (protocol_closed(c)) {
     return false;
   }' \
@@ -386,6 +435,7 @@ plant staged-close-timeout-after-fin src/conn/conn.c testStaged \
 # can overtake the last bytes, and a peer reads a truncated stream as whole.
 plant fin-ahead-of-unsent src/conn/conn.c testStaged \
   'Unsent.TheFinWaitsForTheBytesTheTransportStillHolds' \
+  'assert: tests/unit/test_staged.cpp: h->held == 0u' \
   '  if (c->ended || output_waiting(c)) {
     return progressed;
   }' \
@@ -397,6 +447,7 @@ plant fin-ahead-of-unsent src/conn/conn.c testStaged \
 # reaching a dual-stack listener both ways gets the per-address cap twice.
 plant mapped-keyed-separately src/caps/caps.c testCaps \
   'ClientKey.AnIPv4MappedAddressIsKeyedAsItsIPv4Address' \
+  'assert: tests/unit/test_caps.cpp: key("::ffff:192.0.2.1") == key("192.0.2.1")' \
   '    if (ipv4_mapped(a->bytes)) {' \
   '    if (false && ipv4_mapped(a->bytes)) {'
 
@@ -404,6 +455,7 @@ plant mapped-keyed-separately src/caps/caps.c testCaps \
 # its own client, and the per-address cap bounds nothing.
 plant ipv6-keyed-per-address src/caps/caps.c testCaps \
   'ClientKey.IPv6IsKeyedPerSlash64' \
+  'assert: tests/unit/test_caps.cpp: key("2001:db8:1:2::1") == key("2001:db8:1:2:ffff:ffff:ffff:ffff")' \
   '      memcpy(out->b + 1, a->bytes, 8); // the /64' \
   '      memcpy(out->b + 1, a->bytes, 16);'
 
@@ -411,66 +463,81 @@ plant ipv6-keyed-per-address src/caps/caps.c testCaps \
 # its depth is no longer bounded, and chosen keys make every lookup linear.
 plant cap-table-unbalanced src/caps/caps.c testCaps \
   'CapTable.StaysBalancedAndExactUnderManyKeys' \
+  'assert: tests/unit/test_caps.cpp: Value of: ghotiio_net_0_gnio_cap_table_valid(&t)' \
   '    r->left = n;
     r->level++;' \
   '    r->left = n;'
 
 # The fuzz harness's invariants, each seen to fail on the committed corpus.
 plant fuzz-output-bound src/conn/conn.c fuzz-replay 'output bound' \
+  'assert: fuzz_net_stream: invariant: output bound' \
   '  if (buffered > c->out_max || len > c->out_max - buffered) {' \
   '  if ((void)buffered, len > c->out_max) {'
 
 plant fuzz-write-after-end src/conn/conn.c fuzz-replay 'use after close' \
+  'assert: fuzz_net_stream: invariant: use after close' \
   '  if (!c->started || c->ended || c->shut_requested) {' \
   '  if (!c->started || c->shut_requested) {'
 
 # The end reported again by a later call: a callback after on_end.
 plant fuzz-callback-after-end src/conn/conn.c fuzz-replay 'use after close' \
+  'assert: fuzz_net_stream: invariant: use after close' \
   '  if (!c->ended || c->end_reported) {' \
   '  if (!c->ended) {'
 
 # The output buffer grown past the bound while the bytes queued stay within
 # it: only the allocation shows it.
 plant fuzz-output-buffer-oversized src/conn/conn.c fuzz-replay 'output bound' \
+  'assert: fuzz_net_stream: invariant: output bound' \
   '      if (cap > c->out_max && need <= c->out_max) {
         cap = c->out_max;
       }' \
   ''
 
 plant fuzz-budget-unchecked src/memory/budget.c fuzz-replay 'budget exceeded' \
+  'assert: fuzz_net_stream: invariant: budget exceeded' \
   '    if (n > limit || current > limit - n) {' \
   '    if (current > limit - n) {'
 
 plant fuzz-hold-buffer-leaked src/conn/conn.c fuzz-replay 'allocation not freed' \
+  'assert: fuzz_net_stream: invariant: allocation not freed' \
   '  conn_free(c, c->hold);
   c->hold = NULL;' \
   '  c->hold = NULL;'
 
 # fuzz_net_proxy's invariants, each seen to fail on the committed corpus.
 plant fuzz-proxy-guessed src/proxy/proxy.c fuzz-replay 'guessed' \
+  'assert: fuzz_net_proxy: invariant: guessed' \
   '    // Not a header, and never taken for a connection without one.
     r = GNIO_ERR_FORMAT;' \
   '    r = NEED_MORE;'
 plant fuzz-proxy-line-unbounded src/proxy/proxy.c fuzz-replay 'decision changed' \
+  'assert: fuzz_net_proxy: invariant: decision changed' \
   '  size_t limit = len < GNIO_PROXY_V1_MAX ? len : GNIO_PROXY_V1_MAX;' \
   '  size_t limit = len;'
 plant fuzz-proxy-line-never-refused src/proxy/proxy.c fuzz-replay 'line unbounded' \
+  'assert: fuzz_net_proxy: invariant: line unbounded' \
   '  return len >= GNIO_PROXY_V1_MAX ? GNIO_ERR_FORMAT : NEED_MORE;' \
   '  (void)len;
   return NEED_MORE;'
 plant fuzz-proxy-checksum-unchecked src/proxy/proxy.c fuzz-replay 'checksum not checked' \
+  'assert: fuzz_net_proxy: invariant: checksum not checked' \
   '    if (crc != got) {' \
   '    if (crc != got && got == 0) {'
 plant fuzz-proxy-field-overrun src/proxy/proxy.c fuzz-replay 'field overrun' \
+  'assert: fuzz_net_proxy: invariant: field overrun' \
   '    if (tlen > end - at - 3) {' \
   '    if (tlen > end - at) {'
 plant fuzz-proxy-unique-id-unbounded src/proxy/proxy.c fuzz-replay 'field overrun' \
+  'assert: fuzz_net_proxy: invariant: field overrun' \
   '    } else if (type == PP2_TYPE_UNIQUE_ID && tlen > PP2_UNIQUE_ID_MAX) {' \
   '    } else if (type == PP2_TYPE_UNIQUE_ID && tlen > PP2_UNIQUE_ID_MAX + 1) {'
 plant fuzz-proxy-undefined-family src/proxy/proxy.c fuzz-replay 'unknown family accepted' \
+  'assert: fuzz_net_proxy: invariant: unknown family accepted' \
   '      && (family > PP2_FAM_UNIX || proto > PP2_PROTO_DGRAM)) {' \
   '      && (family > 0xFu || proto > PP2_PROTO_DGRAM)) {'
 plant fuzz-proxy-length-short src/proxy/proxy.c fuzz-replay 'not reparsed' \
+  'assert: fuzz_net_proxy: invariant: not reparsed' \
   '  *out = h;
   *out_used = total;' \
   '  *out = h;
@@ -484,6 +551,7 @@ plant fuzz-proxy-length-short src/proxy/proxy.c fuzz-replay 'not reparsed' \
 # handed to another loop are touched; one the accepting loop keeps is not.
 plant socket-handed-over-after-use src/server/server.c testServer \
   'ServerHandOff.TheLeastLoadedLoopTakesTheNextConnection' \
+  'assert: tests/unit/test_server.cpp: c.read_exactly(got, text.size()) == Got::DATA' \
   'static bool accept_one(GNIO_Listener * l, GCU_Socket * sock,
     const GCU_Socket_Address * peer) {' \
   'static void probe_done(GCU_Loop_Op * op, void * ud) {
@@ -508,6 +576,7 @@ static bool accept_one(GNIO_Listener * l, GCU_Socket * sock,
 # client is never told.
 plant cancelled-handoff-socket-left-open src/server/link.c testServer \
   'ServerHandOff.ACancelledHandOffClosesItsSocketAndReturnsItsCap' \
+  'assert: tests/unit/test_server.cpp: c2.read_to_end(got) == Got::RESET' \
   '    gnio_server_reset_socket(link->sock);
     gnio_server_link_gone(s, loop, link->table, &link->key, false);' \
   '    gnio_server_link_gone(s, loop, link->table, &link->key, false);'
@@ -516,18 +585,21 @@ plant cancelled-handoff-socket-left-open src/server/link.c testServer \
 # client is refused from then on.
 plant cancelled-handoff-cap-kept src/server/link.c testServer \
   'ServerHandOff.ACancelledHandOffClosesItsSocketAndReturnsItsCap' \
+  'assert: tests/unit/test_server.cpp: c.read_exactly(got, text.size()) == Got::DATA' \
   '    gnio_server_link_gone(s, loop, link->table, &link->key, false);' \
   '    gnio_server_link_gone(s, loop, NULL, &link->key, false);'
 
 # The total cap lets one more in than it says.
 plant total-cap-unenforced src/server/server.c testServer \
   'ServerCaps.TheTotalCapRefusesAndTheListenerGoesOn' \
+  'assert: tests/unit/test_server.cpp: refused(c2, a) == Got::RESET' \
   '  } else if (s->stats.connections >= s->limits.max_connections) {' \
   '  } else if (s->stats.connections > s->limits.max_connections) {'
 
 # A refused connection stops the listener: it is never armed again.
 plant listener-stops-on-cap src/server/server.c testServer \
   'ServerCaps.TheTotalCapRefusesAndTheListenerGoesOn' \
+  'assert: tests/unit/test_server.cpp: c.read_exactly(got, text.size()) == Got::DATA' \
   '    accept_one(l, r->accepted, &r->peer);
     arm_accept(l);' \
   '    if (!accept_one(l, r->accepted, &r->peer)) {
@@ -538,6 +610,7 @@ plant listener-stops-on-cap src/server/server.c testServer \
 # Out of descriptors, the listener accepts again at once: a spin.
 plant emfile-spins src/server/server.c testServer \
   'ServerBackoff.AnAcceptOutOfDescriptorsPausesDoublesToASecondAndResets' \
+  'assert: tests/unit/test_server.cpp: Value of: nine' \
   '  case GNIO_ACCEPT_BACKOFF:
     backoff(l, e, r->status == GCU_LOOP_ERR_OOM);' \
   '  case GNIO_ACCEPT_BACKOFF:
@@ -547,6 +620,7 @@ plant emfile-spins src/server/server.c testServer \
 # client is connected and answered by nothing while memory stays short.
 plant accept-oom-left-in-backlog src/server/server.c testServer \
   'ServerBackoff.AConnectionWaitingOnMemoryIsResetNotLeftSilent' \
+  'assert: tests/unit/test_server.cpp: g == Got::RESET' \
   '  if (r->status == GCU_LOOP_ERR_OOM) {
     shed_backlog(l);
   }' \
@@ -557,6 +631,7 @@ plant accept-oom-left-in-backlog src/server/server.c testServer \
 # if the loop were going away: it never accepts again.
 plant pause-timer-oom-closes-listener src/server/server.c testServer \
   'ServerBackoff.APauseWhoseTimerCannotStartKeepsTheListener' \
+  'assert: tests/unit/test_server.cpp: starve::listener_failed.load() == 0' \
   '  if (r == GCU_LOOP_ERR_OOM && shed) {' \
   '  if (r == GCU_LOOP_ERR_OOM && shed && false) {'
 
@@ -565,6 +640,7 @@ plant pause-timer-oom-closes-listener src/server/server.c testServer \
 # and spins.
 plant emfile-timer-oom-spins src/server/server.c testServer \
   'ServerBackoff.ADescriptorShortageWhosePauseCannotBeTimedFailsTheListener' \
+  'assert: tests/unit/test_server.cpp: Value of: failed' \
   '    backoff(l, e, r->status == GCU_LOOP_ERR_OOM);' \
   '    backoff(l, e, true);'
 
@@ -572,6 +648,7 @@ plant emfile-timer-oom-spins src/server/server.c testServer \
 # connects on the event is taken into a backlog nobody will accept.
 plant listener-failed-before-close src/server/server.c testServer \
   'ServerBackoff.AnAcceptThatCannotStartOnABadSocketFailsTheListener' \
+  'assert: tests/unit/test_server.cpp: during.load() == 0' \
   '  listener_close(l);
   if (report) {
     event(l->server, GNIO_SERVER_EVENT_LISTENER_FAILED, l, os_error, 0);
@@ -584,6 +661,7 @@ plant listener-failed-before-close src/server/server.c testServer \
 # One shed takes a single connection: a backlog is reset one per pause.
 plant shed-takes-one src/server/server.c testServer \
   'ServerBackoff.AShedTakesSixtyFourAtOnceAndResetsEachCounted' \
+  'assert: tests/unit/test_server.cpp: Value of: all' \
   '#define SHED_MAX 64' \
   '#define SHED_MAX 1'
 
@@ -591,6 +669,7 @@ plant shed-takes-one src/server/server.c testServer \
 # if it had been served.
 plant shed-closes-without-reset src/server/server.c testServer \
   'ServerBackoff.AShedTakesSixtyFourAtOnceAndResetsEachCounted' \
+  'assert: tests/unit/test_server.cpp: reset == N' \
   '  int c = (int)handle;
   (void)setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);' \
   '  int c = (int)handle;
@@ -600,6 +679,7 @@ plant shed-closes-without-reset src/server/server.c testServer \
 # the reset before an operator sees the count.
 plant shed-counted-after-reset src/server/server.c testServer \
   'ServerBackoff.AShedTakesSixtyFourAtOnceAndResetsEachCounted' \
+  'assert: tests/unit/test_server.cpp: shedseen::counted_late.load() == 0u' \
   '    shed_one(s);
     s->shed_close(s, (intptr_t)c);
     errno = saved;' \
@@ -610,6 +690,7 @@ plant shed-counted-after-reset src/server/server.c testServer \
 # A shed descriptor is open to a child's exec while it is held.
 plant shed-inheritable src/server/server.c testServer \
   'ServerBackoff.AShedTakesSixtyFourAtOnceAndResetsEachCounted' \
+  'assert: tests/unit/test_server.cpp: shedseen::inheritable.load() == 0u' \
   '    int c = accept4(ls, NULL, NULL, SOCK_CLOEXEC);' \
   '    int c = accept4(ls, NULL, NULL, 0);'
 
@@ -617,6 +698,7 @@ plant shed-inheritable src/server/server.c testServer \
 # on: the FIN can overtake the last part of a large answer.
 plant socket-fin-ahead-of-write src/server/link.c testServer \
   'ServerStagedClose.TheFinFollowsALargeWriteStillInFlight' \
+  'assert: tests/unit/test_server.cpp: c.read_exactly(got, size, 20000) == Got::DATA' \
   '  return gcu_loop_op_is_pending(&link->write_op) ? link->tx_len : 0;' \
   '  (void)link;
   return 0;'
@@ -625,6 +707,7 @@ plant socket-fin-ahead-of-write src/server/link.c testServer \
 # time bound runs from the FIN while the client has not read its answer.
 plant socket-unacked-unreported src/server/link.c testServer \
   'ServerStagedClose.TheTimeBoundWaitsForThePeersAcknowledgment' \
+  'assert: tests/unit/test_server.cpp: Expected: (lasted.count()) >= (2000)' \
   '  return (size_t)n;
 }
 #endif' \
@@ -637,6 +720,7 @@ plant socket-unacked-unreported src/server/link.c testServer \
 # sources that close to a listed prefix get through; the rest stay refused.
 plant proxy-from-unlisted-source src/server/server.c testServer \
   'ServerProxy.ASourceOneBitOutsideItsPrefixIsRefused' \
+  'assert: tests/unit/test_server.cpp: refused(c, a, "PROXY TCP4 192.0.2.1 198.51.100.2 5000 80\r\nhi") == Got::RESET' \
   '  unsigned rest = bits % 8;
   if (rest == 0) {' \
   '  unsigned rest = bits % 8;
@@ -647,12 +731,14 @@ plant proxy-from-unlisted-source src/server/server.c testServer \
 # sending more than 256 such connections is refused.
 plant proxy-unnamed-client-per-address src/server/link.c testServer \
   'ServerProxy.HeadersNamingNoClientAreCountedAgainstTheProxy' \
+  'assert: tests/unit/test_server.cpp: cs.back()->read_exactly(got, 1) == Got::DATA' \
   '  bool by_proxy = hdr.local;' \
   '  bool by_proxy = false;'
 
 # Bytes that are not a header are taken for a client that sent none.
 plant proxy-sniffed src/server/link.c testServer \
   'ServerProxy.ANoHeaderConnectionIsRefusedNotGuessed' \
+  'assert: tests/unit/test_server.cpp: c.read_to_end(got) == Got::RESET' \
   '  GNIO_Result r = gnio_proxy_parse(link->rx, link->rx_len, &hdr, &used);
   if (r != GNIO_OK) {' \
   '  GNIO_Result r = gnio_proxy_parse(link->rx, link->rx_len, &hdr, &used);
@@ -665,6 +751,7 @@ plant proxy-sniffed src/server/link.c testServer \
 # A closed link leaves its timer running, and is kept until it fires.
 plant timer-leaked-per-connection src/server/link.c testServer \
   'ServerTimers.AnEndedConnectionLeavesNoTimer' \
+  'assert: tests/unit/test_server.cpp: Value of: eventually([&] { return stats_of(f.s).connections == 0; }, 3000ms)' \
   '  if (gcu_loop_op_is_pending(&link->timer_op)) {
     (void)gcu_loop_timer_cancel(gcu, &link->timer_op);
   }
@@ -675,6 +762,7 @@ plant timer-leaked-per-connection src/server/link.c testServer \
 # connection.
 plant stop-waits-on-connection src/server/server.c testServer \
   'ServerStop.TheDrainTimeEndsEveryConnection' \
+  'assert: tests/unit/test_server.cpp: Value of: f.wait_ended(0, 3000ms)' \
   '  if (op->result.status == GCU_LOOP_OK) {
     end_links(loop);
   }' \
@@ -684,6 +772,7 @@ plant stop-waits-on-connection src/server/server.c testServer \
 # never finishes.
 plant drain-timer-failure-unbounded src/server/server.c testServer \
   'ServerStop.StopFinishesWhenItsDrainTimerCannotStart' \
+  'assert: tests/unit/test_server.cpp: Value of: f.wait_ended(0, 3000ms)' \
   '      // Without the timer nothing would end what is still open, and a stop
       // must finish: end it now, as the drain time'"'"'s end would.
       end_links(loop);' \
@@ -693,6 +782,7 @@ plant drain-timer-failure-unbounded src/server/server.c testServer \
 # which the caller still owns.
 plant adopt-closes-callers-socket src/server/server.c testServer \
   'ServerAdopt.ARefusalLeavesTheSocketOpenAndTheCallers' \
+  'assert: tests/unit/test_server.cpp: Value of: still_open(fd)' \
   '    (void)gcu_socket_close(sock); // the copy
     return r;' \
   '    (void)gcu_socket_close(sock); // the copy
@@ -704,6 +794,7 @@ plant adopt-closes-callers-socket src/server/server.c testServer \
 # Variables a parent left set are taken as this process's.
 plant inherited-pid-unchecked src/inherit/inherit.c testInherit \
   'Inherited.MeantForAnotherProcessIsNone' \
+  'assert: tests/unit/test_inherit.cpp: in_child([]() -> int { if (!place_descriptors()) { return 1; } ghotiio_cutil_0_gcu_env_set("LISTEN_PID", std::to_string(static_cast<long>(getppid())).c_str()); ghotiio_cutil_0_gcu_env_set("LISTEN_FDS", "2"); ghotiio_net_0_GNIO_InheritedSockets s; if (ghotiio_net_0_gnio_inherited_from_environment(nullptr, true, &s) != GNIO_OK) { return 2; } if (s.count != 0 || cloexec(3)) { return 3; } if (!environment_clear()) { return 4; } return 0; }) == 0' \
   '  if (pid != (uint64_t)getpid()) {' \
   '  if (pid == 0) {'
 
@@ -711,6 +802,7 @@ plant inherited-pid-unchecked src/inherit/inherit.c testInherit \
 # process, malformed, are reported as this process's broken environment.
 plant inherited-read-before-pid src/inherit/inherit.c testInherit \
   'Inherited.MeantForAnotherProcessIsNoneEvenWhenMalformed' \
+  'assert: tests/unit/test_inherit.cpp: in_child([]() -> int { if (!place_descriptors()) { return 1; } ghotiio_cutil_0_gcu_env_set("LISTEN_PID", std::to_string(static_cast<long>(getppid())).c_str()); ghotiio_cutil_0_gcu_env_set("LISTEN_FDS", "2x"); ghotiio_cutil_0_gcu_env_set("LISTEN_FDNAMES", "one"); ghotiio_cutil_0_gcu_env_set("LISTEN_PIDFDID", "not a number"); ghotiio_net_0_GNIO_InheritedSockets s; if (ghotiio_net_0_gnio_inherited_from_environment(nullptr, true, &s) != GNIO_OK) { return 2; } return s.count == 0 && !cloexec(3) && environment_clear() ? 0 : 3; }) == 0' \
   '  } else if (pid_text && fds_text) {
     r = for_this_process(pid_text, pidfd_text, &mine);' \
   '  } else if (pid_text && fds_text
@@ -723,6 +815,7 @@ plant inherited-read-before-pid src/inherit/inherit.c testInherit \
 # check passes on the process ID alone.
 plant inherited-pidfd-error-passes src/inherit/inherit.c testInherit \
   'Inherited.APidfdThatCannotBeMadeIsAnError' \
+  'assert: tests/unit/test_inherit.cpp: in_child([]() -> int { if (!place_descriptors()) { return 1; } uint64_t own = 0; if (!have_pidfd(&own)) { return 2; } ghotiio_cutil_0_gcu_env_set("LISTEN_PID", own_pid().c_str()); ghotiio_cutil_0_gcu_env_set("LISTEN_PIDFDID", std::to_string(own).c_str()); ghotiio_cutil_0_gcu_env_set("LISTEN_FDS", "2"); struct rlimit rl; rl.rlim_cur = 32; rl.rlim_max = 32; if (setrlimit(RLIMIT_NOFILE, &rl) != 0) { return 3; } while (dup(0) >= 0) { } ghotiio_net_0_GNIO_InheritedSockets s; ghotiio_net_0_GNIO_Result r = ghotiio_net_0_gnio_inherited_from_environment(nullptr, true, &s); if (r != GNIO_ERR_IO || s.count != 0) { return 4; } return !cloexec(3) ? 0 : 5; }) == 0' \
   '    return errno == ENOSYS || errno == EINVAL ? PIDFD_UNSUPPORTED
                                               : PIDFD_ERROR;' \
   '    return PIDFD_UNSUPPORTED;'
@@ -730,6 +823,7 @@ plant inherited-pidfd-error-passes src/inherit/inherit.c testInherit \
 # The count is not bounded by the descriptors the process may hold.
 plant inherited-count-unbounded src/inherit/inherit.c testInherit \
   'Inherited.ACountPastTheDescriptorLimitIsRefused' \
+  'assert: tests/unit/test_inherit.cpp: in_child([]() -> int { if (!place_descriptors()) { return 1; } struct rlimit rl; rl.rlim_cur = 64; rl.rlim_max = 64; if (setrlimit(RLIMIT_NOFILE, &rl) != 0) { return 2; } ghotiio_cutil_0_gcu_env_set("LISTEN_PID", own_pid().c_str()); ghotiio_cutil_0_gcu_env_set("LISTEN_FDS", "62"); ghotiio_net_0_GNIO_InheritedSockets s; if (ghotiio_net_0_gnio_inherited_from_environment(nullptr, true, &s) != GNIO_ERR_FORMAT || s.count != 0) { return 3; } ghotiio_cutil_0_gcu_env_set("LISTEN_PID", own_pid().c_str()); ghotiio_cutil_0_gcu_env_set("LISTEN_FDS", "61"); if (ghotiio_net_0_gnio_inherited_from_environment(nullptr, true, &s) != GNIO_ERR_IO || s.count != 0) { return 4; } return 0; }) == 0' \
   '        || count > bound - FDS_START) {' \
   '        || bound == 0) {'
 
@@ -737,6 +831,7 @@ plant inherited-count-unbounded src/inherit/inherit.c testInherit \
 # not open leaves the earlier ones changed.
 plant inherited-changed-before-checked src/inherit/inherit.c testInherit \
   'Inherited.ADescriptorNotOpenChangesNone' \
+  'assert: tests/unit/test_inherit.cpp: in_child([]() -> int { if (!place_descriptors()) { return 1; } close(5); ghotiio_cutil_0_gcu_env_set("LISTEN_PID", own_pid().c_str()); ghotiio_cutil_0_gcu_env_set("LISTEN_FDS", "3"); ghotiio_net_0_GNIO_InheritedSockets s; if (ghotiio_net_0_gnio_inherited_from_environment(nullptr, true, &s) != GNIO_ERR_IO || s.count != 0) { return 2; } return !cloexec(3) && !cloexec(4) ? 0 : 3; }) == 0' \
   '  for (uint64_t i = 0; i < count; i++) {
     if (fcntl((int)(FDS_START + i), F_GETFD) < 0) {
       return GNIO_ERR_IO; // not open
@@ -751,6 +846,7 @@ plant inherited-changed-before-checked src/inherit/inherit.c testInherit \
 # The descriptors are left inheritable, and pass on to every child.
 plant inherited-left-inheritable src/inherit/inherit.c testInherit \
   'Inherited.DescriptorsAreFoundNamedAndCloseOnExec' \
+  'assert: tests/unit/test_inherit.cpp: in_child([]() -> int { if (!place_descriptors()) { return 1; } ghotiio_cutil_0_gcu_env_set("LISTEN_PID", own_pid().c_str()); ghotiio_cutil_0_gcu_env_set("LISTEN_FDS", "2"); ghotiio_cutil_0_gcu_env_set("LISTEN_FDNAMES", "web:admin"); uint64_t inode = 0; if (have_pidfd(&inode)) { ghotiio_cutil_0_gcu_env_set("LISTEN_PIDFDID", std::to_string(inode).c_str()); } ghotiio_net_0_GNIO_InheritedSockets s; if (ghotiio_net_0_gnio_inherited_from_environment(nullptr, true, &s) != GNIO_OK) { return 2; } if (s.count != 2 || s.sockets[0].native != 3 || s.sockets[1].native != 4) { return 3; } if (std::strcmp(s.sockets[0].name, "web") != 0 || std::strcmp(s.sockets[1].name, "admin") != 0) { return 4; } if (!cloexec(3) || !cloexec(4)) { return 5; } if (!environment_clear()) { return 6; } ghotiio_net_0_gnio_inherited_free(&s); return 0; }) == 0' \
   '    if (before[set] < 0
         || fcntl(fd, F_SETFD, before[set] | FD_CLOEXEC) != 0) {' \
   '    if (before[set] < 0) {'
@@ -760,12 +856,14 @@ plant inherited-left-inheritable src/inherit/inherit.c testInherit \
 # A version 1 line's protocol name is checked only once its CRLF arrives.
 plant proxy-v1-protocol-at-crlf src/proxy/proxy.c testProxy \
   'ProxyV1.ALineIsRefusedAtTheFirstByteNoLineCouldHave' \
+  'assert: tests/unit/test_proxy.cpp: parse(text(line)).r == GNIO_ERR_FORMAT' \
   '    if (!proto_viable(d + start, i - start + 1)) {' \
   '    if (!proto_viable(d + start, i - start + 1) && i - start + 1 > 7) {'
 
 # A version 1 line's addresses and ports are checked only once whole.
 plant proxy-v1-fields-at-their-end src/proxy/proxy.c testProxy \
   'ProxyV1.ALineIsRefusedAtTheFirstByteNoLineCouldHave' \
+  'assert: tests/unit/test_proxy.cpp: parse(text(line)).r == GNIO_ERR_FORMAT' \
   '      if (!ok) {
         return GNIO_ERR_FORMAT;
       }' \
@@ -774,6 +872,7 @@ plant proxy-v1-fields-at-their-end src/proxy/proxy.c testProxy \
 # A checksum after a LOCAL or UNSPEC-transport header's block goes unread.
 plant proxy-checksum-only-with-addresses src/proxy/proxy.c testProxy \
   'ProxyV2.ChecksTheChecksumWhenNoAddressesAreTaken' \
+  'assert: tests/unit/test_proxy.cpp: parse(bad).r == GNIO_ERR_CORRUPT' \
   '    if (tlvs(d, 16 + block, total) == GNIO_ERR_CORRUPT) {' \
   '    if (total == 0) {'
 
@@ -781,6 +880,7 @@ plant proxy-checksum-only-with-addresses src/proxy/proxy.c testProxy \
 # family byte changed to UNSPEC hides the checksum that would refuse it.
 plant proxy-unspec-family-discards src/proxy/proxy.c testProxy \
   'ProxyV2.AChangedCommandFamilyOrLengthBitIsNeverTaken' \
+  'assert: tests/unit/test_proxy.cpp: Value of: q.r != GNIO_OK || q.used == 0' \
   '  if (listed || (proxy && family == PP2_FAM_UNSPEC)) {' \
   '  if (listed) {'
 
@@ -788,6 +888,7 @@ plant proxy-unspec-family-discards src/proxy/proxy.c testProxy \
 # real sender wrote are refused.
 plant fuzz-proxy-checksum-little-endian src/proxy/proxy.c fuzz-replay \
   'refused when valid' \
+  'assert: fuzz_net_proxy: invariant: refused when valid' \
   '    uint32_t got = ((uint32_t)d[crc_at] << 24) | ((uint32_t)d[crc_at + 1] << 16)
         | ((uint32_t)d[crc_at + 2] << 8) | (uint32_t)d[crc_at + 3];' \
   '    uint32_t got = ((uint32_t)d[crc_at + 3] << 24) | ((uint32_t)d[crc_at + 2] << 16)
@@ -797,6 +898,7 @@ plant fuzz-proxy-checksum-little-endian src/proxy/proxy.c fuzz-replay \
 # invariant that only judges what it takes.
 plant fuzz-proxy-refuses-everything src/proxy/proxy.c fuzz-replay \
   'refused when valid' \
+  'assert: fuzz_net_proxy: invariant: refused when valid' \
   '  if (r == NEED_MORE) {
     *out_used = 0;
     return GNIO_OK;
@@ -812,6 +914,7 @@ plant fuzz-proxy-refuses-everything src/proxy/proxy.c fuzz-replay \
 # once, which spins while the descriptors stay used up.
 plant accept-backoff-no-pause src/server/server.c testServer \
   'ServerBackoff.AnAcceptOutOfDescriptorsPausesDoublesToASecondAndResets' \
+  'assert: tests/unit/test_server.cpp: Expected: (gap.count() + 1) >= (static_cast<long long>(want[i]))' \
   '      s->timer_start(l->loop->gcu, &l->backoff_op, l->backoff_ms);' \
   '      s->timer_start(l->loop->gcu, &l->backoff_op, 0);'
 
@@ -819,6 +922,7 @@ plant accept-backoff-no-pause src/server/server.c testServer \
 # later one starts at the longest pause.
 plant accept-backoff-never-resets src/server/server.c testServer \
   'ServerBackoff.AnAcceptOutOfDescriptorsPausesDoublesToASecondAndResets' \
+  'assert: tests/unit/test_server.cpp: f.events[before].delay_ms == 10u' \
   '    l->backoff_ms = 0;
     accept_one(' \
   '    accept_one('
@@ -827,12 +931,14 @@ plant accept-backoff-never-resets src/server/server.c testServer \
 # paused for minutes after the descriptors come back.
 plant accept-backoff-no-ceiling src/server/server.c testServer \
   'ServerBackoff.AnAcceptOutOfDescriptorsPausesDoublesToASecondAndResets' \
+  'assert: tests/unit/test_server.cpp: f.events[i].delay_ms == want[i]' \
   ': l->backoff_ms >= BACKOFF_MAX_MS / 2 ? BACKOFF_MAX_MS' \
   ': false ? BACKOFF_MAX_MS'
 
 # An accept that cannot start is not counted as a failed accept.
 plant accept-start-failure-uncounted src/server/server.c testServer \
   'ServerBackoff.AnAcceptThatCannotStartIsCountedAndPausedOn' \
+  'assert: tests/unit/test_server.cpp: st.accept_errors == 2u' \
   '  int e = r == GCU_LOOP_ERR_OS ? gcu_error_last() : 0;
   lock(s);
   COUNT_FIELD(s, accept_errors);
@@ -842,12 +948,14 @@ plant accept-start-failure-uncounted src/server/server.c testServer \
 # The drain time is not waited: a stop ends every connection at once.
 plant drain-time-ignored src/server/server.c testServer \
   'ServerStop.ADrainStillServesAndEndsAtItsTime' \
+  'assert: tests/unit/test_server.cpp: Value of: c.send_text(text)' \
   '            gcu_clock_ms_until((int64_t)(until > INT64_MAX ? INT64_MAX : until)))' \
   '            ((void)until, 0))'
 
 # A hand-off reaching its loop after the stop is taken and served.
 plant handoff-after-stop-taken src/server/link.c testServer \
   'ServerHandOff.AHandOffArrivingAfterTheStopIsRefused' \
+  'assert: tests/unit/test_server.cpp: Value of: eventually([&] { return stats_of(f.s).connections == 1; })' \
   '  bool stopping = link->loop->stopping;
   if (!stopping) {' \
   '  bool stopping = false;
@@ -857,6 +965,7 @@ plant handoff-after-stop-taken src/server/link.c testServer \
 # closed: the listener retries it for ever.
 plant fatal-accept-error-backs-off src/server/server.c testServer \
   'ServerAcceptErrors.EachErrorIsClassifiedAsListed' \
+  'assert: tests/unit/test_server.cpp: ghotiio_net_0_gnio_accept_classify_posix(r.e) == r.want' \
   '  case EFAULT:
     return GNIO_ACCEPT_FATAL;' \
   '  case EFAULT:
@@ -866,6 +975,7 @@ plant fatal-accept-error-backs-off src/server/server.c testServer \
 # spin for any error that repeats.
 plant unknown-accept-error-retried src/server/server.c testServer \
   'ServerAcceptErrors.EachErrorIsClassifiedAsListed' \
+  'assert: tests/unit/test_server.cpp: ghotiio_net_0_gnio_accept_classify_posix(r.e) == r.want' \
   '  default:
     return GNIO_ACCEPT_BACKOFF;
   }
@@ -879,12 +989,14 @@ plant unknown-accept-error-retried src/server/server.c testServer \
 # buffer stays at its size and the header is refused.
 plant proxy-v2-buffer-not-grown src/server/link.c testServer \
   'ServerProxy.AVersion2HeaderLongerThanTheBufferIsTaken' \
+  'assert: tests/unit/test_server.cpp: c.read_exactly(got, 2) == Got::DATA' \
   '        need = 16 + (((size_t)link->rx[14] << 8) | link->rx[15]);' \
   '        need = link->rx_cap;'
 
 # An adopted socket is taken as a stream socket whether it listens or not.
 plant adopt-takes-a-non-listener src/server/server.c testServer \
   'ServerAdopt.ANonListenerOrABadConfigurationIsRefusedAndLeftOpen' \
+  'assert: tests/unit/test_server.cpp: ghotiio_net_0_gnio_server_adopt_listener(f.s, static_cast<ghotiio_cutil_0_GCU_Socket_Native>(idle), ghotiio_cutil_0_GCU_SOCKET_IPV4, &lc, nullptr) == GNIO_ERR_INVALID' \
   '      gcu_socket_adopt(&sock, copy, GCU_SOCKET_ADOPT_LISTENER, s->alloc));' \
   '      gcu_socket_adopt(&sock, copy, GCU_SOCKET_ADOPT_STREAM, s->alloc));'
 
@@ -892,6 +1004,7 @@ plant adopt-takes-a-non-listener src/server/server.c testServer \
 # memory the open ones need to finish.
 plant pressure-not-refused src/server/server.c testServer \
   'ServerLimits.APressedBudgetRefusesNewConnectionsAndServesOpenOnes' \
+  'assert: tests/unit/test_server.cpp: refused(c2, a, "x") == Got::RESET' \
   '  } else if (gnio_budget_pressed(s->budget)) {' \
   '  } else if (false) {'
 
@@ -899,12 +1012,14 @@ plant pressure-not-refused src/server/server.c testServer \
 # less than a byte reads as pressed.
 plant pressure-share-truncated src/memory/budget.c testBudget \
   'Budget.PressureIsReachedAtTheShareRoundedUp' \
+  'assert: tests/unit/test_budget.cpp: Value of: ghotiio_net_0_gnio_budget_pressed(b.b)' \
   '(rest * permille + 999) / 1000' \
   '(rest * permille) / 1000'
 
 # The share is computed as one product, which wraps for a large limit.
 plant pressure-product-overflows src/memory/budget.c testBudget \
   'Budget.PressureIsComputedWithoutOverflow' \
+  'assert: tests/unit/test_budget.cpp: Value of: ghotiio_net_0_gnio_budget_pressed(b.b)' \
   '  return thousands * permille + (rest * permille + 999) / 1000;' \
   '  (void)thousands;
   (void)rest;
@@ -913,18 +1028,21 @@ plant pressure-product-overflows src/memory/budget.c testBudget \
 # The budget takes any share, 0 (always pressed) and past 1000 (never).
 plant pressure-range-unchecked src/memory/budget.c testBudget \
   'Budget.PressureOutsideOneToAThousandIsRefused' \
+  'assert: tests/unit/test_budget.cpp: ghotiio_net_0_gnio_budget_set_pressure(b.b, 0) == GNIO_ERR_INVALID' \
   '  if (!budget || permille == 0 || permille > 1000) {' \
   '  if (!budget) {'
 
 # The server takes any share in its limits.
 plant pressure-limit-unvalidated src/server/server.c testServer \
   'ServerLimits.APressureShareOverAThousandIsRefused' \
+  'assert: tests/unit/test_server.cpp: ghotiio_net_0_gnio_server_create(&cfg, &s) == GNIO_ERR_INVALID' \
   '      && l->budget_pressure_permille <= 1000;' \
   ';'
 
 # A zero share is refused rather than selecting the default.
 plant pressure-zero-not-default src/server/server.c testServer \
   'ServerLimits.AZeroPressureShareSelectsTheDefault' \
+  'assert: tests/unit/test_server.cpp: ghotiio_net_0_gnio_server_create(&sc, &s) == GNIO_OK' \
   '      && l->budget_pressure_permille <= 1000;' \
   '      && l->budget_pressure_permille >= 1
       && l->budget_pressure_permille <= 1000;'
@@ -934,6 +1052,7 @@ plant pressure-zero-not-default src/server/server.c testServer \
 # again.
 plant destroy-frees-before-refusing src/server/server.c testServer \
   'ServerTls.ADestroyRefusedForItsBudgetLeavesTheServerWhole' \
+  'assert: tests/unit/test_server.cpp: ghotiio_net_0_gnio_server_destroy(s, &out) == GNIO_ERR_REFUSED' \
   '  // once nothing is, any memory the budget still holds is someone else'"'"'s.
   if (outstanding == 0 && foreign_bytes(s) > 0) {' \
   '  // once nothing is, any memory the budget still holds is someone else'"'"'s.
@@ -942,6 +1061,7 @@ plant destroy-frees-before-refusing src/server/server.c testServer \
 # The configured share never reaches the budget at creation.
 plant pressure-not-set-at-create src/server/server.c testServer \
   'ServerLimits.ThePressureShareIsTheBudgets' \
+  'assert: tests/unit/test_server.cpp: ghotiio_net_0_gnio_budget_pressure(ghotiio_net_0_gnio_server_budget(f.s)) == 640u' \
   '  (void)gnio_budget_set_pressure(s->budget,
       pressure_of(&config->limits)); // validated above' \
   ''
@@ -949,6 +1069,7 @@ plant pressure-not-set-at-create src/server/server.c testServer \
 # A changed share never reaches the budget.
 plant pressure-not-changed-by-set-limits src/server/server.c testServer \
   'ServerLimits.ThePressureShareIsTheBudgets' \
+  'assert: tests/unit/test_server.cpp: ghotiio_net_0_gnio_budget_pressure(ghotiio_net_0_gnio_server_budget(f.s)) == 320u' \
   '  (void)gnio_budget_set_pressure(s->budget,
       pressure_of(limits)); // validated above' \
   ''
@@ -956,12 +1077,14 @@ plant pressure-not-changed-by-set-limits src/server/server.c testServer \
 # The cutil loop handed back is the first loop's, whichever was asked for.
 plant loop-cutil-wrong-loop src/server/server.c testServer \
   'ServerLoops.TheCutilLoopOfARunThreadsLoopRunsWorkOnItsThread' \
+  'assert: tests/unit/test_server.cpp: Expected: (p[0]->cutil_at_open) != (p[1]->cutil_at_open)' \
   '  return loop ? loop->gcu : NULL;' \
   '  return loop ? loop->server->loops->gcu : NULL;'
 
 # The outstanding count leaves out what is not a connection.
 plant outstanding-counts-connections-only src/server/server.c testServer \
   'ServerDestroy.OutstandingIsTheCountDestroyRefusesWith' \
+  'assert: tests/unit/test_server.cpp: Failed: nothing outstanding; destroy would free the server' \
   '  size_t outstanding = outstanding_locked(s);
   unlock(s);
   if (outstanding == 0 && foreign_bytes(s) > 0) {' \
@@ -974,24 +1097,28 @@ plant outstanding-counts-connections-only src/server/server.c testServer \
 # An upgrade carries on with bytes that came after the command.
 plant upgrade-carries-plaintext src/conn/conn.c testTls_upgrade \
   'TlsUpgrade.PlaintextAfterTheCommandIsRefusedAndTheConnectionEnds' \
+  'assert: tests/unit/test_tls_upgrade.cpp: u.t.upgrade_result == GNIO_ERR_REFUSED' \
   '    if (start->trailing > 0 || c->held > 0) {' \
   '    if (c->held > 0) {'
 
 # ...or with bytes held while the protocol had paused reading.
 plant upgrade-ignores-held src/conn/conn.c testTls_upgrade \
   'TlsUpgrade.HeldBytesRefuseTheUpgrade' \
+  'assert: tests/unit/test_tls_upgrade.cpp: ghotiio_net_0_gnio_conn_start_tls(n.conn, e.ep, &st) == GNIO_ERR_REFUSED' \
   '    if (start->trailing > 0 || c->held > 0) {' \
   '    if (start->trailing > 0) {'
 
 # A second start of TLS on a connection already in it is taken.
 plant upgrade-twice src/conn/conn.c testTls_upgrade \
   'TlsUpgrade.SecondUpgradeIsRefused' \
+  'assert: tests/unit/test_tls_upgrade.cpp: ghotiio_net_0_gnio_conn_start_tls(u.n.conn, u.e.ep, &st) == GNIO_ERR_INVALID' \
   '  if (!c || !endpoint || c->ended || c->tls_on || start->host' \
   '  if (!c || !endpoint || c->ended || start->host'
 
 # Plaintext is taken before the handshake has completed.
 plant write-before-handshake src/conn/conn.c testTls_wrap \
   'TlsWrap.WriteBeforeTheHandshakeIsRefused' \
+  'assert: tests/unit/test_tls_wrap.cpp: ghotiio_net_0_gnio_conn_write(s.n.conn, u8("early"), 5) == GNIO_ERR_REFUSED' \
   '  if (c->tls && !c->tls_ready) {
     return GNIO_ERR_REFUSED;
   }
@@ -1002,6 +1129,7 @@ plant write-before-handshake src/conn/conn.c testTls_wrap \
 # losing the protocol's bytes while it is paused.
 plant partial-feed-dropped src/conn/conn.c testTls_wrap \
   'TlsWrap.CiphertextTlsCannotTakeWaitsForThePausedProtocol' \
+  'assert: tests/unit/test_tls_wrap.cpp: r.data.size() == sent.size()' \
   '      memmove(c->hold, c->hold + k, c->cin - k);
       c->cin -= k;
     }
@@ -1024,6 +1152,7 @@ plant partial-feed-dropped src/conn/conn.c testTls_wrap \
 # connection, so writes made while the peer is slow pass the bound.
 plant admission-ignores-queued-plaintext src/conn/conn.c testTls_wrap \
   'TlsWrap.SmallWritesFillTheBoundWithTheirBytes' \
+  'assert: tests/unit/test_tls_wrap.cpp: w == GNIO_ERR_LIMIT' \
   '  size_t buffered = c->out_len + tls_out(c);
   if (buffered > c->out_max || len > c->out_max - buffered) {' \
   '  size_t buffered = (c->tls ? 0 : c->out_len) + tls_out(c);
@@ -1033,6 +1162,7 @@ plant admission-ignores-queued-plaintext src/conn/conn.c testTls_wrap \
 # before the upgrade: a TLS byte lands inside the protocol's reply.
 plant tls-before-upgrade-reply src/conn/conn.c testTls_upgrade \
   'TlsUpgrade.TheReplyGoesOutWholeBeforeTheFirstTlsByte' \
+  'assert: tests/unit/test_tls_upgrade.cpp: u.n.received().substr(0, clear.size()) == clear' \
   '    bool from_tls = c->tls && c->raw_len == 0;' \
   '    bool from_tls = c->tls && (c->raw_len == 0 || tls_out(c) > 0);'
 
@@ -1040,6 +1170,7 @@ plant tls-before-upgrade-reply src/conn/conn.c testTls_upgrade \
 # stops reading once its own buffer is full.
 plant no-feed-while-suspended src/conn/conn.c testTls_suspension \
   'TlsSuspension.BytesKeepBeingFedWhileSuspended' \
+  'assert: tests/unit/test_tls_suspension.cpp: Expected: (s.g.read_bytes) > (queued)' \
   '  if (c->cin > 0 && !discarding) {' \
   '  if (c->cin > 0 && !discarding && !c->suspended) {'
 
@@ -1047,6 +1178,7 @@ plant no-feed-while-suspended src/conn/conn.c testTls_suspension \
 # state is charged to the budget.
 plant tls-state-uncharged src/tls/endpoint.c testTls_endpoint \
   'TlsEndpoint.TlsStateIsChargedToTheEndpointsAllocator' \
+  'assert: tests/unit/test_tls_endpoint.cpp: Expected: (started) > (base)' \
   '  GTLS_Result r = gtls_context_new(ep->alloc, &cfg, &t->tls);' \
   '  GTLS_Result r = gtls_context_new(NULL, &cfg, &t->tls);'
 
@@ -1054,6 +1186,7 @@ plant tls-state-uncharged src/tls/endpoint.c testTls_endpoint \
 # built at a later rotation reads whatever the caller's struct holds then.
 plant fetcher-not-copied src/tls/endpoint.c testTls_settings \
   'TlsSettings.TheFetcherIsCopiedForLaterContexts' \
+  'assert: tests/unit/test_tls_settings.cpp: ghotiio_net_0_gnio_tls_endpoint_rotate_ticket_key(e.ep, &k, 1700000000) == GNIO_OK' \
   '    ep->settings.fetcher = &ep->fetcher;' \
   '    (void)0;'
 
@@ -1064,6 +1197,7 @@ plant fetcher-not-copied src/tls/endpoint.c testTls_settings \
 # time.
 plant server-handshake-deadline-shortened src/server/server.c testServer \
   'ServerTls.TheHandshakeMustCompleteInTheServersTime' \
+  'assert: tests/unit/test_server.cpp: Expected: (took) >= (295)' \
   '  st.handshake_ms = s->timeouts.handshake_ms;' \
   '  st.handshake_ms = s->timeouts.handshake_ms / 100;'
 
@@ -1072,6 +1206,7 @@ plant server-handshake-deadline-shortened src/server/server.c testServer \
 # locally trusted responder is from an unknown signer.
 plant responders-not-passed src/tls/endpoint.c testTls_suspension \
   'TlsSuspension.ALocallyTrustedResponderDecidesTheCheck' \
+  'assert: tests/unit/test_tls_suspension.cpp: Value of: with.opened' \
   '  cfg->revocation_responders = s->responders ? s->responders->object : NULL;' \
   '  cfg->revocation_responders = NULL;
   cfg->revocation_responder_count = 0;'
@@ -1079,6 +1214,7 @@ plant responders-not-passed src/tls/endpoint.c testTls_suspension \
 # The keyring a rotation builds is freed without being wiped.
 plant rotation-keyring-unwiped src/tls/endpoint.c testTicket_rotation \
   'TicketRotation.TheKeyringBuiltIsWipedBeforeItIsFreed' \
+  'assert: tests/unit/test_ticket_rotation.cpp: wipe::rings_unwiped == 0u' \
   '  (void)gsec_wipe(next, next_size);' \
   '  (void)next_size;'
 
@@ -1086,12 +1222,16 @@ plant rotation-keyring-unwiped src/tls/endpoint.c testTicket_rotation \
 # protocol rather than ending it, and waits for the fetch.
 plant stop-skips-suspended src/conn/conn.c testServer \
   'ServerTls.AStopEndsASuspendedHandshakeAtOnce' \
+  'assert: tests/unit/test_server.cpp: Value of: f.wait_ended(0)' \
   '  return c && c->tls && !c->tls_ready && !c->ended;' \
   '  return c && c->tls && !c->tls_ready && !c->ended && !c->suspended;'
 
+# The handshake count is not given back on an end for one reason, on the two
+# paths the handshake-count-leak-on-* rows below do not cover; a function, so
+# that "$@" stays the make command.
 count_leak() {
   plant "count-leak-$(printf %s "$1" | tr 'A-Z_' 'a-z-')" src/conn/conn.c "$2" \
-    "$3" \
+    "$3" "assert: $4" \
     '  hs_release(c);
   c->ended = true;' \
     "  if (reason != GNIO_END_$1) {
@@ -1099,35 +1239,21 @@ count_leak() {
   }
   c->ended = true;"
 }
-count_leak IO testTls_handshake TlsHandshake.CountReturnsOnIoError
-count_leak RESET testTls_handshake TlsHandshake.CountReturnsOnReset
-count_leak CLOSED testTls_handshake TlsHandshake.CountReturnsOnPeerClose
-count_leak LOCAL testTls_handshake TlsHandshake.CountReturnsOnClose
-count_leak HANDSHAKE_DEADLINE testTls_handshake TlsHandshake.CountReturnsOnDeadline
-# A TLS failure gives the count back in tls_fail, before the alert is
-# flushed, as well as in the end that follows: both are planted away.
-plant count-leak-tls-failed src/conn/conn.c testTls_handshake \
-  'TlsHandshake.CountReturnsOnFailure' \
-  '  c->tls_failed = true;
-  hs_release(c);' \
-  '  c->tls_failed = true;' \
-  '  hs_release(c);
-  c->ended = true;' \
-  '  if (reason != GNIO_END_TLS_FAILED) {
-    hs_release(c);
-  }
-  c->ended = true;'
-count_leak OOM testTls_handshake TlsHandshake.CountReturnsOnOom
-count_leak STOPPED testServer ServerTls.AStopEndsAHandshakeAtOnce
+count_leak IO testTls_handshake TlsHandshake.CountReturnsOnIoError \
+  'tests/unit/test_tls_handshake.cpp: h.k.in_progress == 0u'
+count_leak STOPPED testServer ServerTls.AStopEndsAHandshakeAtOnce \
+  'tests/unit/test_server.cpp: Value of: eventually([&] { return stats_of(f.s).handshakes == 0; })'
 
 # The accessors pass tls's answers through: each planted to answer nothing.
 plant accessor-peer-chain-invalid src/conn/conn.c testTls_suspension \
   'TlsSuspension.AnAnsweredFetchCompletesTheHandshake' \
+  'assert: tests/unit/test_tls_suspension.cpp: ghotiio_net_0_gnio_conn_tls_peer_chain(s.n.conn, &chain) == GTLS_OK' \
   '  return c && c->tls ? gtls_conn_peer_chain(c->tls, out) : GTLS_ERR_INVALID;' \
   '  (void)out;
   return c && c->tls ? GTLS_ERR_INVALID : GTLS_ERR_INVALID;'
 plant accessor-revocation-empty src/conn/conn.c testTls_suspension \
   'TlsSuspension.AnAnsweredFetchCompletesTheHandshake' \
+  'assert: tests/unit/test_tls_suspension.cpp: Expected: (rep.count) >= (1u)' \
   '  return c && c->tls ? gtls_conn_revocation(c->tls, out) : GTLS_ERR_INVALID;' \
   '  if (out) {
     memset(out, 0, sizeof *out);
@@ -1135,12 +1261,14 @@ plant accessor-revocation-empty src/conn/conn.c testTls_suspension \
   return c && c->tls ? GTLS_OK : GTLS_ERR_INVALID;'
 plant accessor-alert-zero src/conn/conn.c testTls_suspension \
   'TlsSuspension.AnUnavailableFetchRefusesUnderHardMode' \
+  'assert: tests/unit/test_tls_suspension.cpp: alert == 46u' \
   '  return c && c->tls ? gtls_conn_alert(c->tls) : 0;' \
   '  return c && c->tls ? 0 : 0;'
 
 # The NIST preset changes a field it does not own.
 plant nist-touches-other-field src/tls/endpoint.c testTls_settings \
   'TlsSettings.NistPresetHasNoChaChaAndNoX25519' \
+  'assert: tests/unit/test_tls_settings.cpp: std::memcmp(&after, &first, sizeof first) == 0' \
   '  config->group_count = sizeof NIST_GROUPS / sizeof NIST_GROUPS[0];' \
   '  config->group_count = sizeof NIST_GROUPS / sizeof NIST_GROUPS[0];
   config->ticket_lifetime = 1;'
@@ -1148,6 +1276,7 @@ plant nist-touches-other-field src/tls/endpoint.c testTls_settings \
 # A ticket key at its not_after second is kept at a rotation.
 plant rotation-keeps-key-at-not-after src/tls/endpoint.c testTicket_rotation \
   'TicketRotation.TheBoundariesAreTheRotationsSecond' \
+  'assert: tests/unit/test_ticket_rotation.cpp: names(e) == (std::vector<char>{'\''C'\'', '\''B'\''})' \
   '    if (old->not_after <= now_unix) {' \
   '    if (old->not_after < now_unix) {'
 
@@ -1155,6 +1284,7 @@ plant rotation-keeps-key-at-not-after src/tls/endpoint.c testTicket_rotation \
 # before the rotation.
 plant rotation-cut-from-not-before src/tls/endpoint.c testTicket_rotation \
   'TicketRotation.TheBoundariesAreTheRotationsSecond' \
+  'assert: tests/unit/test_ticket_rotation.cpp: ring[1].not_after == B + 100 + L' \
   '  int64_t s = key->not_before > now_unix ? key->not_before : now_unix;' \
   '  int64_t s = key->not_before;'
 
@@ -1162,6 +1292,7 @@ plant rotation-cut-from-not-before src/tls/endpoint.c testTicket_rotation \
 # could be a truncation.
 plant staged-close-no-close-notify src/conn/conn.c testTls_wrap \
   'TlsWrap.StagedCloseOverTlsSendsCloseNotifyThenFin' \
+  'assert: tests/unit/test_tls_wrap.cpp: Value of: ghotiio_net_0_gnio_script_peer_saw_fin(s.n.script)' \
   '  if (c->shut_requested && c->out_len == 0 && !c->notify_sent) {' \
   '  if (c->shut_requested && c->out_len == 0 && !c->notify_sent
       && !c->lingering) {'
@@ -1170,6 +1301,7 @@ plant staged-close-no-close-notify src/conn/conn.c testTls_wrap \
 # handshake has completed (tls refuses it then, and the connection fails).
 plant shutdown-during-suspension-not-deferred src/conn/conn.c testTls_suspension \
   'TlsSuspension.AShutdownDuringTheSuspensionIsSentAfterTheHandshake' \
+  'assert: tests/unit/test_tls_suspension.cpp: Value of: ghotiio_net_0_gnio_script_peer_saw_fin(s.n.script)' \
   '  if (c->tls_failed || !c->tls_ready) {
     return false;
   }
@@ -1183,6 +1315,7 @@ plant shutdown-during-suspension-not-deferred src/conn/conn.c testTls_suspension
 # the output bound a record's framing.
 plant seal-each-write src/conn/conn.c testTls_wrap \
   'TlsWrap.SmallWritesFillTheBoundWithTheirBytes' \
+  'assert: tests/unit/test_tls_wrap.cpp: Expected: (sent.size()) >= (950u)' \
   '  if (c->out_len > 0 && !c->notify_sent && tls_out(c) == 0) {' \
   '  if (c->out_len > 0 && !c->notify_sent) {'
 
@@ -1190,6 +1323,7 @@ plant seal-each-write src/conn/conn.c testTls_wrap \
 # for now.
 plant write-before-handshake-invalid src/conn/conn.c testTls_wrap \
   'TlsWrap.WriteBeforeTheHandshakeIsRefused' \
+  'assert: tests/unit/test_tls_wrap.cpp: ghotiio_net_0_gnio_conn_write(s.n.conn, u8("early"), 5) == GNIO_ERR_REFUSED' \
   '  if (c->tls && !c->tls_ready) {
     return GNIO_ERR_REFUSED;
   }
@@ -1202,6 +1336,7 @@ plant write-before-handshake-invalid src/conn/conn.c testTls_wrap \
 # on_drain comes during a STARTTLS handshake, where nothing can be written.
 plant drain-during-handshake src/conn/conn.c testTls_upgrade \
   'TlsUpgrade.OnDrainWaitsForTheHandshake' \
+  'assert: tests/unit/test_tls_upgrade.cpp: Value of: drained::writes.empty()' \
   '  if (c->drain_due && !(c->tls && !c->tls_ready)) {' \
   '  if (c->drain_due) {'
 
@@ -1209,6 +1344,7 @@ plant drain-during-handshake src/conn/conn.c testTls_upgrade \
 # be sent, until the handshake deadline, holding the handshake count.
 plant staged-close-lingers-through-handshake src/conn/conn.c testTls_handshake \
   'TlsHandshake.AStagedCloseDuringTheHandshakeEndsAtOnce' \
+  'assert: tests/unit/test_tls_handshake.cpp: Value of: r.ended' \
   '  if (c->tls && !c->tls_ready) {
     // A handshake not yet finished' \
   '  if (false) {
@@ -1217,12 +1353,14 @@ plant staged-close-lingers-through-handshake src/conn/conn.c testTls_handshake \
 # A staged close during the handshake resets rather than closing with a FIN.
 plant staged-close-handshake-abortive src/conn/conn.c testTls_handshake \
   'TlsHandshake.AStagedCloseDuringTheHandshakeEndsAtOnce' \
+  'assert: tests/unit/test_tls_handshake.cpp: Value of: ghotiio_net_0_gnio_script_closed_abortively(n.script)' \
   '    end_conn_as(c, GNIO_END_LOCAL, true);' \
   '    end_conn_as(c, GNIO_END_LOCAL, false);'
 
 # The shutdown sends its FIN without a close_notify.
 plant no-close-notify src/conn/conn.c testTls_wrap \
   'TlsWrap.ShutdownSendsCloseNotifyBeforeFin' \
+  'assert: tests/unit/test_tls_wrap.cpp: ghotiio_tls_0_gtls_conn_peer_closed(s.c.conn) == 1' \
   '    GTLS_Result r = tls_close(c);
     if (r == GTLS_OK) {' \
   '    GTLS_Result r = GTLS_OK;
@@ -1233,12 +1371,14 @@ plant no-close-notify src/conn/conn.c testTls_wrap \
 # tls keeps room for one after any application data.)
 plant close-notify-before-the-data src/conn/conn.c testTls_wrap \
   'TlsWrap.CloseNotifyComesAfterAFullOutput' \
+  'assert: tests/unit/test_tls_wrap.cpp: Value of: ghotiio_net_0_gnio_script_peer_saw_fin(n.script)' \
   '  if (c->shut_requested && c->out_len == 0 && !c->notify_sent' \
   '  if (c->shut_requested && !c->notify_sent'
 
 # tls is told of the peer end of stream before its plaintext is read out.
 plant eof-with-plaintext-unread src/conn/conn.c testTls_wrap \
   'TlsWrap.PeerEofDeliversEveryPlaintextByteFirst' \
+  'assert: tests/unit/test_tls_wrap.cpp: s.r.events == (std::vector<std::string>{"open", "hangup:3"})' \
   '  for (;;) {
     if (c->held == c->phold_cap && !phold_grow(c)) {' \
   '  for (; false;) {
@@ -1247,6 +1387,7 @@ plant eof-with-plaintext-unread src/conn/conn.c testTls_wrap \
 # A stream that ended without a close_notify is reported as a clean end.
 plant truncation-as-eof src/conn/conn.c testTls_wrap \
   'TlsWrap.TruncatedStreamEndsWithoutReadEof' \
+  'assert: tests/unit/test_tls_wrap.cpp: Value of: has(s.r.events, "eof")' \
   '    // what the protocol wrote has been sealed and sent.
     c->truncated = true;' \
   '    // what the protocol wrote has been sealed and sent.
@@ -1256,6 +1397,7 @@ plant truncation-as-eof src/conn/conn.c testTls_wrap \
 # the last bytes is dropped when they were read after the end was seen.
 plant truncated-reply-dropped src/conn/conn.c testTls_wrap \
   'TlsWrap.AReplyToTheLastBytesOfATruncatedStreamIsSent' \
+  'assert: tests/unit/test_tls_wrap.cpp: Value of: s.r.ended' \
   '  if (c->tls_failed || !c->tls_ready) {
     return false;
   }
@@ -1269,12 +1411,14 @@ plant truncated-reply-dropped src/conn/conn.c testTls_wrap \
 # waiting for the transport.
 plant truncated-ends-before-reply-sent src/conn/conn.c testTls_wrap \
   'TlsWrap.ATruncatedStreamEndsOnlyOnceTheReplyIsSent' \
+  'assert: tests/unit/test_tls_wrap.cpp: Value of: s.r.ended' \
   '    if (c->truncated && c->held == 0 && !output_waiting(c)) {' \
   '    if (c->truncated && c->held == 0) {'
 
 # The transport is read only while the protocol reads, the handshake too.
 plant tls-stalled-by-backpressure src/conn/conn.c testTls_wrap \
   'TlsWrap.HandshakeCompletesWhileTheProtocolIsPaused' \
+  'assert: tests/unit/test_tls_wrap.cpp: Value of: s.c.connected()' \
   '  if (c->may_read && !c->t_eof && !c->eof_pending && !c->read_eof) {
     size_t n = 0;
     GNIO_IoStatus st;
@@ -1291,6 +1435,7 @@ plant tls-stalled-by-backpressure src/conn/conn.c testTls_wrap \
 # each alone catches the sweep's failures, so they are planted together.)
 plant tls-flush-failure-ignored src/conn/conn.c testTls_handshake \
   'TlsHandshake.AnyOneAllocationFailingEndsTheConnection' \
+  'assert: tests/unit/test_tls_handshake.cpp: Value of: o.ended' \
   '      GTLS_Result r = gtls_conn_stream_output(c->tls, &q, &len);
       if (r != GTLS_OK) {' \
   '      GTLS_Result r = gtls_conn_stream_output(c->tls, &q, &len);
@@ -1301,6 +1446,7 @@ plant tls-flush-failure-ignored src/conn/conn.c testTls_handshake \
 # tls running out of memory is reported as a TLS failure.
 plant oom-ends-tls-failed src/conn/conn.c testTls_handshake \
   'TlsHandshake.CountReturnsOnOom' \
+  'assert: tests/unit/test_tls_handshake.cpp: Expected: (oom_ends) >= (2u)' \
   '  end_conn(c, r == GTLS_ERR_OOM ? GNIO_END_OOM : GNIO_END_TLS_FAILED);' \
   '  (void)r;
   end_conn(c, GNIO_END_TLS_FAILED);'
@@ -1308,6 +1454,7 @@ plant oom-ends-tls-failed src/conn/conn.c testTls_handshake \
 # The handshake deadline waits while a revocation fetch is open.
 plant deadline-skips-suspension src/conn/conn.c testTls_handshake \
   'TlsHandshake.DeadlineCoversASuspension' \
+  'assert: tests/unit/test_tls_handshake.cpp: r.end_reason == GNIO_END_HANDSHAKE_DEADLINE' \
   '  if (c->tls && !c->tls_ready && !c->hs_armed_now && now >= c->hs_deadline) {' \
   '  if (c->tls && !c->tls_ready && !c->hs_armed_now && !c->suspended
       && now >= c->hs_deadline) {'
@@ -1315,12 +1462,14 @@ plant deadline-skips-suspension src/conn/conn.c testTls_handshake \
 # A deadline already passed when it is armed fires inside the arming call.
 plant deadline-rearm-now-fires-inline src/conn/conn.c testTls_handshake \
   'TlsHandshake.DeadlineArmedForNowFiresAtTheNextCall' \
+  'assert: tests/unit/test_tls_handshake.cpp: Value of: r.ended' \
   '  if (c->tls && !c->tls_ready && !c->hs_armed_now && now >= c->hs_deadline) {' \
   '  if (c->tls && !c->tls_ready && now >= c->hs_deadline) {'
 
 # The per-loop cap's refusal is not heeded.
 plant handshake-cap-not-enforced src/conn/conn.c testTls_handshake \
   'TlsHandshake.PastTheLoopCapEndsAtOnce' \
+  'assert: tests/unit/test_tls_handshake.cpp: start_tls(b, e, &k) == GNIO_ERR_LIMIT' \
   '  if (c->counter.begin && c->counter.begin(c->counter.ctx) != GNIO_OK) {' \
   '  if (c->counter.begin && c->counter.begin(c->counter.ctx) != GNIO_OK
       && false) {'
@@ -1328,11 +1477,13 @@ plant handshake-cap-not-enforced src/conn/conn.c testTls_handshake \
 # The handshake count is not given back on one path; one plant per path.
 plant handshake-count-leak-on-completion src/conn/conn.c testTls_handshake \
   'TlsHandshake.CountReturnsOnCompletion' \
+  'assert: tests/unit/test_tls_handshake.cpp: h.k.in_progress == 0u' \
   '    c->tls_ready = true;
     hs_release(c);' \
   '    c->tls_ready = true;'
 plant handshake-count-leak-on-failure src/conn/conn.c testTls_handshake \
   'TlsHandshake.CountReturnsOnFailure' \
+  'assert: tests/unit/test_tls_handshake.cpp: h.k.in_progress == 0u' \
   '  c->tls_failed = true;
   hs_release(c);' \
   '  c->tls_failed = true;' \
@@ -1342,12 +1493,16 @@ plant handshake-count-leak-on-failure src/conn/conn.c testTls_handshake \
     hs_release(c);
   }
   c->ended = true;'
-for path in deadline:HANDSHAKE_DEADLINE:Deadline peer-close:CLOSED:PeerClose \
-    reset:RESET:Reset close:LOCAL:Close oom:OOM:Oom; do
+# The assertion is the count of handshakes in progress; the OOM test reads
+# it outside the helper the others share.
+for path in deadline:HANDSHAKE_DEADLINE:Deadline:h. peer-close:CLOSED:PeerClose:h. \
+    reset:RESET:Reset:h. close:LOCAL:Close:h. oom:OOM:Oom:; do
   p=${path%%:*} rest=${path#*:}
-  reason=${rest%%:*} test=${rest#*:}
+  reason=${rest%%:*} rest=${rest#*:}
+  test=${rest%%:*} holder=${rest#*:}
   plant "handshake-count-leak-on-$p" src/conn/conn.c testTls_handshake \
     "TlsHandshake.CountReturnsOn$test" \
+    "assert: tests/unit/test_tls_handshake.cpp: ${holder}k.in_progress == 0u" \
     '  hs_release(c);
   c->ended = true;' \
     "  if (reason != GNIO_END_$reason) {
@@ -1359,6 +1514,7 @@ done
 # Peer EOF during a suspension tells tls, which forbids it then.
 plant eof-while-suspended src/conn/conn.c testTls_suspension \
   'TlsSuspension.PeerEofEndsWithoutStreamEof' \
+  'assert: tests/unit/test_tls_suspension.cpp: ghotiio_net_0_gnio_conn_tls_forbidden_calls() == before' \
   '  if (c->suspended || !c->tls_ready) {
     end_conn(c, GNIO_END_CLOSED);' \
   '  if (c->suspended) {
@@ -1370,6 +1526,7 @@ plant eof-while-suspended src/conn/conn.c testTls_suspension \
 # Nothing is read while a revocation fetch is open.
 plant feeding-stopped-while-suspended src/conn/conn.c testTls_suspension \
   'TlsSuspension.BytesKeepBeingFedWhileSuspended' \
+  'assert: tests/unit/test_tls_suspension.cpp: Expected: (s.g.read_bytes) > (queued)' \
   '  // Discarding, in a staged close, once nothing needs tls to read on.' \
   '  if (c->suspended) {
     return false;
@@ -1381,6 +1538,7 @@ plant feeding-stopped-while-suspended src/conn/conn.c testTls_suspension \
 # removes it and the mapping of the refusal both.
 plant resume-unsuspended src/conn/conn.c testTls_suspension \
   'TlsSuspension.ResumeWithoutSuspensionIsRefused' \
+  'assert: tests/unit/test_tls_suspension.cpp: ghotiio_net_0_gnio_conn_tls_resume(n.conn) == GNIO_ERR_INVALID' \
   '  if (!c || c->ended || !c->tls || !c->suspended) {' \
   '  if (!c || c->ended || !c->tls) {' \
   '  if (r == GTLS_ERR_INVALID) {
@@ -1391,6 +1549,7 @@ plant resume-unsuspended src/conn/conn.c testTls_suspension \
 # The fetcher is told to cancel at the end and again at the destroy.
 plant fetcher-cancel-twice src/conn/conn.c testTls_suspension \
   'TlsSuspension.FetcherCancelRunsOnce' \
+  'assert: tests/unit/test_tls_suspension.cpp: s.counts().cancels == 1u' \
   '  if (c->suspended) {
     c->suspended = false;
     if (c->fetcher.cancel) {' \
@@ -1409,6 +1568,7 @@ plant fetcher-cancel-twice src/conn/conn.c testTls_suspension \
 # The scripted fetcher leaves a want open after tls ran out of memory.
 plant oom-want-hangs src/script/fetcher.c testTls_suspension \
   'TlsSuspension.AnOomAnswerIsMarkedUnavailableAndTheHandshakeResumes' \
+  'assert: tests/unit/test_tls_suspension.cpp: Expected: (s.counts().unavailable) >= (1u)' \
   '      if (r == GTLS_ERR_OOM) {
         f->counts.oom++;
       }' \
@@ -1420,22 +1580,26 @@ plant oom-want-hangs src/script/fetcher.c testTls_suspension \
 # Settings: ALPN in the configuration is taken.
 plant alpn-by-hand-accepted src/tls/endpoint.c testTls_settings \
   'TlsSettings.AlpnSetByHandIsRefused' \
+  'assert: tests/unit/test_tls_settings.cpp: e.make() == GNIO_ERR_INVALID' \
   '  if (c->alpn || c->alpn_count) {' \
   '  if (false) {'
 
 plant sni-fields-by-hand-accepted src/tls/endpoint.c testTls_settings \
   'TlsSettings.TlsOwnSniFieldsAreRefused' \
+  'assert: tests/unit/test_tls_settings.cpp: e.make() == GNIO_ERR_INVALID' \
   '  if (c->strict_server_name || c->require_server_name) {' \
   '  if (false) {'
 
 plant strict-unnamed-accepted src/tls/endpoint.c testTls_settings \
   'TlsSettings.StrictWithNoNamedIdentityIsRefused' \
+  'assert: tests/unit/test_tls_settings.cpp: e.make() == GNIO_ERR_INVALID' \
   '  if (s->strict_server_name == GNIO_SNI_STRICT_ON && !has_named_identity(c)) {' \
   '  if (false) {'
 
 # AUTO turns strict on even when no identity has a name.
 plant auto-unnamed-turns-strict-on src/tls/endpoint.c testTls_settings \
   'TlsSettings.AutoWithUnnamedIdentityServesEveryName' \
+  'assert: tests/unit/test_tls_settings.cpp: Value of: ghotiio_net_0_gnio_tls_strict_in_effect(e.ep)' \
   '  default:
     return has_named_identity(s->config);' \
   '  default:
@@ -1444,6 +1608,7 @@ plant auto-unnamed-turns-strict-on src/tls/endpoint.c testTls_settings \
 # AUTO turns strict off when an identity has a name.
 plant strict-sni-default-off src/tls/endpoint.c testTls_settings \
   'TlsSettings.StrictSniIsOnByDefault' \
+  'assert: tests/unit/test_tls_settings.cpp: Value of: ghotiio_net_0_gnio_tls_strict_in_effect(e.ep)' \
   '  default:
     return has_named_identity(s->config);' \
   '  default:
@@ -1451,6 +1616,7 @@ plant strict-sni-default-off src/tls/endpoint.c testTls_settings \
 
 plant nist-with-chacha src/tls/endpoint.c testTls_settings \
   'TlsSettings.NistPresetHasNoChaChaAndNoX25519' \
+  'assert: tests/unit/test_tls_settings.cpp: cfg.suite_count == 2u' \
   '    GTLS_SUITE_AES_256_GCM_SHA384,
 };' \
   '    GTLS_SUITE_AES_256_GCM_SHA384,
@@ -1460,6 +1626,7 @@ plant nist-with-chacha src/tls/endpoint.c testTls_settings \
 # The preset sets a TLS 1.2 list on a context without TLS 1.2.
 plant nist-tls12-list-without-tls12 src/tls/endpoint.c testTls_settings \
   'TlsSettings.NistPresetHasNoChaChaAndNoX25519' \
+  'assert: tests/unit/test_tls_settings.cpp: cfg.tls12_suite_count == 0u' \
   '  if (config->versions & GTLS_VERSION_TLS12) {' \
   '  if (true) {'
 
@@ -1467,6 +1634,7 @@ plant nist-tls12-list-without-tls12 src/tls/endpoint.c testTls_settings \
 # context serves tls's default TLS 1.2 list, ChaCha20 among it.
 plant nist-tls12-not-completed src/tls/endpoint.c testTls_settings \
   'TlsSettings.NistPresetHoldsOverTls12InEitherOrder' \
+  'assert: tests/unit/test_tls_settings.cpp: Value of: refused.c.connected()' \
   '    if ((cfg->versions & GTLS_VERSION_TLS12) && !cfg->tls12_suites) {' \
   '    if (false) {'
 
@@ -1474,17 +1642,20 @@ plant nist-tls12-not-completed src/tls/endpoint.c testTls_settings \
 # 1.2 list, which tls refuses.
 plant nist-tls12-list-kept src/tls/endpoint.c testTls_settings \
   'TlsSettings.NistPresetThenTls12DisabledIsServed' \
+  'assert: tests/unit/test_tls_settings.cpp: ghotiio_net_0_gnio_tls_settings_problem(&e.settings, GTLS_ROLE_SERVER) == nullptr' \
   '        && cfg->tls12_suites == NIST_TLS12_SUITES) {' \
   '        && false) {'
 
 # A TLS 1.2 list naming a suite the preset excludes is served.
 plant nist-excluded-suite-served src/tls/endpoint.c testTls_settings \
   'TlsSettings.NistPresetWithAChaChaTls12ListIsRefused' \
+  'assert: tests/unit/test_tls_settings.cpp: Value of: contains(ghotiio_net_0_gnio_tls_settings_problem(&e.settings, GTLS_ROLE_SERVER), "NIST")' \
   '      if (!nist_tls12_suite(c->tls12_suites[i])) {' \
   '      if (false) {'
 
 plant fetch-without-fetcher src/tls/endpoint.c testTls_settings \
   'TlsSettings.FetchWithoutFetcherIsRefused' \
+  'assert: tests/unit/test_tls_settings.cpp: e.make() == GNIO_ERR_INVALID' \
   '  if (c->revocation_fetch != GTLS_REVOCATION_FETCH_OFF
       && (!s->fetcher || !s->fetcher->start)) {' \
   '  if (false) {'
@@ -1493,22 +1664,26 @@ plant fetch-without-fetcher src/tls/endpoint.c testTls_settings \
 # endpoint would then not hold, are taken.
 plant trust-by-hand-accepted src/tls/endpoint.c testTls_settings \
   'TlsSettings.BorrowedObjectsSetByHandAreRefused' \
+  'assert: tests/unit/test_tls_settings.cpp: e.make() == GNIO_ERR_INVALID' \
   '  if (c->trust) {' \
   '  if (false) {'
 plant responders-by-hand-accepted src/tls/endpoint.c testTls_settings \
   'TlsSettings.BorrowedObjectsSetByHandAreRefused' \
+  'assert: tests/unit/test_tls_settings.cpp: Value of: contains(ghotiio_net_0_gnio_tls_settings_problem(&e.settings, GTLS_ROLE_SERVER), "sets local responders")' \
   '  if (c->revocation_responders) {' \
   '  if (false) {'
 
 # Endpoint: a store named by a swap's configuration is taken.
 plant swap-replaces-store src/tls/endpoint.c testTls_endpoint \
   'TlsEndpoint.SwapNamingAStoreIsRefused' \
+  'assert: tests/unit/test_tls_endpoint.cpp: ghotiio_net_0_gnio_tls_endpoint_swap(e.ep, &s) == GNIO_ERR_INVALID' \
   '  if (c->status_store || c->revocation_store) {' \
   '  if (false) {'
 
 # Contexts after the first are built without the endpoint's stores.
 plant stores-lost-on-swap src/tls/endpoint.c testTls_endpoint \
   'TlsEndpoint.StoresAreTheSameAcrossSwaps' \
+  'assert: tests/unit/test_tls_endpoint.cpp: s == status' \
   '  void * status = ep->status_store ? ep->status_store->object : NULL;' \
   '  void * status =
       ep->status_store && !ep->current ? ep->status_store->object : NULL;'
@@ -1517,18 +1692,28 @@ plant stores-lost-on-swap src/tls/endpoint.c testTls_endpoint \
 # tls refuses.
 plant revocation-store-in-every-context src/tls/endpoint.c testTls_endpoint \
   'TlsEndpoint.StoresAreTheSameAcrossSwaps' \
+  'assert: tests/unit/test_tls_endpoint.cpp: ghotiio_net_0_gnio_tls_endpoint_swap(e.ep, &s) == GNIO_OK' \
   '  cfg->revocation_store = checks_client ? revocation_store : NULL;' \
   '  (void)checks_client;
   cfg->revocation_store = revocation_store;'
 
 # A swap frees the old context at once, under its connections.
 plant old-context-freed-early src/tls/endpoint.c testTls_endpoint \
+  'TlsEndpoint.OldContextsServeThroughAPoisoningAllocator' \
+  'assert: tests/unit/test_tls_endpoint.cpp: Death test: std::exit(poisoned::old_contexts_served() ? 0 : 1)' \
+  '    if (old->users == 0) {' \
+  '    if (true) {'
+
+# The same defect, seen in the count of live contexts.
+plant old-context-freed-early-count src/tls/endpoint.c testTls_endpoint \
   'TlsEndpoint.OldContextLivesUntilItsLastConnectionEnds' \
+  'assert: tests/unit/test_tls_endpoint.cpp: ghotiio_net_0_gnio_tls_endpoint_live_contexts(e.ep) == 2u' \
   '    if (old->users == 0) {' \
   '    if (true) {'
 
 plant destroy-ignores-references src/tls/endpoint.c testTls_endpoint \
   'TlsEndpoint.DestroyIsRefusedWhileAConnectionHoldsAContext' \
+  'assert: tests/unit/test_tls_endpoint.cpp: r == GNIO_ERR_REFUSED' \
   '  if (n > 0) {
     if (out_outstanding) {' \
   '  if (n > 0 && false) {
@@ -1539,12 +1724,14 @@ plant destroy-ignores-references src/tls/endpoint.c testTls_endpoint \
 # and a ref's release callback runs.
 plant context-uncounted-while-freed src/tls/endpoint.c testTls_endpoint \
   'TlsEndpoint.DestroyIsRefusedUntilAContextHasBeenFreed' \
+  'assert: tests/unit/test_tls_endpoint.cpp: r == GNIO_ERR_REFUSED' \
   '  size_t n = ep->holds + ep->freeing;' \
   '  size_t n = ep->holds;'
 
 # A ref's release callback runs at every release, not the last.
 plant ref-released-twice src/tls/endpoint.c testTls_endpoint \
   'TlsRef.ReleaseCallbackRunsOnceAtTheLastRelease' \
+  'assert: tests/unit/test_tls_endpoint.cpp: released_count == 0u' \
   '  if (gcu_atomic_size_fetch_sub(&r->count, 1) == 1) {
     if (r->release) {' \
   '  if (r->release) {
@@ -1556,6 +1743,7 @@ plant ref-released-twice src/tls/endpoint.c testTls_endpoint \
 # The owner can release its reference twice, past zero.
 plant ref-release-past-zero src/tls/endpoint.c testTls_endpoint \
   'TlsRef.ReleasePastZeroIsRefused' \
+  'assert: tests/unit/test_tls_endpoint.cpp: ghotiio_net_0_gnio_tls_ref_release(ref) == GNIO_ERR_INVALID' \
   '  if (!gcu_atomic_size_compare_exchange(&r->owner_released, &expected, 1)) {
     return GNIO_ERR_INVALID;
   }' \
@@ -1565,17 +1753,20 @@ plant ref-release-past-zero src/tls/endpoint.c testTls_endpoint \
 # stop opening at once.
 plant overlap-ticket-refused src/tls/endpoint.c testTicket_rotation \
   'TicketRotation.OldTicketOpensInsideTheOverlap' \
+  'assert: tests/unit/test_ticket_rotation.cpp: names(e) == (std::vector<char>{'\''B'\'', '\''A'\''})' \
   '    if (old->not_after <= now_unix) {' \
   '    if (true) {'
 
 plant expired-key-kept src/tls/endpoint.c testTicket_rotation \
   'TicketRotation.ExpiredKeyIsDroppedAndWiped' \
+  'assert: tests/unit/test_ticket_rotation.cpp: names(e) == (std::vector<char>{'\''D'\'', '\''C'\''})' \
   '    if (old->not_after <= now_unix) {' \
   '    if (false) {'
 
 # A dropped key's bytes stay in the endpoint.
 plant expired-key-not-wiped src/tls/endpoint.c testTicket_rotation \
   'TicketRotation.ExpiredKeyIsDroppedAndWiped' \
+  'assert: tests/unit/test_ticket_rotation.cpp: bytes[i] == 0' \
   '  (void)gsec_wipe(ep->keys, sizeof ep->keys);
   if (count) {' \
   '  if (count) {'
@@ -1583,6 +1774,7 @@ plant expired-key-not-wiped src/tls/endpoint.c testTicket_rotation \
 # A ninth key pushes the oldest out instead of being refused.
 plant rotation-past-max src/tls/endpoint.c testTicket_rotation \
   'TicketRotation.PastEightKeysIsRefusedAndChangesNothing' \
+  'assert: tests/unit/test_ticket_rotation.cpp: ghotiio_net_0_gnio_tls_endpoint_rotate_ticket_key(e.ep, &ninth, B + 100) == GNIO_ERR_LIMIT' \
   '    if (n == GTLS_TICKET_KEYS_MAX) {
       r = GNIO_ERR_LIMIT;
       break;
@@ -1594,6 +1786,7 @@ plant rotation-past-max src/tls/endpoint.c testTicket_rotation \
 # Server: the cap's refusal is not counted.
 plant refused-handshake-not-counted src/server/server.c testServer \
   'ServerCaps.TheHandshakeCountIsCappedPerLoop' \
+  'assert: tests/unit/test_server.cpp: stats_of(f.s).refused_handshakes == 1u' \
   '    COUNT_FIELD(s, refused_handshakes);' \
   ''
 
@@ -1601,6 +1794,7 @@ plant refused-handshake-not-counted src/server/server.c testServer \
 # it.
 plant listener-endpoint-not-held src/server/server.c testServer \
   'ServerTls.AListenerServesTlsFromTheStart' \
+  'assert: tests/unit/test_server.cpp: d == GNIO_ERR_REFUSED' \
   '  if (l->tls) {
     gnio_tls_endpoint_hold(l->tls);
   }' \
@@ -1613,6 +1807,7 @@ plant listener-endpoint-not-held src/server/server.c testServer \
 # A stop during a handshake asks a protocol that has not opened to finish.
 plant stop-tells-a-handshaking-protocol src/server/link.c testServer \
   'ServerTls.AStopEndsAHandshakeAtOnce' \
+  'assert: tests/unit/test_server.cpp: Value of: f.wait_ended(0)' \
   '    if (gnio_conn_tls_handshaking(link->conn)) {' \
   '    if (false) {'
 
@@ -1620,6 +1815,7 @@ plant stop-tells-a-handshaking-protocol src/server/link.c testServer \
 # destroyed before the server whose budget it was allocated from.
 plant listener-holds-endpoint-past-close src/server/server.c testServer \
   'ServerTls.AStoppedServersEndpointCanGoFirst' \
+  'assert: tests/unit/test_server.cpp: ghotiio_net_0_gnio_tls_endpoint_holds(e.ep) == 0u' \
   '  if (l->tls) {
     gnio_tls_endpoint_unhold(l->tls);
     l->tls = NULL;
@@ -1630,6 +1826,7 @@ plant listener-holds-endpoint-past-close src/server/server.c testServer \
 # gives back the listener's hold.
 plant link-not-holding-endpoint src/server/link.c testServer \
   'ServerTls.AStoppedServersEndpointCanGoFirst' \
+  'assert: tests/unit/test_server.cpp: ghotiio_net_0_gnio_tls_endpoint_holds(e.ep) == 2u' \
   '  link->tls = st->listener->tls;
   if (link->tls) {
     gnio_tls_endpoint_hold(link->tls);
@@ -1640,6 +1837,7 @@ plant link-not-holding-endpoint src/server/link.c testServer \
 
 plant fuzz-tls-plaintext-early src/conn/conn.c fuzz-replay \
   'plaintext before the handshake' \
+  'assert: fuzz_net_tls: invariant: plaintext before the handshake' \
   '      if (st == GNIO_IO_OK && n > 0 && n <= space) {
         c->cin += n;
         return true;' \
@@ -1651,6 +1849,7 @@ plant fuzz-tls-plaintext-early src/conn/conn.c fuzz-replay \
         return true;'
 
 plant fuzz-tls-end-twice src/conn/conn.c fuzz-replay 'end once' \
+  'assert: fuzz_net_tls: invariant: end once' \
   '    c->h.on_end(c, c->ctx, c->reason);
   }' \
   '    c->h.on_end(c, c->ctx, c->reason);
@@ -1660,17 +1859,20 @@ plant fuzz-tls-end-twice src/conn/conn.c fuzz-replay 'end once' \
   }'
 
 plant fuzz-tls-count-leak src/conn/conn.c fuzz-replay 'handshake count' \
+  'assert: fuzz_net_tls: invariant: handshake count' \
   '    if (c->counter.end) {
       c->counter.end(c->counter.ctx);
     }' \
   ''
 
 plant fuzz-tls-context-leak src/conn/conn.c fuzz-replay 'context released' \
+  'assert: fuzz_net_tls: invariant: context released' \
   '    gnio_tls_ctx_release(t);' \
   '    (void)t;'
 
 plant fuzz-tls-forbidden-call src/conn/conn.c fuzz-replay \
   'forbidden call while suspended' \
+  'assert: fuzz_net_tls: invariant: forbidden call while suspended' \
   '  if (c->suspended || !c->tls_ready) {
     end_conn(c, GNIO_END_CLOSED);' \
   '  if (c->suspended) {
@@ -1680,6 +1882,7 @@ plant fuzz-tls-forbidden-call src/conn/conn.c fuzz-replay \
     end_conn(c, GNIO_END_CLOSED);'
 
 plant fuzz-tls-output-bound src/conn/conn.c fuzz-replay 'output bound' \
+  'assert: fuzz_net_tls: invariant: output bound' \
   '  size_t buffered = c->out_len + tls_out(c);
   if (buffered > c->out_max' \
   '  size_t buffered = c->out_len;

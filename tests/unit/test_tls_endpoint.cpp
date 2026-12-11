@@ -13,6 +13,8 @@
 #include "tls_fixture.h"
 
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <chrono>
 #include <memory>
 #include <thread>
@@ -118,6 +120,77 @@ TEST(TlsEndpoint, OldContextLivesUntilItsLastConnectionEnds) {
   }
   EXPECT_EQ(q.double_frees, 0u);
   EXPECT_TRUE(q.live.empty()) << q.live.size() << " blocks never freed";
+}
+
+// The same contexts, through an allocator that overwrites every block as it
+// is freed: a context freed while a connection still uses it is then read as
+// garbage, not as what it held. The connections run in a child process (a
+// death test), so that a crash from that garbage is this test's failure
+// rather than the end of the program. The child exits 0 only when every
+// connection was still served.
+namespace poisoned {
+void * m(void *, size_t n) {
+  size_t * h = static_cast<size_t *>(std::malloc(sizeof(max_align_t) + n));
+  if (!h) {
+    return nullptr;
+  }
+  *h = n;
+  return reinterpret_cast<char *>(h) + sizeof(max_align_t);
+}
+void f(void *, void * p) {
+  if (!p) {
+    return;
+  }
+  size_t * h = reinterpret_cast<size_t *>(
+      static_cast<char *>(p) - sizeof(max_align_t));
+  std::memset(h, 0xDD, sizeof(max_align_t) + *h);
+  std::free(h);
+}
+void * c(void * ctx, size_t n, size_t z) {
+  void * p = m(ctx, n * z);
+  if (p) {
+    std::memset(p, 0, n * z);
+  }
+  return p;
+}
+void * r(void * ctx, void * p, size_t n) {
+  if (!p) {
+    return m(ctx, n);
+  }
+  size_t old = *reinterpret_cast<size_t *>(
+      static_cast<char *>(p) - sizeof(max_align_t));
+  void * q = m(ctx, n);
+  if (q) {
+    std::memcpy(q, p, old < n ? old : n);
+    f(ctx, p);
+  }
+  return q;
+}
+// Three connections, each on a context swapped out under it; true when
+// each is still served after every swap and after the others end.
+bool old_contexts_served() {
+  GNIO_Allocator a{nullptr, m, c, r, f};
+  bool ok = true;
+  Endpoint e(true, 0, false);
+  if (e.make(&a) != GNIO_OK) {
+    return false;
+  }
+  std::unique_ptr<Live> x(new Live(e));
+  ok = ok && gnio_tls_endpoint_swap(e.ep, &e.settings) == GNIO_OK;
+  std::unique_ptr<Live> y(new Live(e));
+  ok = ok && gnio_tls_endpoint_swap(e.ep, &e.settings) == GNIO_OK;
+  ok = ok && x->echoes() && y->echoes();
+  y.reset();
+  ok = ok && x->echoes();
+  x.reset();
+  return ok;
+}
+} // namespace poisoned
+
+TEST(TlsEndpoint, OldContextsServeThroughAPoisoningAllocator) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(std::exit(poisoned::old_contexts_served() ? 0 : 1),
+      ::testing::ExitedWithCode(0), "");
 }
 
 // The stores' release callbacks count; the test frees the stores once the

@@ -1634,7 +1634,14 @@ handshake.
 A test is a gate only once it has been seen to fail. `tools/check-defects.sh`
 (run by `make test` as `check-defects`) copies the tree, plants one defect at a
 time by an exact textual edit, and requires that the test written for it fails,
-naming that test, while the unpatched copy passes. Each run has a time limit
+naming that test, while the unpatched copy passes. It also requires the
+failure to be at the assertion recorded for the plant: each row carries one,
+as `tools/gtest-failure.py` prints it from the planted run (the test's source
+file and the assertion as written, `a == b` or `Value of: x`, without the
+values seen or the line it is on; for the fuzz replay, the harness and the
+invariant that fired). A plant that turns its test red at another assertion
+has shown a different defect, and a row with no assertion recorded is an
+error even in a partial run. Each run has a time limit
 (`GHOTI_PLANT_TIMEOUT`, 900 s by default): a plant that makes the code hang
 has not been shown to turn the tests red, so it fails the gate rather than
 holding it open, and so does a control that does not finish. The nested builds
@@ -1752,7 +1759,7 @@ rules out:
 | `responders-not-passed` | the settings' responders ref never reaches the context, so an answer signed by a locally trusted responder is from an unknown signer | `TlsSuspension.ALocallyTrustedResponderDecidesTheCheck` |
 | `rotation-keyring-unwiped` | the keyring a rotation builds is freed without being wiped | `TicketRotation.TheKeyringBuiltIsWipedBeforeItIsFreed` |
 | `stop-skips-suspended` | a handshake suspended on a fetch is not counted as handshaking, so a stop tells the protocol and waits rather than ending it | `ServerTls.AStopEndsASuspendedHandshakeAtOnce` |
-| `count-leak-<reason>` | the handshake count is not given back on an end for that reason; one plant for each of io, reset, closed, local, handshake-deadline, tls-failed, oom and stopped | `TlsHandshake.CountReturnsOn*`, and `ServerTls.AStopEndsAHandshakeAtOnce` for stopped |
+| `count-leak-io`, `count-leak-stopped` | the handshake count is not given back on an end for an I/O error, or for a stop (the other ends are the `handshake-count-leak-on-*` rows below) | `TlsHandshake.CountReturnsOnIoError`, `ServerTls.AStopEndsAHandshakeAtOnce` |
 | `accessor-peer-chain-invalid`, `accessor-revocation-empty`, `accessor-alert-zero` | an accessor answers nothing instead of `tls`'s answer | `TlsSuspension.AnAnsweredFetchCompletesTheHandshake`, `TlsSuspension.AnUnavailableFetchRefusesUnderHardMode` |
 | `nist-touches-other-field` | the NIST preset changes a field it does not own | `TlsSettings.NistPresetHasNoChaChaAndNoX25519` |
 | `rotation-keeps-key-at-not-after`, `rotation-cut-from-not-before` | a key at its `not_after` is kept; older keys are cut from a past `not_before` rather than from the rotation | `TicketRotation.TheBoundariesAreTheRotationsSecond` |
@@ -1796,7 +1803,8 @@ rules out:
 | `swap-replaces-store` | a store named by a swap's configuration is taken | `TlsEndpoint.SwapNamingAStoreIsRefused` |
 | `stores-lost-on-swap` | contexts after the first are built without the endpoint's stores | `TlsEndpoint.StoresAreTheSameAcrossSwaps` |
 | `revocation-store-in-every-context` | the revocation store goes into a context that checks no client | `TlsEndpoint.StoresAreTheSameAcrossSwaps` |
-| `old-context-freed-early` | a swap frees the old context under its connections | `TlsEndpoint.OldContextLivesUntilItsLastConnectionEnds` |
+| `old-context-freed-early` | a swap frees the old context under its connections, which then read it as garbage through an allocator that overwrites each block it frees (in a child process, so a crash is the test's failure) | `TlsEndpoint.OldContextsServeThroughAPoisoningAllocator` |
+| `old-context-freed-early-count` | the same defect, seen in the count of live contexts | `TlsEndpoint.OldContextLivesUntilItsLastConnectionEnds` |
 | `destroy-ignores-references` | the endpoint is destroyed while a connection holds a context | `TlsEndpoint.DestroyIsRefusedWhileAConnectionHoldsAContext` |
 | `context-uncounted-while-freed` | a context released for the last time stops counting before it is freed, so the endpoint can be destroyed under a running release callback | `TlsEndpoint.DestroyIsRefusedUntilAContextHasBeenFreed` |
 | `ref-released-twice` | a ref's release callback runs at every release, not the last | `TlsRef.ReleaseCallbackRunsOnceAtTheLastRelease` |
