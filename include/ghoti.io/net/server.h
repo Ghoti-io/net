@@ -171,8 +171,10 @@ typedef struct GNIO_ListenerConfig {
    * completes (gnio_conn_start_tls()). The handshake must complete within
    * `GNIO_Timeouts.handshake_ms` of the accept, and is counted against the
    * loop's `max_handshakes_per_loop`. NULL for plaintext. The endpoint is
-   * held until the server is destroyed, and refuses its own destruction
-   * until then.
+   * held, and refuses its own destruction, until the listener has closed
+   * (after gnio_server_stop()) and every connection it accepted has ended:
+   * so an endpoint allocated from gnio_server_budget() is destroyed after
+   * stop and join and before gnio_server_destroy().
    */
   GNIO_TlsEndpoint * tls;
 } GNIO_ListenerConfig;
@@ -443,13 +445,21 @@ GNIO_API GNIO_Result gnio_server_stop(GNIO_Server * server, uint64_t drain_ms);
  * @brief Destroy a server that holds nothing.
  *
  * @param server The server; NULL does nothing.
+ * Everything that can refuse is decided before anything is freed: a
+ * refused destroy leaves the server as it was, usable and destroyable
+ * again later.
+ *
  * @param out_outstanding Receives, when refused, how many things it still
  *        holds: connections (a hand-off not yet taken is one), listeners
  *        not yet closed, attached loops, detached loops whose cutil loop
- *        has not yet let go of the server's timer, and threads not joined.
- *        May be NULL.
+ *        has not yet let go of the server's timer, threads not joined, and
+ *        one more while memory from gnio_server_budget() is held outside
+ *        the server (a TLS endpoint allocated from it, say, which must be
+ *        destroyed first). May be NULL.
  * @return ::GNIO_OK, freed; ::GNIO_ERR_REFUSED while it holds anything
- *         (stop it, let its loops drain, detach them and join its threads).
+ *         (stop it, let its loops drain, detach them, join its threads, and
+ *         free what was allocated from its budget); ::GNIO_ERR_INTERNAL
+ *         only for a defect in this library.
  */
 GNIO_API GNIO_Result gnio_server_destroy(GNIO_Server * server,
     size_t * out_outstanding);
@@ -461,7 +471,8 @@ GNIO_API GNIO_Result gnio_server_destroy(GNIO_Server * server,
  *
  * Connections (a hand-off not yet taken is one), listeners not yet closed,
  * attached loops, detached loops whose cutil loop has not yet let go of the
- * server's timer, and threads not joined. Callable from any thread; the
+ * server's timer, threads not joined, and one while memory from
+ * gnio_server_budget() is held outside the server. Callable from any thread; the
  * count is a snapshot, which loop threads may change at once.
  *
  * @param server The server; NULL gives 0.

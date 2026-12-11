@@ -870,6 +870,16 @@ plant pressure-limit-unvalidated src/server/server.c testServer \
       && l->budget_pressure_permille <= 1000;' \
   ';'
 
+# Destroy frees the server's own blocks before it learns that the budget is
+# held elsewhere: the refused destroy has freed them, and the next frees them
+# again.
+plant destroy-frees-before-refusing src/server/server.c testServer \
+  'ServerTls.ADestroyRefusedForItsBudgetLeavesTheServerWhole' \
+  '  // once nothing is, any memory the budget still holds is someone else'"'"'s.
+  if (outstanding == 0 && foreign_bytes(s) > 0) {' \
+  '  // once nothing is, any memory the budget still holds is someone else'"'"'s.
+  if (false) {'
+
 # The configured share never reaches the budget at creation.
 plant pressure-not-set-at-create src/server/server.c testServer \
   'ServerLimits.ThePressureShareIsTheBudgets' \
@@ -895,10 +905,10 @@ plant outstanding-counts-connections-only src/server/server.c testServer \
   'ServerDestroy.OutstandingIsTheCountDestroyRefusesWith' \
   '  size_t outstanding = outstanding_locked(s);
   unlock(s);
-  return outstanding;' \
+  if (outstanding == 0 && foreign_bytes(s) > 0) {' \
   '  size_t outstanding = (size_t)s->stats.connections;
   unlock(s);
-  return outstanding;'
+  if (outstanding == 0 && foreign_bytes(s) > 0) {'
 
 # ---- TLS (each with the test that catches it) ------------------------------
 

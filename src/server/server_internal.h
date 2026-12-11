@@ -36,6 +36,7 @@
 
 #include <ghoti.io/net/macros.h>
 
+#include <ghoti.io/cutil/atomic.h>
 #include <ghoti.io/cutil/loop.h>
 #include <ghoti.io/cutil/mutex.h>
 #include <ghoti.io/cutil/thread.h>
@@ -110,6 +111,13 @@ struct GNIO_Server {
   const GNIO_Allocator * base;
   GNIO_Budget * budget;
   const GNIO_Allocator * alloc; // the budget's
+  // The server's own blocks (listeners and their names, loops, the thread
+  // list, the cap tables) are taken through this, over the budget, which
+  // counts them in own_bytes as the budget counts them; so destroy can tell
+  // the server's memory from memory anyone else holds from the budget, before
+  // it frees anything.
+  GNIO_Allocator own;
+  GCU_Atomic_Size own_bytes;
   GCU_MUTEX_T lock;
   // (lock)
   GNIO_Limits limits;

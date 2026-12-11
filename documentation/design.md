@@ -949,8 +949,18 @@ nothing has run on a Windows machine.
 reporting how many things it still holds (connections, each hand-off not yet
 taken among them; listeners not yet closed; attached loops; detached loops
 whose cutil loop has not yet let go of the server's timer; threads not
-joined): freeing a server that a loop's callback can still reach would be a
-use after free. `gnio_server_outstanding` reads the same count without
+joined; and one more while memory from `gnio_server_budget()` is held
+outside the server, an endpoint allocated from it for one): freeing a server
+that a loop's callback can still reach would be a use after free, and
+freeing its budget under a block someone else holds would leave that block
+to be freed through a destroyed budget. Everything that can refuse is
+decided before anything is freed, so a refused destroy leaves the server
+whole (its listeners readable, its count unchanged) and a later destroy,
+once the caller has freed what it held, succeeds. To tell its own memory
+from anyone else's, the server takes its own blocks (listeners and their
+names, loops, the thread list, the cap tables) through a thin allocator over
+the budget that counts them as the budget does; what the budget holds beyond
+that count is someone else's. `gnio_server_outstanding` reads the same count without
 destroying anything, so a caller can wait for it to reach zero. A loop is detached (`gnio_server_detach_loop`) once nothing
 runs on it; destroying a cutil loop cancels everything on it, which closes
 its connections and its hand-offs and returns their caps, after which it can
@@ -1525,6 +1535,7 @@ rules out:
 | `pressure-product-overflows` | the share is one product, which wraps for a large limit | `Budget.PressureIsComputedWithoutOverflow` |
 | `pressure-range-unchecked` | the budget takes a share of 0 or past 1000 | `Budget.PressureOutsideOneToAThousandIsRefused` |
 | `pressure-limit-unvalidated` | the server takes such a share in its limits | `ServerLimits.APressureShareOutsideOneToAThousandIsRefused` |
+| `destroy-frees-before-refusing` | destroy frees the server's own blocks, then finds the budget held elsewhere and refuses: a second destroy frees them again | `ServerTls.ADestroyRefusedForItsBudgetLeavesTheServerWhole` |
 | `pressure-not-set-at-create`, `pressure-not-changed-by-set-limits` | the configured share never reaches the budget | `ServerLimits.ThePressureShareIsTheBudgets` |
 | `loop-cutil-wrong-loop` | the cutil loop handed back is the first loop's, whichever was asked | `ServerLoops.TheCutilLoopOfARunThreadsLoopRunsWorkOnItsThread` |
 | `outstanding-counts-connections-only` | the outstanding count leaves out listeners and loops | `ServerDestroy.OutstandingIsTheCountDestroyRefusesWith` |

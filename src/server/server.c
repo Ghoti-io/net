@@ -88,14 +88,81 @@ static void unlock(GNIO_Server * s) {
   GCU_MUTEX_UNLOCK(s->lock);
 }
 
+/* The server's own allocator: a block of the budget's with its size in
+ * front, counted in own_bytes as the budget counts it (its size, this header
+ * and the budget's own header). */
+typedef union {
+  size_t size;
+  max_align_t align;
+} OwnHeader;
+
+static size_t own_charge(size_t n) {
+  return n + sizeof(OwnHeader) + gnio_budget_overhead();
+}
+
+static void * own_malloc(void * ctx, size_t n) {
+  GNIO_Server * s = ctx;
+  if (n > SIZE_MAX - sizeof(OwnHeader) - gnio_budget_overhead()) {
+    return NULL;
+  }
+  OwnHeader * h = s->alloc->malloc_fn(s->alloc->ctx, sizeof *h + n);
+  if (!h) {
+    return NULL;
+  }
+  h->size = n;
+  gcu_atomic_size_fetch_add(&s->own_bytes, own_charge(n));
+  return h + 1;
+}
+
+static void own_free(void * ctx, void * p) {
+  GNIO_Server * s = ctx;
+  if (!p) {
+    return;
+  }
+  OwnHeader * h = (OwnHeader *)p - 1;
+  gcu_atomic_size_fetch_sub(&s->own_bytes, own_charge(h->size));
+  s->alloc->free_fn(s->alloc->ctx, h);
+}
+
+static void * own_calloc(void * ctx, size_t count, size_t size) {
+  if (size != 0 && count > SIZE_MAX / size) {
+    return NULL;
+  }
+  void * p = own_malloc(ctx, count * size);
+  if (p) {
+    memset(p, 0, count * size);
+  }
+  return p;
+}
+
+static void * own_realloc(void * ctx, void * p, size_t n) {
+  if (!p) {
+    return own_malloc(ctx, n);
+  }
+  size_t old = ((OwnHeader *)p - 1)->size;
+  void * q = own_malloc(ctx, n);
+  if (!q) {
+    return NULL; // the block is unchanged
+  }
+  memcpy(q, p, old < n ? old : n);
+  own_free(ctx, p);
+  return q;
+}
+
 static void * s_alloc(GNIO_Server * s, size_t n) {
-  return s->alloc->malloc_fn(s->alloc->ctx, n);
+  return own_malloc(s, n);
 }
 
 static void s_free(GNIO_Server * s, void * p) {
-  if (p) {
-    s->alloc->free_fn(s->alloc->ctx, p);
-  }
+  own_free(s, p);
+}
+
+/* Bytes of the budget held by anyone but the server itself: an endpoint
+ * allocated from gnio_server_budget(), for one. */
+static size_t foreign_bytes(GNIO_Server * s) {
+  size_t in_use = gnio_budget_in_use(s->budget);
+  size_t own = gcu_atomic_size_load(&s->own_bytes);
+  return in_use > own ? in_use - own : 0;
 }
 
 static void event(GNIO_Server * s, GNIO_ServerEventKind kind,
@@ -240,10 +307,16 @@ GNIO_Result gnio_server_create(const GNIO_ServerConfig * config,
   (void)gnio_budget_set_pressure(s->budget,
       config->limits.budget_pressure_permille); // validated above
   s->alloc = gnio_budget_allocator(s->budget);
+  s->own.ctx = s;
+  s->own.malloc_fn = own_malloc;
+  s->own.calloc_fn = own_calloc;
+  s->own.realloc_fn = own_realloc;
+  s->own.free_fn = own_free;
+  gcu_atomic_size_store(&s->own_bytes, 0);
   s->limits = config->limits;
   s->timeouts = config->timeouts;
-  gnio_cap_table_init(&s->by_address, s->alloc);
-  gnio_cap_table_init(&s->by_proxy, s->alloc);
+  gnio_cap_table_init(&s->by_address, &s->own);
+  gnio_cap_table_init(&s->by_proxy, &s->own);
   s->timer_start = gcu_loop_timer_start;
   s->accept_start = gcu_loop_accept;
   GCU_MUTEX_CREATE(s->lock);
@@ -275,6 +348,9 @@ size_t gnio_server_outstanding(GNIO_Server * s) {
   lock(s);
   size_t outstanding = outstanding_locked(s);
   unlock(s);
+  if (outstanding == 0 && foreign_bytes(s) > 0) {
+    outstanding = 1; // memory from the server's budget is held elsewhere
+  }
   return outstanding;
 }
 
@@ -288,9 +364,16 @@ GNIO_Result gnio_server_destroy(GNIO_Server * s, size_t * out_outstanding) {
   if (!s) {
     return GNIO_OK;
   }
+  // Everything that can refuse is decided before anything is freed, so a
+  // refused destroy leaves the server whole, and a later one can succeed.
   lock(s);
   size_t outstanding = outstanding_locked(s);
   unlock(s);
+  // While anything else is held, the memory it holds is its own business;
+  // once nothing is, any memory the budget still holds is someone else's.
+  if (outstanding == 0 && foreign_bytes(s) > 0) {
+    outstanding = 1; // memory from the server's budget is held elsewhere
+  }
   if (out_outstanding) {
     *out_outstanding = outstanding;
   }
@@ -305,11 +388,14 @@ GNIO_Result gnio_server_destroy(GNIO_Server * s, size_t * out_outstanding) {
   }
   s->listeners = NULL;
   s_free(s, s->threads);
+  s->threads = NULL;
+  s->thread_count = 0;
   gnio_cap_table_clear(&s->by_address);
   gnio_cap_table_clear(&s->by_proxy);
   if (gnio_budget_destroy(s->budget) != GNIO_OK) {
-    // Something the server allocated is still live: a bug here, not the
-    // caller's. Nothing more is freed, so nothing is freed twice.
+    // The server's own count said it held everything left, and freeing it
+    // left something: a bug here, not the caller's. What was freed is no
+    // longer reachable, so nothing is freed twice.
     return GNIO_ERR_INTERNAL;
   }
   GCU_MUTEX_DESTROY(s->lock);

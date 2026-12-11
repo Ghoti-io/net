@@ -2888,6 +2888,98 @@ TEST(ServerTls, AStopEndsAHandshakeAtOnce) {
 // An endpoint allocated from the server's budget must be destroyed before the
 // server, whose destroy refuses while the budget has anything live: so once
 // the server has stopped, nothing of it may still hold the endpoint.
+// A base allocator that overwrites each block as it is freed, so that a
+// block used after its free reads as garbage rather than as what it held.
+namespace poison {
+std::atomic<size_t> live{0};
+void * m(void *, size_t n) {
+  size_t * h = static_cast<size_t *>(std::malloc(sizeof(max_align_t) + n));
+  if (!h) {
+    return nullptr;
+  }
+  *h = n;
+  live++;
+  return reinterpret_cast<char *>(h) + sizeof(max_align_t);
+}
+void f(void *, void * p) {
+  if (!p) {
+    return;
+  }
+  size_t * h = reinterpret_cast<size_t *>(
+      static_cast<char *>(p) - sizeof(max_align_t));
+  std::memset(h, 0xDD, sizeof(max_align_t) + *h);
+  live--;
+  std::free(h);
+}
+void * c(void * ctx, size_t n, size_t z) {
+  void * p = m(ctx, n * z);
+  if (p) {
+    std::memset(p, 0, n * z);
+  }
+  return p;
+}
+void * r(void * ctx, void * p, size_t n) {
+  if (!p) {
+    return m(ctx, n);
+  }
+  size_t old = *reinterpret_cast<size_t *>(
+      static_cast<char *>(p) - sizeof(max_align_t));
+  void * q = m(ctx, n);
+  if (q) {
+    std::memcpy(q, p, old < n ? old : n);
+    f(ctx, p);
+  }
+  return q;
+}
+} // namespace poison
+
+// The server destroyed before an endpoint allocated from its budget: the
+// destroy refuses before it frees anything, the server stays whole, and once
+// the endpoint is gone a second destroy frees everything, once.
+TEST(ServerTls, ADestroyRefusedForItsBudgetLeavesTheServerWhole) {
+  poison::live = 0;
+  GNIO_Allocator a{nullptr, poison::m, poison::c, poison::r, poison::f};
+  GNIO_ServerConfig sc;
+  gnio_server_config_default(&sc);
+  sc.allocator = &a;
+  GNIO_Server * s = nullptr;
+  ASSERT_EQ(gnio_server_create(&sc, &s), GNIO_OK);
+  ASSERT_EQ(gnio_server_run_threads(s, 1), GNIO_OK);
+  GCU_Socket_Address addr;
+  gcu_socket_address_loopback(&addr, GCU_SOCKET_IPV4, 0);
+  GNIO_ListenerConfig lc;
+  std::memset(&lc, 0, sizeof lc);
+  lc.name = "kept";
+  lc.on_accept = [](void *, const GNIO_ConnInfo *, GNIO_ConnHandler *,
+                     void **) { return GNIO_ERR_REFUSED; };
+  GNIO_Listener * l = nullptr;
+  ASSERT_EQ(gnio_server_listen(s, &addr, &lc, &l), GNIO_OK);
+  GCU_Socket_Address bound;
+  ASSERT_EQ(gnio_listener_address(l, &bound), GNIO_OK);
+
+  tlsfx::Endpoint e(true, 0, false);
+  ASSERT_EQ(e.make(gnio_budget_allocator(gnio_server_budget(s))), GNIO_OK);
+  ASSERT_EQ(gnio_server_stop(s, 0), GNIO_OK);
+  ASSERT_EQ(gnio_server_join(s), GNIO_OK);
+  EXPECT_EQ(gnio_server_outstanding(s), 1u) << "the endpoint's memory";
+
+  size_t out = 0;
+  EXPECT_EQ(gnio_server_destroy(s, &out), GNIO_ERR_REFUSED);
+  EXPECT_EQ(out, 1u);
+  // Still whole: the listener's address and the count read as before.
+  GCU_Socket_Address again;
+  EXPECT_EQ(gnio_listener_address(l, &again), GNIO_OK);
+  EXPECT_EQ(again.port, bound.port);
+  EXPECT_EQ(gnio_server_outstanding(s), 1u);
+  EXPECT_EQ(gnio_server_destroy(s, &out), GNIO_ERR_REFUSED) << "twice";
+
+  ASSERT_EQ(gnio_tls_endpoint_destroy(e.ep, &out), GNIO_OK) << out;
+  e.ep = nullptr;
+  EXPECT_EQ(gnio_server_outstanding(s), 0u);
+  EXPECT_EQ(gnio_server_destroy(s, &out), GNIO_OK) << out;
+  EXPECT_EQ(poison::live.load(), 0u) << "every block freed, once";
+}
+
 TEST(ServerTls, AStoppedServersEndpointCanGoFirst) {
   tlsfx::Endpoint e(true, 0, false);
   Fixture f;
