@@ -1082,6 +1082,13 @@ plant rotation-keyring-unwiped src/tls/endpoint.c testTicket_rotation \
   '  (void)gsec_wipe(next, next_size);' \
   '  (void)next_size;'
 
+# A suspended handshake is not counted as handshaking, so a stop tells the
+# protocol rather than ending it, and waits for the fetch.
+plant stop-skips-suspended src/conn/conn.c testServer \
+  'ServerTls.AStopEndsASuspendedHandshakeAtOnce' \
+  '  return c && c->tls && !c->tls_ready && !c->ended;' \
+  '  return c && c->tls && !c->tls_ready && !c->ended && !c->suspended;'
+
 count_leak() {
   plant "count-leak-$(printf %s "$1" | tr 'A-Z_' 'a-z-')" src/conn/conn.c "$2" \
     "$3" \

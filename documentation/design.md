@@ -1708,6 +1708,7 @@ rules out:
 | `server-handshake-deadline-shortened` | the server hands its connections a hundredth of its handshake time | `ServerTls.TheHandshakeMustCompleteInTheServersTime` |
 | `responders-not-passed` | the settings' responders ref never reaches the context, so an answer signed by a locally trusted responder is from an unknown signer | `TlsSuspension.ALocallyTrustedResponderDecidesTheCheck` |
 | `rotation-keyring-unwiped` | the keyring a rotation builds is freed without being wiped | `TicketRotation.TheKeyringBuiltIsWipedBeforeItIsFreed` |
+| `stop-skips-suspended` | a handshake suspended on a fetch is not counted as handshaking, so a stop tells the protocol and waits rather than ending it | `ServerTls.AStopEndsASuspendedHandshakeAtOnce` |
 | `count-leak-<reason>` | the handshake count is not given back on an end for that reason; one plant for each of io, reset, closed, local, handshake-deadline, tls-failed, oom and stopped | `TlsHandshake.CountReturnsOn*`, and `ServerTls.AStopEndsAHandshakeAtOnce` for stopped |
 | `accessor-peer-chain-invalid`, `accessor-revocation-empty`, `accessor-alert-zero` | an accessor answers nothing instead of `tls`'s answer | `TlsSuspension.AnAnsweredFetchCompletesTheHandshake`, `TlsSuspension.AnUnavailableFetchRefusesUnderHardMode` |
 | `nist-touches-other-field` | the NIST preset changes a field it does not own | `TlsSettings.NistPresetHasNoChaChaAndNoX25519` |

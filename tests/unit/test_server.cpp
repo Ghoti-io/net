@@ -2881,10 +2881,21 @@ struct TlsClient {
   GTLS_Context * ctx = nullptr;
   GTLS_Conn * conn = nullptr;
   std::string plain;
-  explicit TlsClient(const char * host = "toy.test") {
+  const void * chain[1] = {nullptr};
+  size_t chain_len[1] = {0};
+  // @p with_cert presents the test client certificate when asked for one.
+  explicit TlsClient(const char * host = "toy.test", bool with_cert = false) {
     gtls_context_config_default(&cfg);
     cfg.role = GTLS_ROLE_CLIENT;
     cfg.trust = tlsfx::pki().trust;
+    if (with_cert) {
+      chain[0] = tlsfx::pki().client.data();
+      chain_len[0] = tlsfx::pki().client.size();
+      cfg.chain = chain;
+      cfg.chain_lens = chain_len;
+      cfg.chain_count = 1;
+      cfg.key = tlsfx::pki().client_key;
+    }
     EXPECT_EQ(gtls_context_new(nullptr, &cfg, &ctx), GTLS_OK);
     EXPECT_EQ(gtls_conn_new(ctx, host, std::strlen(host), &conn), GTLS_OK);
     EXPECT_EQ(gtls_conn_start(conn), GTLS_OK);
@@ -3051,6 +3062,56 @@ TEST(ServerTls, AStopEndsAHandshakeAtOnce) {
   EXPECT_EQ(f.peer(0)->end, GNIO_END_STOPPED);
   EXPECT_FALSE(f.peer(0)->told_stop) << "a protocol not yet open was told";
   EXPECT_TRUE(eventually([&] { return stats_of(f.s).handshakes == 0; }));
+}
+
+// A stop while a handshake is suspended on a revocation fetch ends it at
+// once, cancels the fetch, and gives the handshake count back.
+TEST(ServerTls, AStopEndsASuspendedHandshakeAtOnce) {
+  GNIO_ScriptFetcher * fetcher = nullptr;
+  ASSERT_EQ(gnio_script_fetcher_create(nullptr, nullptr,
+      GNIO_SCRIPT_FETCH_NEVER, 0, &fetcher), GNIO_OK);
+  GNIO_TlsRef * trust = nullptr;
+  ASSERT_EQ(gnio_tls_ref_create(nullptr, tlsfx::pki().trust, nullptr, nullptr,
+      &trust), GNIO_OK);
+  {
+    tlsfx::Endpoint e(true, 0, false);
+    e.settings.trust = trust;
+    e.settings.fetcher = gnio_script_fetcher_fetcher(fetcher);
+    e.sc->cfg.client_auth = GTLS_CLIENT_AUTH_REQUIRE;
+    e.sc->cfg.revocation_fetch = GTLS_REVOCATION_FETCH_ON;
+    ASSERT_EQ(e.make(), GNIO_OK);
+    Fixture f;
+    f.make();
+    f.add_loop();
+    GNIO_ListenerConfig c = f.listener_config();
+    c.tls = e.ep;
+    GCU_Socket_Address a = f.listen(&c);
+    TlsClient t("toy.test", true);
+    ASSERT_TRUE(t.sock.connect_to(a));
+    ASSERT_TRUE(f.wait_accepted(1));
+    // The client's flight, its certificate included, reaches the server,
+    // which suspends to fetch evidence for it.
+    for (int i = 0; i < 5 && !gtls_conn_is_connected(t.conn); i++) {
+      t.step(1000);
+    }
+    t.flush();
+    ASSERT_TRUE(eventually([&] {
+      return gnio_script_fetcher_counts(fetcher).starts == 1;
+    })) << "the handshake did not suspend";
+    EXPECT_FALSE(f.peer(0)->ended);
+    auto t0 = std::chrono::steady_clock::now();
+    ASSERT_EQ(gnio_server_stop(f.s, 60000), GNIO_OK);
+    ASSERT_TRUE(f.wait_ended(0));
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 5s)
+        << "the stop waited for the fetch";
+    EXPECT_EQ(f.peer(0)->end, GNIO_END_STOPPED);
+    EXPECT_FALSE(f.peer(0)->told_stop) << "a protocol not yet open was told";
+    EXPECT_TRUE(eventually([&] { return stats_of(f.s).handshakes == 0; }));
+    EXPECT_EQ(gnio_script_fetcher_counts(fetcher).cancels, 1u);
+  }
+  EXPECT_EQ(gnio_script_fetcher_counts(fetcher).pending, 0u);
+  EXPECT_EQ(gnio_tls_ref_release(trust), GNIO_OK);
+  gnio_script_fetcher_destroy(fetcher);
 }
 
 // An endpoint allocated from the server's budget must be destroyed before the
