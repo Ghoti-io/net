@@ -353,7 +353,8 @@ GNIO_API GNIO_Result gnio_tls_endpoint_swap(GNIO_TlsEndpoint * endpoint,
  * dropped and its bytes in the endpoint are wiped. A context built before
  * this keeps its own copy of the keyring, the dropped key among it, until
  * the last connection started under it ends and it is freed (`tls` wipes
- * it then).
+ * it then). The keyring is built in a block from the endpoint's allocator,
+ * wiped before it is freed.
  *
  * @param endpoint The endpoint.
  * @param key The new key; copied.

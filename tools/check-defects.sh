@@ -1076,6 +1076,12 @@ plant responders-not-passed src/tls/endpoint.c testTls_suspension \
   '  cfg->revocation_responders = NULL;
   cfg->revocation_responder_count = 0;'
 
+# The keyring a rotation builds is freed without being wiped.
+plant rotation-keyring-unwiped src/tls/endpoint.c testTicket_rotation \
+  'TicketRotation.TheKeyringBuiltIsWipedBeforeItIsFreed' \
+  '  (void)gsec_wipe(next, next_size);' \
+  '  (void)next_size;'
+
 count_leak() {
   plant "count-leak-$(printf %s "$1" | tr 'A-Z_' 'a-z-')" src/conn/conn.c "$2" \
     "$3" \

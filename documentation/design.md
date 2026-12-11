@@ -1298,7 +1298,12 @@ opens with every unexpired one, and refuses a ticket whose age has reached its
 lifetime; so a ticket sealed under an old key just before `s` opens for its
 whole lifetime, and no longer, and the cut needs no second added. Keys
 dropped are wiped (`gsec_wipe`) in the endpoint's keyring; `tls` wipes its
-own copy when a context is freed. A context built before the rotation keeps
+own copy when a context is freed. The new keyring is built in a block from
+the endpoint's allocator rather than on the stack, and wiped before it is
+freed, so that the wipe is something a caller's allocator can see (a stack
+copy's wipe is not observable from outside, and a test could not tell it
+from none); a rotation whose block cannot be had is `GNIO_ERR_OOM` and
+changes nothing. A context built before the rotation keeps
 its keyring, the dropped key among it, until it is freed, which is when the
 last connection started under it ends: the endpoint cannot reach into a
 context a connection holds. So a dropped key's bytes stay in memory as long
@@ -1702,6 +1707,7 @@ rules out:
 | `fetcher-not-copied` | the endpoint keeps the caller's fetcher pointer, so a later rotation reads the caller's struct | `TlsSettings.TheFetcherIsCopiedForLaterContexts` |
 | `server-handshake-deadline-shortened` | the server hands its connections a hundredth of its handshake time | `ServerTls.TheHandshakeMustCompleteInTheServersTime` |
 | `responders-not-passed` | the settings' responders ref never reaches the context, so an answer signed by a locally trusted responder is from an unknown signer | `TlsSuspension.ALocallyTrustedResponderDecidesTheCheck` |
+| `rotation-keyring-unwiped` | the keyring a rotation builds is freed without being wiped | `TicketRotation.TheKeyringBuiltIsWipedBeforeItIsFreed` |
 | `count-leak-<reason>` | the handshake count is not given back on an end for that reason; one plant for each of io, reset, closed, local, handshake-deadline, tls-failed, oom and stopped | `TlsHandshake.CountReturnsOn*`, and `ServerTls.AStopEndsAHandshakeAtOnce` for stopped |
 | `accessor-peer-chain-invalid`, `accessor-revocation-empty`, `accessor-alert-zero` | an accessor answers nothing instead of `tls`'s answer | `TlsSuspension.AnAnsweredFetchCompletesTheHandshake`, `TlsSuspension.AnUnavailableFetchRefusesUnderHardMode` |
 | `nist-touches-other-field` | the NIST preset changes a field it does not own | `TlsSettings.NistPresetHasNoChaChaAndNoX25519` |

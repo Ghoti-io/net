@@ -551,6 +551,14 @@ GNIO_Result gnio_tls_endpoint_rotate_ticket_key(GNIO_TlsEndpoint * ep,
   if (!ep || !key) {
     return GNIO_ERR_INVALID;
   }
+  // The keyring being made is key material: it is taken from the
+  // endpoint's allocator rather than the stack, so that the wipe before it
+  // is given back is something a caller's allocator can see.
+  const size_t next_size = GTLS_TICKET_KEYS_MAX * sizeof(GTLS_TicketKey);
+  GTLS_TicketKey * next = ep->alloc->malloc_fn(ep->alloc->ctx, next_size);
+  if (!next) {
+    return GNIO_ERR_OOM;
+  }
   lock(ep);
   uint32_t lifetime = ep->settings.config->ticket_lifetime
       ? ep->settings.config->ticket_lifetime
@@ -560,8 +568,7 @@ GNIO_Result gnio_tls_endpoint_rotate_ticket_key(GNIO_TlsEndpoint * ep,
   int64_t s = key->not_before > now_unix ? key->not_before : now_unix;
   int64_t cut = s > INT64_MAX - (int64_t)lifetime ? INT64_MAX
                                                   : s + (int64_t)lifetime;
-  GTLS_TicketKey next[GTLS_TICKET_KEYS_MAX];
-  memset(next, 0, sizeof next);
+  memset(next, 0, next_size);
   next[0] = *key;
   size_t n = 1;
   GNIO_Result r = GNIO_OK;
@@ -593,8 +600,9 @@ GNIO_Result gnio_tls_endpoint_rotate_ticket_key(GNIO_TlsEndpoint * ep,
     keys_set(ep, next, n);
     old = make_current(ep, t);
   }
-  (void)gsec_wipe(next, sizeof next);
+  (void)gsec_wipe(next, next_size);
   unlock(ep);
+  ep->alloc->free_fn(ep->alloc->ctx, next);
   if (old) {
     ctx_free(old);
   }

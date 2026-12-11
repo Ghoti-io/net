@@ -12,6 +12,8 @@
 
 #include "tls_fixture.h"
 
+#include <cstdlib>
+#include <map>
 #include <memory>
 
 using namespace tlsfx;
@@ -212,6 +214,72 @@ TEST(TicketRotation, TheBoundariesAreTheRotationsSecond) {
   ASSERT_EQ(count, 2u);
   EXPECT_EQ(ring[1].not_after, B + 100 + L)
       << "the cut ran from the new key's not_before";
+}
+
+// The keyring a rotation builds is key material: it comes from the
+// endpoint's allocator and is wiped before it is given back. An allocator
+// that reads each block of that size as it is freed sees only zeros.
+namespace wipe {
+const size_t kRing = GTLS_TICKET_KEYS_MAX * sizeof(GTLS_TicketKey);
+std::map<void *, size_t> sizes;
+size_t rings_freed = 0;
+size_t rings_unwiped = 0;
+GNIO_Allocator make() {
+  GNIO_Allocator a = *gnio_allocator_default();
+  a.ctx = nullptr;
+  a.malloc_fn = [](void *, size_t n) -> void * {
+    void * p = std::malloc(n ? n : 1);
+    sizes[p] = n;
+    return p;
+  };
+  a.calloc_fn = [](void *, size_t c, size_t n) -> void * {
+    void * p = std::calloc(c ? c : 1, n ? n : 1);
+    sizes[p] = c * n;
+    return p;
+  };
+  a.realloc_fn = [](void *, void * p, size_t n) -> void * {
+    sizes.erase(p);
+    void * q = std::realloc(p, n ? n : 1);
+    sizes[q] = n;
+    return q;
+  };
+  a.free_fn = [](void *, void * p) {
+    if (!p) {
+      return;
+    }
+    auto it = sizes.find(p);
+    if (it != sizes.end() && it->second == kRing) {
+      rings_freed++;
+      const unsigned char * b = static_cast<const unsigned char *>(p);
+      for (size_t i = 0; i < kRing; i++) {
+        if (b[i] != 0) {
+          rings_unwiped++;
+          break;
+        }
+      }
+    }
+    sizes.erase(p);
+    std::free(p);
+  };
+  return a;
+}
+} // namespace wipe
+
+TEST(TicketRotation, TheKeyringBuiltIsWipedBeforeItIsFreed) {
+  wipe::sizes.clear();
+  wipe::rings_freed = 0;
+  wipe::rings_unwiped = 0;
+  GNIO_Allocator a = wipe::make();
+  {
+    Endpoint e(true, 0, false);
+    ASSERT_EQ(e.make(&a), GNIO_OK);
+    GTLS_TicketKey k = make_key('A', B, B + 1000);
+    ASSERT_EQ(gnio_tls_endpoint_rotate_ticket_key(e.ep, &k, B), GNIO_OK);
+    GTLS_TicketKey m = make_key('M', B, B + 1000);
+    ASSERT_EQ(gnio_tls_endpoint_rotate_ticket_key(e.ep, &m, B), GNIO_OK);
+  }
+  EXPECT_EQ(wipe::rings_freed, 2u) << "the keyring was not on the allocator";
+  EXPECT_EQ(wipe::rings_unwiped, 0u) << "key bytes were freed unwiped";
 }
 
 TEST(TicketRotation, PastEightKeysIsRefusedAndChangesNothing) {
