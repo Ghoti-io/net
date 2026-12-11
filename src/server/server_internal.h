@@ -149,6 +149,9 @@ struct GNIO_Server {
   // to make the start fail.
   GCU_Loop_Result (*accept_start)(GCU_Loop * loop, GCU_Loop_Op * op,
       GCU_Socket * listener);
+  // How a connection shed from the backlog is reset and closed, after it
+  // was counted: gnio_server_shed_close(); a test wraps it to see the order.
+  void (*shed_close)(GNIO_Server * server, intptr_t handle);
 };
 
 /* ---- The link (link.c) -------------------------------------------------- */
@@ -195,6 +198,11 @@ GNIO_INTERNAL_API GNIO_Link * gnio_link_next(const GNIO_Link * link);
 
 /** Close a socket at once with a reset (`SO_LINGER` 0). */
 GNIO_INTERNAL_API void gnio_server_reset_socket(GCU_Socket * sock);
+
+/** Reset and close a connection taken from the backlog by its native
+ *  handle (a descriptor, or a SOCKET on Windows). */
+GNIO_INTERNAL_API void gnio_server_shed_close(GNIO_Server * server,
+    intptr_t handle);
 
 /** A link is gone: return its counts and its cap. Any thread. */
 GNIO_INTERNAL_API void gnio_server_link_gone(GNIO_Server * server,

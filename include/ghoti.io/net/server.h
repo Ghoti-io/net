@@ -184,8 +184,13 @@ typedef enum GNIO_ServerEventKind {
   /** An accept failed for want of a resource; the listener pauses
    *  `delay_ms` before the next. */
   GNIO_SERVER_EVENT_ACCEPT_BACKOFF = 1,
-  /** An accept failed in a way that means the listening socket itself is
-   *  unusable; the listener is closed. */
+  /** The listener is closed: an accept failed in a way that means the
+   *  listening socket itself is unusable, or a failed accept could be
+   *  neither paused (no memory for the pause's timer) nor retried at once
+   *  without spinning. `os_error` is the accept's error. The listening
+   *  socket has been closed by the time this is reported, so a client
+   *  connecting afterwards is refused by the system. Listening again with
+   *  gnio_server_listen() is the recovery. */
   GNIO_SERVER_EVENT_LISTENER_FAILED,
 } GNIO_ServerEventKind;
 

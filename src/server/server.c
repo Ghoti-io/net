@@ -326,6 +326,7 @@ GNIO_Result gnio_server_create(const GNIO_ServerConfig * config,
   gnio_cap_table_init(&s->by_proxy, &s->own);
   s->timer_start = gcu_loop_timer_start;
   s->accept_start = gcu_loop_accept;
+  s->shed_close = gnio_server_shed_close;
   GCU_MUTEX_CREATE(s->lock);
   GCU_MUTEX_CREATE(s->thread_lock);
   *out_server = s;
@@ -1026,10 +1027,23 @@ static void listener_close(GNIO_Listener * l) {
 
 static void arm_accept(GNIO_Listener * l);
 
-/* Pause the listener after a failed accept. @p from_start says the accept
- * could not even start, so an accept started again at once would fail the
- * same way, synchronously. */
-static void backoff(GNIO_Listener * l, int os_error, bool from_start) {
+/* Close @p l, and when @p report, report it failed with @p os_error. The
+ * event comes after the close: nothing of the listener's is pending here, so
+ * its socket is closed by then, and a client that connects after the event
+ * is refused by the system. */
+static void listener_fail(GNIO_Listener * l, bool report, int os_error) {
+  listener_close(l);
+  if (report) {
+    event(l->server, GNIO_SERVER_EVENT_LISTENER_FAILED, l, os_error, 0);
+  }
+}
+
+/* Pause the listener after a failed accept. @p shed says the accept failed
+ * for its socket's memory and the backlog was shed: an accept started again
+ * at once then waits for a new connection rather than failing again at once.
+ * It is false when the accept could not even start, and for every other
+ * failure (descriptors short, say), which leaves the backlog as it was. */
+static void backoff(GNIO_Listener * l, int os_error, bool shed) {
   GNIO_Server * s = l->server;
   l->backoff_ms = l->backoff_ms == 0 ? BACKOFF_FIRST_MS
       : l->backoff_ms >= BACKOFF_MAX_MS / 2 ? BACKOFF_MAX_MS
@@ -1043,20 +1057,21 @@ static void backoff(GNIO_Listener * l, int os_error, bool from_start) {
   if (r == GCU_LOOP_OK) {
     return;
   }
-  if (r == GCU_LOOP_ERR_OOM && !from_start) {
+  if (r == GCU_LOOP_ERR_OOM && shed) {
     // No memory for the pause's timer (the loop's timer queue could not
     // grow). The loop is not going away, so the listener stays: it accepts
-    // again at once instead of pausing, which retries without a pause only
-    // while the timer cannot be started, and sheds the backlog each time.
+    // again at once instead of pausing. The backlog was just shed, so that
+    // accept waits for the next connection (and sheds it in turn) rather
+    // than failing again at once: no spin.
     arm_accept(l);
     return;
   }
-  if (r == GCU_LOOP_ERR_OOM) {
-    // Neither an accept nor a timer can be started: nothing would ever
-    // wake the listener again, so it fails, and says so.
-    event(s, GNIO_SERVER_EVENT_LISTENER_FAILED, l, os_error, 0);
-  }
-  listener_close(l); // otherwise the loop is going away
+  // No pause can be timed (or the loop is going away), and an accept again
+  // at once would fail the same way (it could not start, or the backlog
+  // that failed it is still there): it would spin, or nothing would wake
+  // the listener again. So it fails, and says so; the caller may listen
+  // again.
+  listener_fail(l, r == GCU_LOOP_ERR_OOM, os_error);
 }
 
 static GNIO_AcceptError classify(GCU_Loop_Result status, int e);
@@ -1077,11 +1092,27 @@ static void shed_one(GNIO_Server * s) {
   unlock(s);
 }
 
+void gnio_server_shed_close(GNIO_Server * s, intptr_t handle) {
+  (void)s;
+  // A reset rather than a FIN, as for any refused connection.
+  struct linger lg = {1, 0};
+#ifdef _WIN32
+  SOCKET c = (SOCKET)handle;
+  (void)setsockopt(c, SOL_SOCKET, SO_LINGER, (const char *)&lg, sizeof lg);
+  (void)closesocket(c);
+#else
+  int c = (int)handle;
+  (void)setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+  (void)close(c);
+#endif
+}
+
 static void shed_backlog(GNIO_Listener * l) {
   GNIO_Server * s = l->server;
 #ifdef _WIN32
   // TODO(windows): written from Winsock's documented accept and SO_LINGER;
   // no test here makes the loop's AcceptEx allocation fail under wine.
+  // (Winsock sockets are not inherited by a child unless asked to be.)
   SOCKET ls = (SOCKET)gcu_socket_native(l->sock);
   for (size_t i = 0; i < SHED_MAX; i++) {
     SOCKET c = accept(ls, NULL, NULL);
@@ -1089,9 +1120,7 @@ static void shed_backlog(GNIO_Listener * l) {
       break;
     }
     shed_one(s);
-    struct linger lg = {1, 0};
-    (void)setsockopt(c, SOL_SOCKET, SO_LINGER, (const char *)&lg, sizeof lg);
-    (void)closesocket(c);
+    s->shed_close(s, (intptr_t)c);
   }
 #else
   int ls = (int)gcu_socket_native(l->sock);
@@ -1110,10 +1139,14 @@ static void shed_backlog(GNIO_Listener * l) {
       }
       break; // the backlog is empty, or descriptors are short as well
     }
+#ifndef __linux__
+    // Without accept4 the descriptor is open to a fork and exec in another
+    // thread until this; held for a moment only, but set as at once as can
+    // be. TODO(portability): runs on no platform tested here.
+    (void)fcntl(c, F_SETFD, FD_CLOEXEC);
+#endif
     shed_one(s);
-    struct linger lg = {1, 0};
-    (void)setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
-    (void)close(c);
+    s->shed_close(s, (intptr_t)c);
     errno = saved;
   }
 #endif
@@ -1146,10 +1179,9 @@ static void arm_accept(GNIO_Listener * l) {
     shed_backlog(l);
   }
   if (classify(r, e) == GNIO_ACCEPT_FATAL) {
-    event(s, GNIO_SERVER_EVENT_LISTENER_FAILED, l, e, 0);
-    listener_close(l);
+    listener_fail(l, true, e);
   } else {
-    backoff(l, e, true);
+    backoff(l, e, false);
   }
 }
 
@@ -1408,11 +1440,10 @@ static void accept_done(GCU_Loop_Op * op, void * ud) {
     arm_accept(l);
     break;
   case GNIO_ACCEPT_BACKOFF:
-    backoff(l, e, false);
+    backoff(l, e, r->status == GCU_LOOP_ERR_OOM);
     break;
   case GNIO_ACCEPT_FATAL:
-    event(s, GNIO_SERVER_EVENT_LISTENER_FAILED, l, e, 0);
-    listener_close(l);
+    listener_fail(l, true, e);
     break;
   }
 }

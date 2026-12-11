@@ -539,7 +539,7 @@ plant listener-stops-on-cap src/server/server.c testServer \
 plant emfile-spins src/server/server.c testServer \
   'ServerBackoff.AnAcceptOutOfDescriptorsPausesDoublesToASecondAndResets' \
   '  case GNIO_ACCEPT_BACKOFF:
-    backoff(l, e, false);' \
+    backoff(l, e, r->status == GCU_LOOP_ERR_OOM);' \
   '  case GNIO_ACCEPT_BACKOFF:
     arm_accept(l);'
 
@@ -557,8 +557,61 @@ plant accept-oom-left-in-backlog src/server/server.c testServer \
 # if the loop were going away: it never accepts again.
 plant pause-timer-oom-closes-listener src/server/server.c testServer \
   'ServerBackoff.APauseWhoseTimerCannotStartKeepsTheListener' \
-  '  if (r == GCU_LOOP_ERR_OOM && !from_start) {' \
-  '  if (r == GCU_LOOP_ERR_OOM && !from_start && false) {'
+  '  if (r == GCU_LOOP_ERR_OOM && shed) {' \
+  '  if (r == GCU_LOOP_ERR_OOM && shed && false) {'
+
+# Descriptors short and the pause's timer refused: the listener accepts again
+# at once, as after a memory shed, with the connection still in the backlog,
+# and spins.
+plant emfile-timer-oom-spins src/server/server.c testServer \
+  'ServerBackoff.ADescriptorShortageWhosePauseCannotBeTimedFailsTheListener' \
+  '    backoff(l, e, r->status == GCU_LOOP_ERR_OOM);' \
+  '    backoff(l, e, true);'
+
+# A listener is reported failed before its socket is closed: a client that
+# connects on the event is taken into a backlog nobody will accept.
+plant listener-failed-before-close src/server/server.c testServer \
+  'ServerBackoff.AnAcceptThatCannotStartOnABadSocketFailsTheListener' \
+  '  listener_close(l);
+  if (report) {
+    event(l->server, GNIO_SERVER_EVENT_LISTENER_FAILED, l, os_error, 0);
+  }' \
+  '  if (report) {
+    event(l->server, GNIO_SERVER_EVENT_LISTENER_FAILED, l, os_error, 0);
+  }
+  listener_close(l);'
+
+# One shed takes a single connection: a backlog is reset one per pause.
+plant shed-takes-one src/server/server.c testServer \
+  'ServerBackoff.AShedTakesSixtyFourAtOnceAndResetsEachCounted' \
+  '#define SHED_MAX 64' \
+  '#define SHED_MAX 1'
+
+# A shed connection is closed without SO_LINGER: its client sees a FIN, as
+# if it had been served.
+plant shed-closes-without-reset src/server/server.c testServer \
+  'ServerBackoff.AShedTakesSixtyFourAtOnceAndResetsEachCounted' \
+  '  int c = (int)handle;
+  (void)setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);' \
+  '  int c = (int)handle;
+  (void)lg;'
+
+# A shed connection is counted only after it is reset, so a client can see
+# the reset before an operator sees the count.
+plant shed-counted-after-reset src/server/server.c testServer \
+  'ServerBackoff.AShedTakesSixtyFourAtOnceAndResetsEachCounted' \
+  '    shed_one(s);
+    s->shed_close(s, (intptr_t)c);
+    errno = saved;' \
+  '    s->shed_close(s, (intptr_t)c);
+    shed_one(s);
+    errno = saved;'
+
+# A shed descriptor is open to a child's exec while it is held.
+plant shed-inheritable src/server/server.c testServer \
+  'ServerBackoff.AShedTakesSixtyFourAtOnceAndResetsEachCounted' \
+  '    int c = accept4(ls, NULL, NULL, SOCK_CLOEXEC);' \
+  '    int c = accept4(ls, NULL, NULL, 0);'
 
 # The socket transport counts a write the loop has not finished as passed
 # on: the FIN can overtake the last part of a large answer.

@@ -773,15 +773,35 @@ POSIX `accept`, the Linux accept(2) page and Winsock's error codes:
   handled is reset with the backlog, even if memory has just come back: it is
   told at once, like any refused connection, and its next try is accepted.
 
+  The shed is the memory refusal, not an admission decision, and three
+  things follow. It applies no listener policy: a PROXY header is not read,
+  and `max_connections` and the per-address caps are not consulted, since
+  nothing is admitted. Every connection it resets is counted in
+  `refused_memory`, whatever a policy would have said of it. And it holds
+  each descriptor only between its accept and its reset; on Linux it is
+  accepted close-on-exec (`accept4` with `SOCK_CLOEXEC`), and on other POSIX
+  systems `FD_CLOEXEC` is set on it at once, which leaves a moment in which a
+  fork and exec in another thread could inherit it (no platform tested here
+  takes that path). On Windows a socket is not inherited unless asked to be.
+
   The pause itself needs a timer, and cutil's loop refuses to start one when
   its timer queue cannot grow. That is memory again, not the loop going
-  away, so the listener is not closed: it accepts again at once instead of
-  pausing. While both the timer and the accept's memory are refused, that
-  retries without a pause (shedding the backlog each time), which costs
-  processor time while memory is short but keeps the listener; a listener
-  given up would never accept again. Only when an accept cannot even start
-  and no timer can be started either, so that nothing would ever wake the
-  listener, does it fail, reported as `GNIO_SERVER_EVENT_LISTENER_FAILED`.
+  away, so after a memory refusal the listener is not closed: it accepts
+  again at once instead of pausing. The backlog was just shed, so that
+  accept waits for the next connection and sheds it in turn: it does not
+  spin, and the listener is kept, since a listener given up would never
+  accept again. Any other failure whose pause cannot be timed is different:
+  a descriptor shortage (`EMFILE`, `ENFILE`) leaves its connection in the
+  backlog, so an accept again at once would fail again at once, a spin; and
+  an accept that could not even start would fail the same way synchronously,
+  with nothing to wake the listener later. In both the listener fails,
+  reported once as `GNIO_SERVER_EVENT_LISTENER_FAILED` with the accept's
+  error, and closes, so its clients are refused by the system rather than
+  left waiting. That is a decision, not a gap: net cannot time a retry
+  without a timer, and a retry on every loop turn instead (`gcu_loop_post`
+  allocates nothing) would be the same spin at the loop's rate. The caller,
+  told by the event, recovers by listening again with `gnio_server_listen`
+  once memory allows, which is the rearm.
 
   The other reading was that leaving the connection in the backlog is
   backpressure: the socket cannot be made without memory, so the connection
@@ -1527,7 +1547,13 @@ rules out:
 | `listener-stops-on-cap` | a refused connection leaves the listener unarmed | `ServerCaps.TheTotalCapRefusesAndTheListenerGoesOn` |
 | `emfile-spins` | out of descriptors, the listener accepts again at once | `ServerBackoff.AnAcceptOutOfDescriptorsPausesDoublesToASecondAndResets` |
 | `accept-oom-left-in-backlog` | an accept refused for memory leaves the connection in the backlog, its client answered by nothing | `ServerBackoff.AConnectionWaitingOnMemoryIsResetNotLeftSilent` |
-| `pause-timer-oom-closes-listener` | a pause whose timer cannot be started for memory closes the listener for good | `ServerBackoff.APauseWhoseTimerCannotStartKeepsTheListener` |
+| `pause-timer-oom-closes-listener` | after a memory shed, a pause whose timer cannot be started closes the listener for good | `ServerBackoff.APauseWhoseTimerCannotStartKeepsTheListener` |
+| `emfile-timer-oom-spins` | out of descriptors with the pause's timer refused, the listener accepts again at once and spins | `ServerBackoff.ADescriptorShortageWhosePauseCannotBeTimedFailsTheListener` |
+| `listener-failed-before-close` | a listener is reported failed before its socket is closed, so a client connecting on the event waits in a backlog nobody accepts | `ServerBackoff.AnAcceptThatCannotStartOnABadSocketFailsTheListener` |
+| `shed-takes-one` | one shed takes a single connection, so a backlog is reset one per pause | `ServerBackoff.AShedTakesSixtyFourAtOnceAndResetsEachCounted` |
+| `shed-closes-without-reset` | a shed connection is closed without `SO_LINGER`, so its client sees a FIN | the same |
+| `shed-counted-after-reset` | a shed connection is counted after its reset | the same |
+| `shed-inheritable` | a shed descriptor is accepted without close-on-exec | the same |
 | `proxy-from-unlisted-source` | a source list's prefix is compared only to its last whole byte, so a source one bit outside a /9 is taken | `ServerProxy.ASourceOneBitOutsideItsPrefixIsRefused` |
 | `proxy-unnamed-client-per-address` | a header naming no client is counted against the proxy's address under the per-address cap | `ServerProxy.HeadersNamingNoClientAreCountedAgainstTheProxy` |
 | `proxy-sniffed` | bytes that are not a PROXY header are taken for a client that sent none | `ServerProxy.ANoHeaderConnectionIsRefusedNotGuessed` |

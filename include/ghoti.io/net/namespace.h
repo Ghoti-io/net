@@ -243,6 +243,7 @@
 #define gnio_server_link_gone GHOTIIO_NET(gnio_server_link_gone)
 #define gnio_server_link_taken GHOTIIO_NET(gnio_server_link_taken)
 #define gnio_server_reset_socket GHOTIIO_NET(gnio_server_reset_socket)
+#define gnio_server_shed_close GHOTIIO_NET(gnio_server_shed_close)
 #define gnio_server_take_client GHOTIIO_NET(gnio_server_take_client)
 #define gnio_tls_ctx_context GHOTIIO_NET(gnio_tls_ctx_context)
 #define gnio_tls_ctx_fetcher GHOTIIO_NET(gnio_tls_ctx_fetcher)

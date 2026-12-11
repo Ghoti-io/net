@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -244,6 +245,9 @@ struct TestLoop {
   bool running = true;
   bool gated = false;     // a running loop that waits for open_gate() first
   bool gate_open = false;
+  // The cutil loop's allocator, which an accepted socket's memory comes
+  // from; NULL for the default.
+  const GNIO_Allocator * alloc = nullptr;
 
   void start(GNIO_Server * s, bool run) {
     server = s;
@@ -251,7 +255,7 @@ struct TestLoop {
     th = std::thread([this] {
       GCU_Loop * g = nullptr;
       GNIO_Loop * l = nullptr;
-      if (gcu_loop_create(&g, nullptr) == GCU_LOOP_OK) {
+      if (gcu_loop_create(&g, alloc) == GCU_LOOP_OK) {
         gcu = g;
         if (gnio_server_attach_loop(server, g, &l) == GNIO_OK) {
           loop = l;
@@ -389,6 +393,8 @@ struct Fixture {
   std::atomic<int> stopped_calls{0}; // on_stopped calls
   std::chrono::steady_clock::time_point stopped_at; // the last (m)
   uint64_t staged_linger_ms = 5000; // ...with this time bound
+  // Called on the loop's thread with each event, before it is recorded.
+  std::function<void(const GNIO_ServerEvent &)> on_event_hook;
 
   Fixture() = default;
   Fixture(const Fixture &) = delete;
@@ -402,6 +408,9 @@ struct Fixture {
     cfg->ctx = this;
     cfg->on_event = [](void * ctx, const GNIO_ServerEvent * e) {
       Fixture * f = static_cast<Fixture *>(ctx);
+      if (f->on_event_hook) {
+        f->on_event_hook(*e);
+      }
       {
         std::lock_guard<std::mutex> lk(f->m);
         f->events.push_back(*e);
@@ -1066,13 +1075,28 @@ TEST(ServerBackoff, AnAcceptThatCannotStartOnABadSocketFailsTheListener) {
   g_accept_errno = EBADF;
 #endif
   g_accept_fail = 1;
+  // A client connecting while the failure is reported is refused: the
+  // listening socket is closed before the event.
+  std::promise<GCU_Socket_Address> where;
+  std::shared_future<GCU_Socket_Address> bound = where.get_future().share();
+  std::atomic<int> during{-1}; // 1 connected, 0 refused
+  f.on_event_hook = [&](const GNIO_ServerEvent & e) {
+    if (e.kind != GNIO_SERVER_EVENT_LISTENER_FAILED
+        || bound.wait_for(3000ms) != std::future_status::ready) {
+      return;
+    }
+    Client c;
+    during = c.connect_to(bound.get()) ? 1 : 0;
+  };
   GCU_Socket_Address a = f.listen();
+  where.set_value(a);
   ASSERT_TRUE(f.wait([&] { return !f.events.empty(); }, 3000ms));
   {
     std::lock_guard<std::mutex> lk(f.m);
     EXPECT_EQ(f.events[0].kind, GNIO_SERVER_EVENT_LISTENER_FAILED);
     EXPECT_EQ(f.events[0].os_error, g_accept_errno);
   }
+  EXPECT_EQ(during.load(), 0) << "reported failed while still listening";
   EXPECT_EQ(stats_of(f.s).accept_errors, 1u);
   Client c;
   EXPECT_FALSE(c.connect_to(a)) << "the failed listener still accepts";
@@ -1170,12 +1194,14 @@ struct Server {
   // A client connects while memory is short: what it gets, within 3 s (the
   // first accept fails at once, and a later one is never more than the
   // backoff's ceiling, 1 s, away).
+  // It sends nothing: a send that meets the reset takes its error, and the
+  // read after it sees only the end, which would hide whether the server
+  // reset or closed.
   Got starved_client() {
     Client cl;
     if (!cl.connect_to(bound)) {
       return cl.connect_reset ? Got::RESET : Got::TIMEOUT;
     }
-    (void)cl.send_text("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
     std::string got;
     return cl.read(got, 3000);
   }
@@ -1218,9 +1244,8 @@ TEST(ServerBackoff, AConnectionWaitingOnMemoryIsResetNotLeftSilent) {
   ASSERT_NO_FATAL_FAILURE(sv.make(false));
   starve::refuse = true;
   Got g = sv.starved_client();
-  EXPECT_TRUE(g == Got::RESET || g == Got::END)
-      << "the client was left waiting: " << static_cast<int>(g) << "; "
-      << sv.counts();
+  EXPECT_EQ(g, Got::RESET) << "the client was not reset (1 is an end, 3 a "
+                              "wait): " << sv.counts();
   // Counted before the reset, so already visible.
   GNIO_ServerStats st = stats_of(sv.s);
   EXPECT_GE(st.refused_memory, 1u)
@@ -1242,16 +1267,154 @@ TEST(ServerBackoff, APauseWhoseTimerCannotStartKeepsTheListener) {
   starve::no_timer = true;
   starve::refuse = true;
   Got g = sv.starved_client();
-  EXPECT_TRUE(g == Got::RESET || g == Got::END)
-      << "the client was left waiting: " << static_cast<int>(g) << "; "
-      << sv.counts();
-  EXPECT_GE(starve::timers_refused.load(), 1);
+  EXPECT_EQ(g, Got::RESET) << "the client was not reset (1 is an end, 3 a "
+                              "wait): " << sv.counts();
+  // The reset comes first (the backlog is shed before the pause is asked
+  // for), so the client can see it before the loop has tried the timer.
+  EXPECT_TRUE(eventually([] { return starve::timers_refused.load() >= 1; },
+      2000ms)) << "the pause's timer was never tried: " << sv.counts();
   EXPECT_EQ(starve::listener_failed.load(), 0) << sv.counts();
   starve::no_timer = false;
   starve::refuse = false;
   EXPECT_TRUE(sv.recovers()) << "the listener did not recover: "
                              << sv.counts();
   EXPECT_EQ(starve::listener_failed.load(), 0);
+}
+
+#ifndef _WIN32
+// Descriptors short, and the pause's timer cannot start either: an accept
+// again at once would fail the same way, since the connection that failed
+// it is still in the backlog, and spin. The listener fails instead, and
+// says so, once.
+TEST(ServerBackoff, ADescriptorShortageWhosePauseCannotBeTimedFailsTheListener) {
+  starve::Server sv;
+  ASSERT_NO_FATAL_FAILURE(sv.make(true));
+  Client c;
+  ASSERT_TRUE(c.open(AF_INET));
+  struct rlimit old;
+  ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &old), 0);
+  int probe = dup(0);
+  ASSERT_GE(probe, 0);
+  close(probe);
+  struct rlimit low = old;
+  low.rlim_cur = static_cast<rlim_t>(probe) + 8;
+  std::vector<int> fill;
+  starve::no_timer = true;
+  (void)setrlimit(RLIMIT_NOFILE, &low);
+  for (;;) {
+    int x = dup(0);
+    if (x < 0) {
+      break;
+    }
+    fill.push_back(x);
+  }
+  bool connected = c.connect_to(sv.bound);
+  bool failed = eventually([] { return starve::listener_failed.load() == 1; },
+      3000ms);
+  size_t errors = stats_of(sv.s).accept_errors;
+  std::this_thread::sleep_for(300ms);
+  size_t errors_later = stats_of(sv.s).accept_errors;
+  for (int x : fill) {
+    close(x);
+  }
+  (void)setrlimit(RLIMIT_NOFILE, &old);
+  starve::no_timer = false;
+  // The listener closes as it fails, which resets the connection waiting in
+  // its backlog: a blocking connect can see that reset itself.
+  EXPECT_TRUE(connected || c.connect_reset);
+  EXPECT_TRUE(failed) << sv.counts();
+  EXPECT_EQ(starve::last_error.load(), EMFILE);
+  EXPECT_GE(starve::timers_refused.load(), 1);
+  EXPECT_LE(errors, 2u) << "accepted again at once: " << sv.counts();
+  EXPECT_EQ(errors_later, errors) << "still accepting: " << sv.counts();
+  EXPECT_EQ(starve::listener_failed.load(), 1);
+}
+#endif
+
+// A wrapper of the shed's close: at each close, the connection must already
+// be counted, and its descriptor closed on exec.
+namespace shedseen {
+std::atomic<size_t> closes{0};
+std::atomic<size_t> counted_late{0};
+std::atomic<size_t> inheritable{0};
+void close_after_count(GNIO_Server * s, intptr_t h) {
+  size_t k = ++closes;
+  if (stats_of(s).refused_memory < k) {
+    counted_late++;
+  }
+#ifndef _WIN32
+  int fl = fcntl(static_cast<int>(h), F_GETFD);
+  if (fl < 0 || !(fl & FD_CLOEXEC)) {
+    inheritable++;
+  }
+#endif
+  gnio_server_shed_close(s, h);
+}
+} // namespace shedseen
+
+// More connections wait than one shed takes (64): the first takes 64, the
+// pause after it the rest, so two pauses suffice for 100. Each is counted
+// before it is reset, and each client is reset, not closed.
+TEST(ServerBackoff, AShedTakesSixtyFourAtOnceAndResetsEachCounted) {
+  starve::refuse = false;
+  starve::no_timer = false;
+  GNIO_Allocator a{nullptr, starve::m, starve::c, starve::r, starve::f};
+  GNIO_ServerConfig sc;
+  gnio_server_config_default(&sc);
+  sc.allocator = &a;
+  GNIO_Server * s = nullptr;
+  ASSERT_EQ(gnio_server_create(&sc, &s), GNIO_OK);
+  s->shed_close = shedseen::close_after_count;
+  shedseen::closes = 0;
+  shedseen::counted_late = 0;
+  shedseen::inheritable = 0;
+  TestLoop t;
+  t.gated = true; // the listener starts only once the backlog is full
+  t.alloc = &a;   // and its accepts take their sockets' memory from it
+  t.start(s, true);
+  ASSERT_NE(t.loop, nullptr);
+  GCU_Socket_Address addr;
+  gcu_socket_address_loopback(&addr, GCU_SOCKET_IPV4, 0);
+  GNIO_ListenerConfig lc;
+  std::memset(&lc, 0, sizeof lc);
+  lc.backlog = 512;
+  lc.on_accept = [](void *, const GNIO_ConnInfo *, GNIO_ConnHandler *,
+                     void **) { return GNIO_ERR_REFUSED; };
+  GNIO_Listener * l = nullptr;
+  ASSERT_EQ(gnio_server_listen(s, &addr, &lc, &l), GNIO_OK);
+  GCU_Socket_Address bound;
+  ASSERT_EQ(gnio_listener_address(l, &bound), GNIO_OK);
+  const size_t N = 100;
+  std::vector<std::unique_ptr<Client>> clients;
+  for (size_t i = 0; i < N; i++) {
+    clients.emplace_back(new Client);
+    ASSERT_TRUE(clients.back()->connect_to(bound)) << i;
+  }
+  starve::refuse = true;
+  t.open_gate();
+  // The second pause is counted just after the shed before it.
+  bool all = eventually([&] {
+    GNIO_ServerStats now = stats_of(s);
+    return now.refused_memory >= N && now.backoffs >= 2;
+  }, 3000ms);
+  GNIO_ServerStats st = stats_of(s);
+  EXPECT_TRUE(all) << st.refused_memory << " of " << N << " shed";
+  EXPECT_EQ(st.refused_memory, N);
+  EXPECT_EQ(st.backoffs, 2u) << "one shed per pause takes 64";
+  EXPECT_EQ(shedseen::closes.load(), N);
+  EXPECT_EQ(shedseen::counted_late.load(), 0u) << "reset before counted";
+  EXPECT_EQ(shedseen::inheritable.load(), 0u) << "open to a child's exec";
+  size_t reset = 0;
+  for (auto & cl : clients) {
+    std::string got;
+    reset += cl->read(got, 1000) == Got::RESET;
+  }
+  EXPECT_EQ(reset, N) << "closed rather than reset";
+  starve::refuse = false;
+  EXPECT_EQ(gnio_server_stop(s, 0), GNIO_OK);
+  t.finish();
+  size_t left = 0;
+  EXPECT_EQ(gnio_server_destroy(s, &left), GNIO_OK) << left;
 }
 
 TEST(ServerAcceptErrors, EachErrorIsClassifiedAsListed) {
