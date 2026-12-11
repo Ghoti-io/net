@@ -285,6 +285,114 @@ TEST(TlsHandshake, OomSealingAWriteEndsWithOom) {
   EXPECT_EQ(r.end_reason, GNIO_END_OOM);
 }
 
+// One whole life of a TLS connection, from the start of TLS to the close:
+// the handshake, a request and its reply, the server's close_notify and the
+// client's. Every allocation of the connection and of tls is numbered, and
+// `fail_at` fails one. Returns how many allocations the life made.
+namespace sweep {
+struct Outcome {
+  bool ended = false;
+  GNIO_EndReason reason = GNIO_END_OPEN;
+  size_t in_progress = 0;
+  size_t seen = 0;
+  size_t failed = 0;
+  std::string reply;
+};
+Outcome life(size_t fail_at) {
+  Outcome o;
+  Recorder r;
+  Counter k;
+  FailAlloc fa;
+  Endpoint e(true, 0, false);
+  EXPECT_EQ(e.make(&fa.a), GNIO_OK);
+  {
+    Net n(GNIO_SCRIPT_UNLIMITED, 1 << 24, &fa.a);
+    Client c;
+    fa.counting = true;
+    fa.fail_at = fail_at;
+    if (n.open(Recorder::handler(), &r) == GNIO_OK) {
+      r.conn = n.conn;
+      r.on_data_hook = [](Recorder * rec) {
+        // A write refused for memory is the protocol's to act on, as any
+        // protocol would: it gives up on the connection.
+        GNIO_Result w = gnio_conn_write(rec->conn, u8("pong"), 4);
+        if (w == GNIO_ERR_OOM) {
+          (void)gnio_conn_close(rec->conn, GNIO_END_LOCAL);
+          return;
+        }
+        (void)gnio_conn_shutdown_write(rec->conn);
+      };
+      c.step(n);
+      (void)start_tls(n, e, &k);
+      exchange(n, c);
+      if (c.connected() && !r.ended) {
+        c.write("ping");
+        exchange(n, c);
+      }
+      // The client closes only a life that reached its end; a client still
+      // waiting sends nothing, so that the connection's end cannot be the
+      // FIN's doing.
+      if (!gtls_conn_is_failed(c.conn) && c.connected()
+          && c.plain == "pong") {
+        (void)gtls_conn_close(c.conn);
+        c.step(n);
+        EXPECT_EQ(gnio_script_fin(n.script), GNIO_OK);
+      }
+      n.run();
+      c.step(n);
+      // No time passes in the script: a connection still open here would
+      // be waiting on a deadline.
+      o.ended = r.ended;
+      o.reason = r.end_reason;
+      o.reply = c.plain;
+    } else {
+      o.ended = true;
+      o.reason = GNIO_END_OOM;
+    }
+    o.in_progress = k.in_progress;
+    fa.counting = false;
+    o.seen = fa.seen;
+    o.failed = fa.failed;
+  }
+  return o;
+}
+} // namespace sweep
+
+// The life with nothing failed, the control: it is served, and ends clean.
+// Then each of its allocations fails in turn: every outcome ends the
+// connection within the life (never waiting for a deadline), gives the
+// handshake count back, and, when the failure was the connection's own,
+// ends it for want of memory.
+TEST(TlsHandshake, AnyOneAllocationFailingEndsTheConnection) {
+  sweep::Outcome control = sweep::life(SIZE_MAX);
+  ASSERT_TRUE(control.ended);
+  EXPECT_EQ(control.reason, GNIO_END_CLOSED);
+  EXPECT_EQ(control.reply, "pong");
+  EXPECT_EQ(control.failed, 0u);
+  ASSERT_GT(control.seen, 10u) << "too few allocations to sweep";
+  size_t oom_ends = 0;
+  for (size_t at = 0; at < control.seen; at++) {
+    SCOPED_TRACE(at);
+    sweep::Outcome o = sweep::life(at);
+    EXPECT_EQ(o.failed, 1u);
+    EXPECT_TRUE(o.ended) << "left waiting for a deadline";
+    EXPECT_EQ(o.in_progress, 0u) << "the count was not given back";
+    EXPECT_NE(o.reason, GNIO_END_HANDSHAKE_DEADLINE);
+    if (o.reason == GNIO_END_OOM) {
+      oom_ends++;
+    } else {
+      // Not ended for memory: the life went on to its clean end, the peer
+      // saw the failure first, or the protocol's own write was refused and
+      // it closed.
+      EXPECT_TRUE(o.reason == GNIO_END_CLOSED
+          || o.reason == GNIO_END_TLS_FAILED
+          || o.reason == GNIO_END_TLS_TRUNCATED
+          || o.reason == GNIO_END_LOCAL) << o.reason;
+    }
+  }
+  EXPECT_GT(oom_ends, control.seen / 2) << oom_ends << " of " << control.seen;
+}
+
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

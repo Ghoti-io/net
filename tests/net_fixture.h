@@ -80,9 +80,10 @@ struct Net {
   GNIO_Limits limits;
 
   explicit Net(size_t window = GNIO_SCRIPT_UNLIMITED,
-      uint64_t budget_bytes = 1 << 24) {
+      uint64_t budget_bytes = 1 << 24,
+      const GNIO_Allocator * base = nullptr) {
     gnio_limits_default(&limits);
-    EXPECT_EQ(gnio_budget_create(nullptr, budget_bytes, &budget), GNIO_OK);
+    EXPECT_EQ(gnio_budget_create(base, budget_bytes, &budget), GNIO_OK);
     EXPECT_EQ(gnio_virtual_clock_create(nullptr, 1000, 1700000000, &vc),
         GNIO_OK);
     EXPECT_EQ(gnio_script_create(nullptr, vc, window, &script), GNIO_OK);

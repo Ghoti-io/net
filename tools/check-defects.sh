@@ -1010,6 +1010,19 @@ plant tls-stalled-by-backpressure src/conn/conn.c testTls_wrap \
     GNIO_IoStatus st;
     if (discarding) {'
 
+# A flush that tls failed is passed over: net's result check in flush and
+# its check of tls's failed state are both off, as when the result was
+# discarded, and the connection waits for its deadline. (The two are layered:
+# each alone catches the sweep's failures, so they are planted together.)
+plant tls-flush-failure-ignored src/conn/conn.c testTls_handshake \
+  'TlsHandshake.AnyOneAllocationFailingEndsTheConnection' \
+  '      GTLS_Result r = gtls_conn_stream_output(c->tls, &q, &len);
+      if (r != GTLS_OK) {' \
+  '      GTLS_Result r = gtls_conn_stream_output(c->tls, &q, &len);
+      if (false) {' \
+  '  if (c->tls && !c->tls_failed && !c->ended && gtls_conn_is_failed(c->tls)) {' \
+  '  if (false) {'
+
 # tls running out of memory is reported as a TLS failure.
 plant oom-ends-tls-failed src/conn/conn.c testTls_handshake \
   'TlsHandshake.CountReturnsOnOom' \

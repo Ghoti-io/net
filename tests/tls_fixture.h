@@ -314,11 +314,28 @@ inline GNIO_Result start_tls(Net & n, Endpoint & e, Counter * counter = nullptr,
 }
 
 // An allocator that fails the next `fail_next` allocations when told, and
-// counts the ones it failed.
+// counts the ones it failed. While `counting`, it also numbers every
+// allocation from 0 in `seen`, and fails the one numbered `fail_at`.
 struct FailAlloc {
   GNIO_Allocator a;
   size_t fail_next = 0;
   size_t failed = 0;
+  bool counting = false;
+  size_t seen = 0;
+  size_t fail_at = SIZE_MAX;
+  bool refuse() {
+    bool no = fail_next > 0;
+    if (fail_next) {
+      fail_next--;
+    }
+    if (counting && seen++ == fail_at) {
+      no = true;
+    }
+    if (no) {
+      failed++;
+    }
+    return no;
+  }
   FailAlloc() {
     a = *gnio_allocator_default();
     const GNIO_Allocator * d = gnio_allocator_default();
@@ -326,30 +343,15 @@ struct FailAlloc {
     a.ctx = this;
     a.malloc_fn = [](void * ctx, size_t n) -> void * {
       FailAlloc * f = static_cast<FailAlloc *>(ctx);
-      if (f->fail_next) {
-        f->fail_next--;
-        f->failed++;
-        return nullptr;
-      }
-      return f->inner.malloc_fn(f->inner.ctx, n);
+      return f->refuse() ? nullptr : f->inner.malloc_fn(f->inner.ctx, n);
     };
     a.calloc_fn = [](void * ctx, size_t c, size_t n) -> void * {
       FailAlloc * f = static_cast<FailAlloc *>(ctx);
-      if (f->fail_next) {
-        f->fail_next--;
-        f->failed++;
-        return nullptr;
-      }
-      return f->inner.calloc_fn(f->inner.ctx, c, n);
+      return f->refuse() ? nullptr : f->inner.calloc_fn(f->inner.ctx, c, n);
     };
     a.realloc_fn = [](void * ctx, void * p, size_t n) -> void * {
       FailAlloc * f = static_cast<FailAlloc *>(ctx);
-      if (f->fail_next) {
-        f->fail_next--;
-        f->failed++;
-        return nullptr;
-      }
-      return f->inner.realloc_fn(f->inner.ctx, p, n);
+      return f->refuse() ? nullptr : f->inner.realloc_fn(f->inner.ctx, p, n);
     };
     a.free_fn = [](void * ctx, void * p) {
       FailAlloc * f = static_cast<FailAlloc *>(ctx);

@@ -1053,7 +1053,19 @@ abortive end (`gnio_conn_close`, a reset, a deadline) sends no alert.
 takes it now (nothing waits on a peer that does not read); plaintext not yet
 sealed is dropped. `gnio_conn_tls_failure` and `gnio_conn_tls_alert` say
 why. `tls` running out of memory is the connection's want of memory, and ends
-it with `GNIO_END_OOM`.
+it with `GNIO_END_OOM`, whichever call met it: a feed, a read, a write, a
+close, or taking the output to send, where turning queued handshake
+messages into records allocates. `tls` fails the connection in that call
+and returns `GTLS_ERR_OOM`; every later call returns `GTLS_ERR_FAILED`, which
+net reads as "already failed" and ends with the reason `tls` recorded
+(`gtls_conn_failure`). One call's result cannot end the connection: the read
+of the output's length behind `gnio_conn_output_buffered` and the bound's
+admission check, which must not call the protocol back. A failure there is
+found by the connection's next turn, which checks `gtls_conn_is_failed`
+before it moves any byte, so it ends at once rather than at a deadline. The
+two checks are layered (a failure met while flushing satisfies both), and
+are planted together; no input was found that fails `tls` in the length
+read alone, since by then its output buffer has the room.
 
 **The accessors** - `gnio_conn_is_tls`, `gnio_conn_tls_alpn`,
 `_server_name`, `_version`, `_suite`, `_identity`, `_peer_chain`,
@@ -1320,9 +1332,14 @@ peer in the TLS tests is `tls` itself in the client role, whose output the
 test sends as the scripted peer's bytes and whose input is what the peer
 received, so a test can cut records anywhere, hold the peer's reads, and step
 both sides one call at a time. `tls`'s want of memory is reached through the
-endpoint's allocator: a test allocator fails the next allocation on request,
-at the start of a connection, in each round of a handshake, in sealing a
-write and in a revocation answer. The scripted fetcher (`script.h`,
+endpoint's allocator: a test allocator fails the next allocation on request
+(at the start of a connection, in the first allocation of the handshake's
+first rounds, in sealing a write and in a revocation answer), and numbers
+every allocation of one connection's whole life, net's and `tls`'s, from
+the start of TLS through a request, its reply and both close_notifys, so
+that a sweep fails each in turn: every outcome ends the connection within
+that life, never waiting for a deadline, and gives the handshake count
+back. The scripted fetcher (`script.h`,
 `gnio_script_fetcher_*`) answers a revocation want with evidence the test
 gives, reports it unavailable, or never answers, after a delay on the
 script's clock, and counts its starts, cancels, answers and resumes.
@@ -1576,6 +1593,7 @@ rules out:
 | `truncated-ends-before-reply-sent` | a truncated stream ends once its bytes are delivered, with the reply still waiting | `TlsWrap.ATruncatedStreamEndsOnlyOnceTheReplyIsSent` |
 | `tls-stalled-by-backpressure` | the transport is read only while the protocol reads, the handshake too | `TlsWrap.HandshakeCompletesWhileTheProtocolIsPaused` |
 | `oom-ends-tls-failed` | `tls` running out of memory ends the connection as a TLS failure | `TlsHandshake.CountReturnsOnOom` |
+| `tls-flush-failure-ignored` | a flush `tls` failed is passed over, and the connection waits for its deadline | `TlsHandshake.AnyOneAllocationFailingEndsTheConnection` |
 | `deadline-skips-suspension` | the handshake deadline waits while a fetch is open | `TlsHandshake.DeadlineCoversASuspension` |
 | `deadline-rearm-now-fires-inline` | a deadline already passed fires inside the call that armed it | `TlsHandshake.DeadlineArmedForNowFiresAtTheNextCall` |
 | `handshake-cap-not-enforced` | the per-loop count's refusal is not heeded | `TlsHandshake.PastTheLoopCapEndsAtOnce` |

@@ -268,8 +268,13 @@ static size_t tls_out(const GNIO_Conn * c) {
   const unsigned char * p = NULL;
   size_t n = 0;
   // Only reads the output: gtls_conn_stream_output() turns queued handshake
-  // messages into records, which changes no count the caller sees.
-  (void)gtls_conn_stream_output(c->tls, &p, &n);
+  // messages into records, which changes no count the caller sees. That can
+  // allocate, and fail; tls then fails the connection, and the next flush
+  // ends it (tls_failed_quietly), since a read of a count is not the place
+  // to call the protocol back.
+  if (gtls_conn_stream_output(c->tls, &p, &n) != GTLS_OK) {
+    return 0;
+  }
   return n;
 }
 
@@ -628,6 +633,11 @@ static void tls_fail(GNIO_Conn * c, GTLS_Result r) {
   if (c->ended) {
     return;
   }
+  // GTLS_ERR_FAILED is a later call on a connection tls had already failed:
+  // the reason is the one that failed it.
+  if (r == GTLS_ERR_FAILED && gtls_conn_failure(c->tls) != GTLS_OK) {
+    r = gtls_conn_failure(c->tls);
+  }
   c->tls_failed = true;
   hs_release(c);
   c->out_len = c->raw_len;
@@ -635,7 +645,9 @@ static void tls_fail(GNIO_Conn * c, GTLS_Result r) {
   size_t len = 0;
   bool sent = c->raw_len == 0;
   while (sent && c->may_write) {
-    (void)gtls_conn_stream_output(c->tls, &p, &len);
+    if (gtls_conn_stream_output(c->tls, &p, &len) != GTLS_OK) {
+      len = 0; // nothing more to take
+    }
     if (len == 0) {
       break;
     }
@@ -647,7 +659,9 @@ static void tls_fail(GNIO_Conn * c, GTLS_Result r) {
     }
     (void)gtls_conn_stream_consume(c->tls, n);
   }
-  (void)gtls_conn_stream_output(c->tls, &p, &len);
+  if (gtls_conn_stream_output(c->tls, &p, &len) != GTLS_OK) {
+    len = 0;
+  }
   if (sent && len == 0 && !c->write_shut
       && c->transport.shutdown_write(c->transport.ctx) == GNIO_IO_OK) {
     c->write_shut = true;
@@ -703,10 +717,24 @@ static bool tls_seal(GNIO_Conn * c) {
   return progressed;
 }
 
+/*
+ * tls failed the connection in a call whose result was not the place to act
+ * on it (a read of its output length, which may turn queued handshake
+ * messages into records and so allocate): end it now, rather than leave it
+ * to a deadline.
+ */
+static bool tls_failed_quietly(GNIO_Conn * c) {
+  if (c->tls && !c->tls_failed && !c->ended && gtls_conn_is_failed(c->tls)) {
+    tls_fail(c, gtls_conn_failure(c->tls));
+    return true;
+  }
+  return false;
+}
+
 static bool flush(GNIO_Conn * c) {
   bool progressed = false;
   for (;;) {
-    if (c->ended) {
+    if (c->ended || tls_failed_quietly(c)) {
       return true;
     }
     if (c->tls && c->raw_len == 0 && tls_seal(c)) {
@@ -723,7 +751,11 @@ static bool flush(GNIO_Conn * c) {
     bool from_tls = c->tls && c->raw_len == 0;
     if (from_tls) {
       const unsigned char * q = NULL;
-      (void)gtls_conn_stream_output(c->tls, &q, &len);
+      GTLS_Result r = gtls_conn_stream_output(c->tls, &q, &len);
+      if (r != GTLS_OK) {
+        tls_fail(c, r);
+        return true;
+      }
       p = q;
     } else {
       // Plaintext, or what was queued before an upgrade: it goes out as it
@@ -1078,7 +1110,7 @@ static bool tls_in(GNIO_Conn * c) {
 static void pump(GNIO_Conn * c) {
   while (!c->ended) {
     bool progressed = flush(c);
-    if (c->ended) {
+    if (c->ended || tls_failed_quietly(c)) {
       break;
     }
     if (!c->paused && c->held > 0) {
