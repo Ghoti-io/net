@@ -3077,8 +3077,11 @@ TEST(ServerTls, HandshakesPastTheLoopCapAreRefused) {
   ASSERT_TRUE(first.connect_to(a));
   ASSERT_TRUE(f.wait_accepted(1));
   EXPECT_TRUE(eventually([&] { return stats_of(f.s).handshakes == 1; }));
+  // The refusal is a reset at accept, which can reach the client before its
+  // connect has returned: the connect then fails with the reset.
   Client second;
-  ASSERT_TRUE(second.connect_to(a));
+  bool connected = second.connect_to(a);
+  EXPECT_TRUE(connected || second.connect_reset);
   ASSERT_TRUE(f.wait_accepted(2));
   ASSERT_TRUE(f.wait_ended(1));
   EXPECT_EQ(f.peer(1)->end, GNIO_END_LIMIT);
