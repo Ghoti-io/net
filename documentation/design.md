@@ -230,7 +230,7 @@ does not change shape when the mechanism arrives.
 | `hold_bytes` | 16 KiB | connections | The holding read (see *Streams*): 2^14 bytes is the largest TLS record's plaintext (RFC 8446, section 5.1), so a paused protocol never holds less than a whole record, and 10,000 paused connections hold 160 MiB |
 | `max_output_bytes` | 64 KiB | connections | The output a connection holds for a peer that has not taken it: a hard bound, since a write past it is refused whole. The protocols above write in units far smaller than a flow-control window: a TLS 1.3 record is at most 2^14 + 256 bytes after its 5-byte header (RFC 8446, section 5.2), and an HTTP/2 frame at most 16,384 bytes of payload by default (RFC 9113, section 4.2, `SETTINGS_MAX_FRAME_SIZE`) after its 9-byte header; an HTTP/2 sender writes its window as a series of frames, never at once. The bound must take one whole unit after a drain, about 16.3 KiB; 64 KiB takes three whole TLS records (3 x 16,645 bytes) with room to spare, so a protocol can queue the next record while the last is still being taken, without waiting on `on_drain` for each. Beyond that a larger buffer adds no throughput (the operating system's send buffer is behind it) and only lets a peer that does not read pin more memory. `gnio_conn_output_room` tells a protocol how much the next write may hold |
 | `budget_bytes` | 512 MiB | the budget | Bounds everything a server holds (see *Memory*): room for 10,000 connections' holding buffers (160 MiB) and their TLS state with headroom, while staying well inside a small host's memory |
-| `budget_pressure_permille` | 875 | listeners | The share of the budget at which the server is pressed and refuses new connections (see *Memory*): seven-eighths leaves 64 MiB of the default budget for the connections already admitted to finish their work, which is what frees memory. A share rather than a fixed reserve, so that it scales with any budget: a fixed 64 MiB reserve would leave a budget of 64 MiB or less pressed from the start. 1 to 1000; 1000 is pressed only when full |
+| `budget_pressure_permille` | 875 | listeners | The share of the budget at which the server is pressed and refuses new connections (see *Memory*): seven-eighths leaves 64 MiB of the default budget for the connections already admitted to finish their work, which is what frees memory. A share rather than a fixed reserve, so that it scales with any budget: a fixed 64 MiB reserve would leave a budget of 64 MiB or less pressed from the start. 1 to 1000, 0 selecting 875; 1000 is pressed only when full |
 
 | Field | Default | Read by | Why this number |
 | --- | --- | --- | --- |
@@ -289,7 +289,9 @@ its connections counted.
 - **Pressure.** A budget is pressed (`gnio_budget_pressed()`) once the bytes
   it holds reach a share of its limit, in thousandths
   (`gnio_budget_set_pressure()`, 875 unless set; a server sets it from
-  `budget_pressure_permille`). The share is rounded up to a whole byte and
+  `budget_pressure_permille`, where 0 selects 875, so that a limits struct
+  zeroed before the field existed keeps working, as zero selects the default
+  elsewhere in the limits). The share is rounded up to a whole byte and
   computed without the product of the limit and the share, which would wrap
   for a large limit. A server's listeners refuse new connections while it is
   pressed (counted as `refused_pressure`, apart from `refused_memory`, which
@@ -1534,7 +1536,8 @@ rules out:
 | `pressure-share-truncated` | the pressure share is truncated, so a budget less than a byte short reads as pressed | `Budget.PressureIsReachedAtTheShareRoundedUp` |
 | `pressure-product-overflows` | the share is one product, which wraps for a large limit | `Budget.PressureIsComputedWithoutOverflow` |
 | `pressure-range-unchecked` | the budget takes a share of 0 or past 1000 | `Budget.PressureOutsideOneToAThousandIsRefused` |
-| `pressure-limit-unvalidated` | the server takes such a share in its limits | `ServerLimits.APressureShareOutsideOneToAThousandIsRefused` |
+| `pressure-limit-unvalidated` | the server takes a share past 1000 in its limits | `ServerLimits.APressureShareOverAThousandIsRefused` |
+| `pressure-zero-not-default` | a zero share is refused instead of selecting 875 | `ServerLimits.AZeroPressureShareSelectsTheDefault` |
 | `destroy-frees-before-refusing` | destroy frees the server's own blocks, then finds the budget held elsewhere and refuses: a second destroy frees them again | `ServerTls.ADestroyRefusedForItsBudgetLeavesTheServerWhole` |
 | `pressure-not-set-at-create`, `pressure-not-changed-by-set-limits` | the configured share never reaches the budget | `ServerLimits.ThePressureShareIsTheBudgets` |
 | `loop-cutil-wrong-loop` | the cutil loop handed back is the first loop's, whichever was asked | `ServerLoops.TheCutilLoopOfARunThreadsLoopRunsWorkOnItsThread` |

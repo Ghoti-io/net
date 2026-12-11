@@ -865,10 +865,16 @@ plant pressure-range-unchecked src/memory/budget.c testBudget \
 
 # The server takes any share in its limits.
 plant pressure-limit-unvalidated src/server/server.c testServer \
-  'ServerLimits.APressureShareOutsideOneToAThousandIsRefused' \
-  '      && l->budget_pressure_permille >= 1
-      && l->budget_pressure_permille <= 1000;' \
+  'ServerLimits.APressureShareOverAThousandIsRefused' \
+  '      && l->budget_pressure_permille <= 1000;' \
   ';'
+
+# A zero share is refused rather than selecting the default.
+plant pressure-zero-not-default src/server/server.c testServer \
+  'ServerLimits.AZeroPressureShareSelectsTheDefault' \
+  '      && l->budget_pressure_permille <= 1000;' \
+  '      && l->budget_pressure_permille >= 1
+      && l->budget_pressure_permille <= 1000;'
 
 # Destroy frees the server's own blocks before it learns that the budget is
 # held elsewhere: the refused destroy has freed them, and the next frees them
@@ -884,14 +890,14 @@ plant destroy-frees-before-refusing src/server/server.c testServer \
 plant pressure-not-set-at-create src/server/server.c testServer \
   'ServerLimits.ThePressureShareIsTheBudgets' \
   '  (void)gnio_budget_set_pressure(s->budget,
-      config->limits.budget_pressure_permille); // validated above' \
+      pressure_of(&config->limits)); // validated above' \
   ''
 
 # A changed share never reaches the budget.
 plant pressure-not-changed-by-set-limits src/server/server.c testServer \
   'ServerLimits.ThePressureShareIsTheBudgets' \
   '  (void)gnio_budget_set_pressure(s->budget,
-      limits->budget_pressure_permille); // validated above' \
+      pressure_of(limits)); // validated above' \
   ''
 
 # The cutil loop handed back is the first loop's, whichever was asked for.

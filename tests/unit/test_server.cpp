@@ -2527,8 +2527,8 @@ TEST(ServerLimits, ThePressureShareIsTheBudgets) {
   EXPECT_EQ(gnio_budget_pressure(gnio_server_budget(f.s)), 320u);
 }
 
-TEST(ServerLimits, APressureShareOutsideOneToAThousandIsRefused) {
-  for (uint64_t bad : {uint64_t{0}, uint64_t{1001}, UINT64_MAX}) {
+TEST(ServerLimits, APressureShareOverAThousandIsRefused) {
+  for (uint64_t bad : {uint64_t{1001}, UINT64_MAX}) {
     GNIO_ServerConfig cfg;
     gnio_server_config_default(&cfg);
     cfg.limits.budget_pressure_permille = bad;
@@ -2540,8 +2540,6 @@ TEST(ServerLimits, APressureShareOutsideOneToAThousandIsRefused) {
   f.make();
   GNIO_Limits lim;
   gnio_limits_default(&lim);
-  lim.budget_pressure_permille = 0;
-  EXPECT_EQ(gnio_server_set_limits(f.s, &lim), GNIO_ERR_INVALID);
   lim.budget_pressure_permille = 1001;
   EXPECT_EQ(gnio_server_set_limits(f.s, &lim), GNIO_ERR_INVALID);
   EXPECT_EQ(gnio_budget_pressure(gnio_server_budget(f.s)), 875u);
@@ -2978,6 +2976,27 @@ TEST(ServerTls, ADestroyRefusedForItsBudgetLeavesTheServerWhole) {
   EXPECT_EQ(gnio_server_outstanding(s), 0u);
   EXPECT_EQ(gnio_server_destroy(s, &out), GNIO_OK) << out;
   EXPECT_EQ(poison::live.load(), 0u) << "every block freed, once";
+}
+
+// A zeroed pressure share selects the default, as a struct from before the
+// field existed would carry.
+TEST(ServerLimits, AZeroPressureShareSelectsTheDefault) {
+  GNIO_ServerConfig sc;
+  gnio_server_config_default(&sc);
+  sc.limits.budget_pressure_permille = 0;
+  GNIO_Server * s = nullptr;
+  ASSERT_EQ(gnio_server_create(&sc, &s), GNIO_OK);
+  EXPECT_EQ(gnio_budget_pressure(gnio_server_budget(s)), 875u);
+  GNIO_Limits l = sc.limits;
+  l.budget_pressure_permille = 500;
+  ASSERT_EQ(gnio_server_set_limits(s, &l), GNIO_OK);
+  EXPECT_EQ(gnio_budget_pressure(gnio_server_budget(s)), 500u);
+  l.budget_pressure_permille = 0;
+  ASSERT_EQ(gnio_server_set_limits(s, &l), GNIO_OK);
+  EXPECT_EQ(gnio_budget_pressure(gnio_server_budget(s)), 875u);
+  l.budget_pressure_permille = 1001;
+  EXPECT_EQ(gnio_server_set_limits(s, &l), GNIO_ERR_INVALID);
+  EXPECT_EQ(gnio_server_destroy(s, nullptr), GNIO_OK);
 }
 
 TEST(ServerTls, AStoppedServersEndpointCanGoFirst) {

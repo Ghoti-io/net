@@ -272,11 +272,18 @@ void gnio_server_config_default(GNIO_ServerConfig * config) {
   config->allocator = NULL;
 }
 
+#define PRESSURE_DEFAULT 875
+
 static bool limits_valid(const GNIO_Limits * l) {
   return l->hold_bytes > 0 && l->hold_bytes <= SIZE_MAX
       && l->max_output_bytes > 0 && l->max_output_bytes <= SIZE_MAX
-      && l->budget_pressure_permille >= 1
       && l->budget_pressure_permille <= 1000;
+}
+
+/* The pressure share in effect: 0 selects the default. */
+static uint64_t pressure_of(const GNIO_Limits * l) {
+  return l->budget_pressure_permille ? l->budget_pressure_permille
+                                     : PRESSURE_DEFAULT;
 }
 
 GNIO_Result gnio_server_create(const GNIO_ServerConfig * config,
@@ -305,7 +312,7 @@ GNIO_Result gnio_server_create(const GNIO_ServerConfig * config,
     return r;
   }
   (void)gnio_budget_set_pressure(s->budget,
-      config->limits.budget_pressure_permille); // validated above
+      pressure_of(&config->limits)); // validated above
   s->alloc = gnio_budget_allocator(s->budget);
   s->own.ctx = s;
   s->own.malloc_fn = own_malloc;
@@ -418,7 +425,7 @@ GNIO_Result gnio_server_set_limits(GNIO_Server * s, const GNIO_Limits * limits) 
   unlock(s);
   gnio_budget_set_limit(s->budget, limits->budget_bytes);
   (void)gnio_budget_set_pressure(s->budget,
-      limits->budget_pressure_permille); // validated above
+      pressure_of(limits)); // validated above
   return GNIO_OK;
 }
 

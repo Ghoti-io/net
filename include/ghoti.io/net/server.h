@@ -262,7 +262,8 @@ GNIO_API void gnio_server_config_default(GNIO_ServerConfig * config);
  * @param out_server Receives the server.
  * @return ::GNIO_OK; ::GNIO_ERR_INVALID for a NULL @p out_server, a
  *         `hold_bytes` or `max_output_bytes` of zero, or a
- *         `budget_pressure_permille` outside 1 to 1000; ::GNIO_ERR_OOM.
+ *         `budget_pressure_permille` over 1000 (0 selects
+ *         875); ::GNIO_ERR_OOM.
  */
 GNIO_API GNIO_Result gnio_server_create(const GNIO_ServerConfig * config,
     GNIO_Server ** out_server);
@@ -422,7 +423,7 @@ GNIO_API GNIO_Result gnio_listener_address(const GNIO_Listener * listener,
  * @param limits The new limits; copied.
  * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL, a `hold_bytes` or
  *         `max_output_bytes` of zero, or a `budget_pressure_permille`
- *         outside 1 to 1000; nothing changes.
+ *         over 1000 (0 selects 875); nothing changes.
  */
 GNIO_API GNIO_Result gnio_server_set_limits(GNIO_Server * server,
     const GNIO_Limits * limits);

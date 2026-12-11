@@ -133,7 +133,8 @@ typedef struct {
   /**
    * The share of `budget_bytes`, in thousandths, at which the budget is
    * pressed and listeners refuse new connections (gnio_budget_pressed();
-   * read by the listener). 1 to 1000. 875.
+   * read by the listener). 1 to 1000; 0 selects the default, 875, so a
+   * zeroed field (a struct from before this field existed) keeps working.
    */
   uint64_t budget_pressure_permille;
 } GNIO_Limits;
