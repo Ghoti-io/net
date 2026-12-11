@@ -1119,7 +1119,14 @@ TLS 1.2, the four ECDHE suites with AES-GCM (section 3.3.1.1), set only when
 the configuration enables TLS 1.2, because `tls` refuses a TLS 1.2 list on a
 context without it; groups P-256 and P-384 (section 3.4.2.2). No
 ChaCha20-Poly1305 and no X25519, which the guideline does not list. The lists
-are static, so nothing is allocated.
+are static, so nothing is allocated. Because the TLS 1.2 list depends on the
+versions, the preset is also recognized where a context is built, by its own
+TLS 1.3 list: a configuration that enabled TLS 1.2 after the preset gets the
+NIST TLS 1.2 list there (otherwise `tls`'s default, ChaCha20-Poly1305 among
+it, would be served), one that disabled TLS 1.2 after it loses the list, and
+a TLS 1.2 list of the caller's own naming a suite the preset excludes is
+refused as a settings problem. A narrower list of NIST suites is the
+caller's to choose.
 
 **The handshake deadline** is `GNIO_Timeouts.handshake_ms`, 10 s by default
 (see *Limits and timeouts*), from `GNIO_TlsStart.start_ms`: the accept, for
@@ -1229,7 +1236,9 @@ caller's to make and keep.
 - The revocation store goes only into contexts that check a client, since
   `tls` refuses it elsewhere.
 - The NIST preset sets the TLS 1.2 list only when TLS 1.2 is enabled, since
-  `tls` refuses it otherwise.
+  `tls` refuses it otherwise, and the endpoint completes or drops it when it
+  builds a context, so that the order of the preset and the versions does
+  not matter.
 - The ticket cut is `s + ticket_lifetime`, because `tls` already refuses a
   ticket whose age equals its lifetime.
 - A connection accepted for an endpoint holds it from the accept, and a
@@ -1583,6 +1592,9 @@ rules out:
 | `strict-sni-default-off` | AUTO turns strict off when an identity has a name | `TlsSettings.StrictSniIsOnByDefault` |
 | `nist-with-chacha` | the preset lists ChaCha20-Poly1305 | `TlsSettings.NistPresetHasNoChaChaAndNoX25519` |
 | `nist-tls12-list-without-tls12` | the preset sets a TLS 1.2 list on a context without TLS 1.2 | `TlsSettings.NistPresetHasNoChaChaAndNoX25519` |
+| `nist-tls12-not-completed` | the preset applied before TLS 1.2 was enabled leaves tls's default TLS 1.2 list, ChaCha20 among it | `TlsSettings.NistPresetHoldsOverTls12InEitherOrder` |
+| `nist-tls12-list-kept` | the preset applied before TLS 1.2 was disabled keeps a TLS 1.2 list tls refuses | `TlsSettings.NistPresetThenTls12DisabledIsServed` |
+| `nist-excluded-suite-served` | a TLS 1.2 list naming a suite the preset excludes is served | `TlsSettings.NistPresetWithAChaChaTls12ListIsRefused` |
 | `fetch-without-fetcher` | settings that fetch with no fetcher are taken | `TlsSettings.FetchWithoutFetcherIsRefused` |
 | `trust-by-hand-accepted`, `responders-by-hand-accepted` | a trust store or responders set in the configuration, which the endpoint would not hold, are taken | `TlsSettings.BorrowedObjectsSetByHandAreRefused` |
 | `swap-replaces-store` | a store named by a swap's configuration is taken | `TlsEndpoint.SwapNamingAStoreIsRefused` |

@@ -151,6 +151,23 @@ void gnio_tls_nist_preset(GTLS_ContextConfig * config) {
   config->group_count = sizeof NIST_GROUPS / sizeof NIST_GROUPS[0];
 }
 
+#define NIST_TLS12_COUNT (sizeof NIST_TLS12_SUITES / sizeof NIST_TLS12_SUITES[0])
+
+/* The preset is recognized by its own TLS 1.3 list, so that it holds
+ * whichever order it and the versions were set in. */
+static bool nist_requested(const GTLS_ContextConfig * c) {
+  return c->suites == NIST_SUITES;
+}
+
+static bool nist_tls12_suite(GTLS_Tls12Suite suite) {
+  for (size_t i = 0; i < NIST_TLS12_COUNT; i++) {
+    if (NIST_TLS12_SUITES[i] == suite) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool has_named_identity(const GTLS_ContextConfig * c) {
   for (size_t i = 0; i < c->identity_count && c->identities; i++) {
     if (c->identities[i].name_count > 0) {
@@ -193,6 +210,15 @@ static const char * net_problem(const GNIO_TlsSettings * s) {
   if (s->alpn_count > 0 && !s->alpn) {
     return "an ALPN count is set with no list";
   }
+  if (nist_requested(c) && (c->versions & GTLS_VERSION_TLS12)
+      && c->tls12_suites) {
+    for (size_t i = 0; i < c->tls12_suite_count; i++) {
+      if (!nist_tls12_suite(c->tls12_suites[i])) {
+        return "the NIST preset is applied and the TLS 1.2 suite list names "
+               "a suite the preset excludes";
+      }
+    }
+  }
   if (s->strict_server_name != GNIO_SNI_STRICT_AUTO
       && s->strict_server_name != GNIO_SNI_STRICT_ON
       && s->strict_server_name != GNIO_SNI_STRICT_OFF) {
@@ -227,6 +253,19 @@ static void build_config(GTLS_ContextConfig * cfg, const GNIO_TlsSettings * s,
     void * status_store, void * revocation_store) {
   *cfg = *s->config;
   cfg->role = role;
+  // The NIST preset applied before TLS 1.2 was enabled set no TLS 1.2 list,
+  // which would leave tls's default (ChaCha20 among it); applied before it
+  // was disabled, a list tls would refuse.
+  if (nist_requested(cfg)) {
+    if ((cfg->versions & GTLS_VERSION_TLS12) && !cfg->tls12_suites) {
+      cfg->tls12_suites = NIST_TLS12_SUITES;
+      cfg->tls12_suite_count = NIST_TLS12_COUNT;
+    } else if (!(cfg->versions & GTLS_VERSION_TLS12)
+        && cfg->tls12_suites == NIST_TLS12_SUITES) {
+      cfg->tls12_suites = NULL;
+      cfg->tls12_suite_count = 0;
+    }
+  }
   cfg->alpn = s->alpn;
   cfg->alpn_count = s->alpn_count;
   cfg->strict_server_name = strict_of(s) ? 1 : 0;

@@ -1175,6 +1175,26 @@ plant nist-tls12-list-without-tls12 src/tls/endpoint.c testTls_settings \
   '  if (config->versions & GTLS_VERSION_TLS12) {' \
   '  if (true) {'
 
+# The preset applied before TLS 1.2 was enabled is not completed, so the
+# context serves tls's default TLS 1.2 list, ChaCha20 among it.
+plant nist-tls12-not-completed src/tls/endpoint.c testTls_settings \
+  'TlsSettings.NistPresetHoldsOverTls12InEitherOrder' \
+  '    if ((cfg->versions & GTLS_VERSION_TLS12) && !cfg->tls12_suites) {' \
+  '    if (false) {'
+
+# The preset applied with TLS 1.2 and then TLS 1.2 disabled keeps its TLS
+# 1.2 list, which tls refuses.
+plant nist-tls12-list-kept src/tls/endpoint.c testTls_settings \
+  'TlsSettings.NistPresetThenTls12DisabledIsServed' \
+  '        && cfg->tls12_suites == NIST_TLS12_SUITES) {' \
+  '        && false) {'
+
+# A TLS 1.2 list naming a suite the preset excludes is served.
+plant nist-excluded-suite-served src/tls/endpoint.c testTls_settings \
+  'TlsSettings.NistPresetWithAChaChaTls12ListIsRefused' \
+  '      if (!nist_tls12_suite(c->tls12_suites[i])) {' \
+  '      if (false) {'
+
 plant fetch-without-fetcher src/tls/endpoint.c testTls_settings \
   'TlsSettings.FetchWithoutFetcherIsRefused' \
   '  if (c->revocation_fetch != GTLS_REVOCATION_FETCH_OFF

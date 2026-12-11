@@ -220,6 +220,78 @@ TEST(TlsSettings, NistPresetRefusesAChaChaOnlyClient) {
   EXPECT_EQ(gnio_conn_tls_suite(served.n.conn), GTLS_SUITE_AES_128_GCM_SHA256);
 }
 
+// A TLS 1.2 client that offers only ChaCha20-Poly1305, and one that offers
+// only AES-GCM.
+static void chacha12(GTLS_ContextConfig * c) {
+  static const GTLS_Tls12Suite only[2] = {
+      GTLS_TLS12_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+      GTLS_TLS12_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256};
+  c->versions = GTLS_VERSION_TLS12;
+  c->tls12_suites = only;
+  c->tls12_suite_count = 2;
+}
+static void aes12(GTLS_ContextConfig * c) {
+  static const GTLS_Tls12Suite only[2] = {
+      GTLS_TLS12_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+      GTLS_TLS12_ECDHE_RSA_WITH_AES_128_GCM_SHA256};
+  c->versions = GTLS_VERSION_TLS12;
+  c->tls12_suites = only;
+  c->tls12_suite_count = 2;
+}
+
+// The preset holds over TLS 1.2 whichever order it and the versions were
+// set in: a ChaCha-only TLS 1.2 client is refused both ways.
+TEST(TlsSettings, NistPresetHoldsOverTls12InEitherOrder) {
+  for (bool preset_first : {false, true}) {
+    SCOPED_TRACE(preset_first ? "preset, then TLS 1.2" : "TLS 1.2, then preset");
+    Endpoint e(true, 0, false);
+    if (preset_first) {
+      gnio_tls_nist_preset(&e.sc->cfg);
+      e.sc->cfg.versions |= GTLS_VERSION_TLS12;
+    } else {
+      e.sc->cfg.versions |= GTLS_VERSION_TLS12;
+      gnio_tls_nist_preset(&e.sc->cfg);
+    }
+    ASSERT_EQ(e.make(), GNIO_OK);
+    Try refused(e, "toy.test", chacha12);
+    EXPECT_FALSE(refused.c.connected());
+    EXPECT_EQ(gtls_conn_peer_alert(refused.c.conn),
+        GTLS_ALERT_HANDSHAKE_FAILURE);
+    Try served(e, "toy.test", aes12);
+    ASSERT_TRUE(served.c.connected());
+    EXPECT_EQ(gnio_conn_tls_version(served.n.conn), 0x0303);
+  }
+}
+
+// Applied with TLS 1.2 and then TLS 1.2 disabled: the TLS 1.2 list goes
+// with it rather than being refused by tls.
+TEST(TlsSettings, NistPresetThenTls12DisabledIsServed) {
+  Endpoint e(true, 0, false);
+  e.sc->cfg.versions |= GTLS_VERSION_TLS12;
+  gnio_tls_nist_preset(&e.sc->cfg);
+  e.sc->cfg.versions = GTLS_VERSION_TLS13;
+  EXPECT_EQ(gnio_tls_settings_problem(&e.settings, GTLS_ROLE_SERVER), nullptr);
+  ASSERT_EQ(e.make(), GNIO_OK);
+  Try served(e, "toy.test");
+  EXPECT_TRUE(served.c.connected());
+}
+
+// A TLS 1.2 list of the caller's own that names a suite the preset excludes
+// cannot be honored, and is refused rather than served.
+TEST(TlsSettings, NistPresetWithAChaChaTls12ListIsRefused) {
+  Endpoint e(true, 0, false);
+  gnio_tls_nist_preset(&e.sc->cfg);
+  chacha12(&e.sc->cfg);
+  e.sc->cfg.versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
+  EXPECT_TRUE(contains(gnio_tls_settings_problem(&e.settings,
+      GTLS_ROLE_SERVER), "NIST"));
+  EXPECT_EQ(e.make(), GNIO_ERR_INVALID);
+  aes12(&e.sc->cfg);
+  e.sc->cfg.versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
+  EXPECT_EQ(gnio_tls_settings_problem(&e.settings, GTLS_ROLE_SERVER), nullptr)
+      << "a narrower NIST list is the caller's to choose";
+}
+
 TEST(TlsSettings, FetchWithoutFetcherIsRefused) {
   Endpoint e(true, 0, false);
   GNIO_TlsRef * trust = nullptr;

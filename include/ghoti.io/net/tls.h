@@ -251,9 +251,14 @@ GNIO_API const char * gnio_tls_settings_problem(
  *        selection, and nothing else.
  *
  * TLS 1.3: `TLS_AES_128_GCM_SHA256` and `TLS_AES_256_GCM_SHA384`. TLS 1.2:
- * the four ECDHE suites with AES-GCM, set only when @p config's `versions`
- * enables TLS 1.2 (`tls` refuses a TLS 1.2 list on a context without it), so
- * call this after choosing the versions. Groups: P-256 and P-384 (sections
+ * the four ECDHE suites with AES-GCM, set here only when @p config's
+ * `versions` enables TLS 1.2 (`tls` refuses a TLS 1.2 list on a context
+ * without it). The endpoint recognizes the preset by its TLS 1.3 list and
+ * completes it when it builds a context, so the order does not matter:
+ * versions changed after this get the NIST TLS 1.2 list when TLS 1.2 is
+ * enabled and no other list was set, and none when it is not. A TLS 1.2
+ * list of the caller's own that names a suite the preset excludes is
+ * refused (gnio_tls_settings_problem() says so). Groups: P-256 and P-384 (sections
  * 3.3.1.1, 3.3.1.2 and 3.4.2.2). No ChaCha20-Poly1305 and no X25519, which the
  * guideline does not list. The lists are static, so nothing is allocated.
  *
