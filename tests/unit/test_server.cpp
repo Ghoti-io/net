@@ -587,17 +587,25 @@ struct Fixture {
 // connect succeeds, and read what comes. RESET when the server reset it,
 // whether the connect itself saw the reset or a read did; anything else is
 // what was read instead.
+// What a connected client is answered with, once it sends @p text.
+Got answer(Client & c, const std::string & text) {
+  // The text may meet the refusal. When the reset has already arrived, the
+  // send is what reports it, and a read after that sees only an end of
+  // stream: the reset is the send's to report.
+  if (!text.empty() && !c.send_text(text) && client_reset_error()) {
+    return Got::RESET;
+  }
+  std::string got;
+  Got g = c.read_to_end(got);
+  return got.empty() ? g : Got::DATA;
+}
+
 Got refused(Client & c, const GCU_Socket_Address & a,
     const std::string & text = "") {
   if (!c.connect_to(a)) {
     return c.connect_reset ? Got::RESET : Got::TIMEOUT;
   }
-  if (!text.empty()) {
-    (void)c.send_text(text); // may already be refused
-  }
-  std::string got;
-  Got g = c.read_to_end(got);
-  return got.empty() ? g : Got::DATA;
+  return answer(c, text);
 }
 
 void expect_echo(Client & c, const std::string & text) {
@@ -2604,6 +2612,39 @@ TEST(ServerProxy, AVersion2HeaderLongerThanTheBufferIsTaken) {
 }
 
 /* ---- Memory and limits ---------------------------------------------------------- */
+
+// The helpers' own control: a reset that reaches the client before its text
+// is sent is still a reset. The send reports it, and a read after that sees
+// only an end of stream, so a loaded machine, where the reset often wins,
+// once read a refusal as an orderly end. Here the reset is made to win.
+TEST(ServerLimits, AResetBeforeTheClientSendsIsAReset) {
+  ClientSocket l = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_NE(l, CLIENT_INVALID);
+  struct sockaddr_in sin;
+  std::memset(&sin, 0, sizeof sin);
+  sin.sin_family = AF_INET;
+  sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t len = sizeof sin;
+  ASSERT_EQ(bind(l, reinterpret_cast<struct sockaddr *>(&sin), sizeof sin), 0);
+  ASSERT_EQ(listen(l, 1), 0);
+  ASSERT_EQ(getsockname(l, reinterpret_cast<struct sockaddr *>(&sin), &len), 0);
+  GCU_Socket_Address a = addr("127.0.0.1", ntohs(sin.sin_port));
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  ClientSocket taken = accept(l, nullptr, nullptr);
+  ASSERT_NE(taken, CLIENT_INVALID);
+  struct linger lg = {1, 0};
+  ASSERT_EQ(setsockopt(taken, SOL_SOCKET, SO_LINGER,
+      reinterpret_cast<const char *>(&lg), sizeof lg), 0);
+  client_close(taken);
+  client_close(l);
+  struct pollfd p;
+  p.fd = c.fd;
+  p.events = POLLIN;
+  p.revents = 0;
+  ASSERT_EQ(client_poll(&p, 5000), 1) << "the reset did not arrive";
+  EXPECT_EQ(answer(c, "x"), Got::RESET);
+}
 
 // A budget lowered below what the server holds refuses the next connection
 // for memory, at once; raised again, the next is served.

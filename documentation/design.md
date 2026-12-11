@@ -1688,6 +1688,7 @@ rules out:
 | `pause-timer-oom-closes-listener` | after a memory shed, a pause whose timer cannot be started closes the listener for good | `ServerBackoff.APauseWhoseTimerCannotStartKeepsTheListener` |
 | `emfile-timer-oom-spins` | out of descriptors with the pause's timer refused, the listener accepts again at once and spins | `ServerBackoff.ADescriptorShortageWhosePauseCannotBeTimedFailsTheListener` |
 | `listener-failed-before-close` | a listener is reported failed before its socket is closed, so a client connecting on the event waits in a backlog nobody accepts | `ServerBackoff.AnAcceptThatCannotStartOnABadSocketFailsTheListener` |
+| `refusal-reset-read-as-end` | the tests' refusal helper reads after a send that has already reported the reset, and takes the end of stream it then sees for an orderly close (a loaded machine, where the reset beats the client's text, made this a sporadic failure) | `ServerLimits.AResetBeforeTheClientSendsIsAReset` |
 | `shed-takes-one` | one shed takes a single connection, so a backlog is reset one per pause | `ServerBackoff.AShedTakesSixtyFourAtOnceAndResetsEachCounted` |
 | `shed-closes-without-reset` | a shed connection is closed without `SO_LINGER`, so its client sees a FIN | the same |
 | `shed-counted-after-reset` | a shed connection is counted after its reset | the same |

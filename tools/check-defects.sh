@@ -658,6 +658,18 @@ plant listener-failed-before-close src/server/server.c testServer \
   }
   listener_close(l);'
 
+# The tests' refusal helper reads after a send that reported the reset, and
+# so takes a reset that beat the client's text for an orderly end.
+plant refusal-reset-read-as-end tests/unit/test_server.cpp testServer \
+  'ServerLimits.AResetBeforeTheClientSendsIsAReset' \
+  'assert: tests/unit/test_server.cpp: answer(c, "x") == Got::RESET' \
+  '  if (!text.empty() && !c.send_text(text) && client_reset_error()) {
+    return Got::RESET;
+  }' \
+  '  if (!text.empty()) {
+    (void)c.send_text(text);
+  }'
+
 # One shed takes a single connection: a backlog is reset one per pause.
 plant shed-takes-one src/server/server.c testServer \
   'ServerBackoff.AShedTakesSixtyFourAtOnceAndResetsEachCounted' \
