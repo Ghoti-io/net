@@ -404,6 +404,49 @@ TEST(DialEngine, TheSourcesDecideTheOrder) {
   EXPECT_EQ(w.attempts(), AT4 "0 " AT6 "250");
 }
 
+// What the system says of each source reaches the sort: of two addresses
+// that would be tried as listed, the rule each attribute feeds puts the second
+// first. A home address has no case: rule 4 decides only beside a care-of
+// address, which no system reports.
+TEST(DialEngine, EachAttributeOfASourceReachesTheSort) {
+  struct Row {
+    const char * name;
+    uint32_t first_flags;
+    uint32_t second_flags;
+    uint8_t first_prefix;
+    uint8_t second_prefix;
+  } rows[] = {
+    {"deprecated", GCU_SOCKET_SOURCE_DEPRECATED, 0, 24, 24},
+    {"encapsulated", GCU_SOCKET_SOURCE_ENCAPSULATED, 0, 24, 24},
+    {"prefix length", 0, 0, 8, 24},
+  };
+  for (const Row & r : rows) {
+    SCOPED_TRACE(r.name);
+    World w;
+    w.v4(0, {"198.51.100.1", "203.0.113.1"});
+    w.v6(0, {}, true);
+    GCU_Socket_Source first;
+    std::memset(&first, 0, sizeof first);
+    first.size = sizeof first;
+    first.available = true;
+    GCU_Socket_Source second = first;
+    first.address = at("198.51.100.200");
+    first.flags = r.first_flags;
+    first.prefix_length = r.first_prefix;
+    second.address = at("203.0.113.200");
+    second.flags = r.second_flags;
+    second.prefix_length = r.second_prefix;
+    GCU_Socket_Address one = at("198.51.100.1");
+    GCU_Socket_Address other = at("203.0.113.1");
+    ASSERT_EQ(gnio_script_connector_source(w.sc, &one, &first), GNIO_OK);
+    ASSERT_EQ(gnio_script_connector_source(w.sc, &other, &second), GNIO_OK);
+    ASSERT_EQ(w.create(), GNIO_OK);
+    (void)w.dial("host.example");
+    w.run(1000);
+    EXPECT_EQ(w.attempts(), "203.0.113.1@0 198.51.100.1@250");
+  }
+}
+
 TEST(DialEngine, WhatTheResolverSaysWhenNoAddressCame) {
   struct Row {
     GNIO_ResolveStatus v6;

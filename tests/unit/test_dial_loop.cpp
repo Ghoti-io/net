@@ -500,6 +500,64 @@ TEST(DialLoop, AResolversOwnLimitIsCounted) {
   EXPECT_EQ(st.lookups_in_flight, 0u);
 }
 
+namespace {
+
+// A name of two addresses: the broadcast address, which no stream reaches
+// and no source serves, then this host.
+GCU_Resolver_Result two_addresses(void * data, const char *,
+    GCU_Socket_Family family, GCU_Socket_Type,
+    GCU_Socket_Address * addresses, size_t capacity, size_t * count,
+    int * error, int * os_error) {
+  uint16_t port = *static_cast<uint16_t *>(data);
+  *count = 0;
+  *error = 0;
+  *os_error = 0;
+  if (family != GCU_SOCKET_IPV4 || capacity < 2) {
+    return GCU_RESOLVER_NOT_FOUND;
+  }
+  addresses[0] = address("255.255.255.255", port);
+  addresses[1] = address("127.0.0.1", port);
+  *count = 2;
+  return GCU_RESOLVER_OK;
+}
+
+} // namespace
+
+// RFC 6724, rule 1, with the system's own sources: an address nothing can
+// send to goes after one that can be sent to, so it is never attempted. The
+// policy table puts that address first where the sources are not known.
+TEST(DialLoop, AnAddressWithNoSourceIsTriedLast) {
+  NEEDS_A_LOOP();
+  Loop loop;
+  EchoServer server(loop);
+  uint16_t port = server.listen("127.0.0.1");
+  ASSERT_NE(port, 0);
+  GCU_Resolver_Config two;
+  gcu_resolver_config_default(&two);
+  two.query = two_addresses;
+  two.query_data = &port;
+  GNIO_DialerConfig config;
+  gnio_dialer_config_default(&config);
+  config.resolver_config = &two;
+  GNIO_AddressPolicy table[16];
+  size_t rows = gnio_address_policy_default(table, 15);
+  ASSERT_LT(rows, 16u);
+  table[rows].prefix.address = address("255.255.255.255", 0);
+  table[rows].prefix.bits = 32;
+  table[rows].precedence = 100;
+  table[rows].label = 4;
+  config.policy = table;
+  config.policy_count = rows + 1;
+  Dialer dialer(loop, &config);
+  Client c;
+  ASSERT_EQ(dialer.dial(c, "two.test", port), GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return c.calls; }));
+  ASSERT_EQ(c.result, GNIO_OK) << c.report.failure;
+  EXPECT_EQ(c.report.attempts, 1u);
+  c.destroy();
+  EXPECT_TRUE(loop.until([&] { return !gnio_dialer_outstanding(dialer.d); }));
+}
+
 TEST(DialLoop, APortWithNoListenerIsRefused) {
   NEEDS_A_LOOP();
   Loop loop;

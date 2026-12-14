@@ -1414,6 +1414,14 @@ plant dialer-handshake-time-ignored src/dial/dial.c testDial_tls \
   'dialer->timeouts.handshake_ms, dialer->clock);' \
   '0, dialer->clock);'
 
+# The system connector is not asked for source addresses.
+plant system-sources-never-asked src/dial/connector.c testDial_loop \
+  'DialLoop.AnAddressWithNoSourceIsTriedLast' \
+  'assert: tests/unit/test_dial_loop.cpp: c.report.attempts == 1u' \
+  'out_connector->sources = sources;' \
+  'out_connector->sources = NULL;
+  (void)sources;'
+
 # A client's context is built without the revocation store.
 plant client-revocation-store-withheld src/tls/endpoint.c testDial_tls \
   'DialTls.AClientContextHasTheRevocationStore' \
@@ -1422,6 +1430,27 @@ plant client-revocation-store-withheld src/tls/endpoint.c testDial_tls \
       || ' \
   '  bool checks_peer = false
       || '
+
+# A deprecated source is taken for a current one.
+plant source-deprecated-dropped src/dial/dial.c testDial_engine \
+  'DialEngine.EachAttributeOfASourceReachesTheSort' \
+  'assert: tests/unit/test_dial_engine.cpp: w.attempts() == "203.0.113.1@0 198.51.100.1@250"' \
+  '        s->deprecated = (from[i].flags & GCU_SOCKET_SOURCE_DEPRECATED) != 0;' \
+  '        s->deprecated = false;'
+
+# A route through a tunnel is taken for a native one.
+plant source-tunnel-dropped src/dial/dial.c testDial_engine \
+  'DialEngine.EachAttributeOfASourceReachesTheSort' \
+  'assert: tests/unit/test_dial_engine.cpp: w.attempts() == "203.0.113.1@0 198.51.100.1@250"' \
+  '            (from[i].flags & GCU_SOCKET_SOURCE_ENCAPSULATED) != 0;' \
+  '            false;'
+
+# The length of a source's subnet is not passed on.
+plant source-prefix-dropped src/dial/dial.c testDial_engine \
+  'DialEngine.EachAttributeOfASourceReachesTheSort' \
+  'assert: tests/unit/test_dial_engine.cpp: w.attempts() == "203.0.113.1@0 198.51.100.1@250"' \
+  '        s->prefix_length = from[i].prefix_length;' \
+  '        s->prefix_length = 0;'
 
 # ---- The fiber layer ------------------------------------------------------
 

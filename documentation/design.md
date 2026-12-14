@@ -2200,6 +2200,10 @@ rules out:
 | `dialed-timers-never-start` | a dialed connection's timer is never started | `DialLoop.ADialedConnectionsDeadlinePasses` |
 | `dialer-handshake-time-ignored` | a dialed connection's handshake takes no time limit from the dialer | `DialTls.TheDialersHandshakeTimeEndsASilentHandshake` |
 | `client-revocation-store-withheld` | a client's context has no revocation store | `DialTls.AClientContextHasTheRevocationStore` |
+| `system-sources-never-asked` | the system is never asked for source addresses | `DialLoop.AnAddressWithNoSourceIsTriedLast` |
+| `source-deprecated-dropped` | a deprecated source is taken for a current one | `DialEngine.EachAttributeOfASourceReachesTheSort` |
+| `source-tunnel-dropped` | a route through a tunnel is taken for a native one | `DialEngine.EachAttributeOfASourceReachesTheSort` |
+| `source-prefix-dropped` | the length of a source's subnet is not passed on | `DialEngine.EachAttributeOfASourceReachesTheSort` |
 | `not-found-family-fails-dial` | one family with no address ends the lookup | `Resolver.NotFoundForOneFamilyIsAnEmptyAnswer` |
 | `socket-closed-before-completion` | a canceled attempt closes its socket with its connect in flight | `DialLoop.LoserSocketClosesOnlyAfterItsCompletion` |
 | `system-resolver-a-first` | the system resolver asks for IPv4 first | `Resolver.SystemStartsAaaaBeforeA` |
