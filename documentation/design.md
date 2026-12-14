@@ -1142,7 +1142,8 @@ are planted together; no input was found that fails `tls` in the length
 read alone, since by then its output buffer has the room.
 
 **The accessors** - `gnio_conn_is_tls`, `gnio_conn_tls_alpn`,
-`_server_name`, `_version`, `_suite`, `_identity`, `_peer_chain`,
+`_server_name`, `_version`, `_suite`, `_identity`, `_client_auth`,
+`_peer_chain`,
 `_revocation`, `_failure` and `_alert` - pass through to `tls`'s own. A
 plaintext connection answers `GNIO_ERR_INVALID` (or 0); what they return is
 valid until `on_end` returns.
@@ -1704,6 +1705,7 @@ rules out:
 | `proxy-from-unlisted-source` | a source list's prefix is compared only to its last whole byte, so a source one bit outside a /9 is taken | `ServerProxy.ASourceOneBitOutsideItsPrefixIsRefused` |
 | `prefix-mapped-not-matched` | an IPv4 prefix no longer matches the IPv4-mapped form of its addresses | `PrefixMatch.AnIPv4PrefixMatchesItsAddressesAndTheirMappedForm` |
 | `prefix-length-unchecked` | a prefix longer than its family's addresses compares the bytes past them | `PrefixMatch.WhatCannotBeAPrefixMatchesNothing` |
+| `conn-client-auth-not-passed` | the client-authentication outcome is answered without asking `tls`, so a client that declined reads as one never asked | `TlsWrap.TheClientAuthenticationOutcomeIsPassedThrough` |
 | `proxy-unnamed-client-per-address` | a header naming no client is counted against the proxy's address under the per-address cap | `ServerProxy.HeadersNamingNoClientAreCountedAgainstTheProxy` |
 | `proxy-sniffed` | bytes that are not a PROXY header are taken for a client that sent none | `ServerProxy.ANoHeaderConnectionIsRefusedNotGuessed` |
 | `timer-leaked-per-connection` | a closed connection's timer is left running, and holds its state until it fires | `ServerTimers.AnEndedConnectionLeavesNoTimer` |

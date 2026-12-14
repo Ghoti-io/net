@@ -106,9 +106,62 @@ TEST(TlsWrap, PlaintextConnectionsAnswerTheAccessorsWithInvalid) {
   EXPECT_FALSE(gnio_conn_is_tls(n.conn));
   EXPECT_FALSE(gnio_conn_is_tls(nullptr));
   EXPECT_EQ(gnio_conn_tls_alpn(n.conn, &p, &len), GTLS_ERR_INVALID);
+  GTLS_ClientAuthStatus status;
+  EXPECT_EQ(gnio_conn_tls_client_auth(n.conn, &status, nullptr),
+      GTLS_ERR_INVALID);
+  EXPECT_EQ(gnio_conn_tls_client_auth(nullptr, &status, nullptr),
+      GTLS_ERR_INVALID);
   EXPECT_EQ(gnio_conn_tls_version(n.conn), 0);
   EXPECT_EQ(gnio_conn_tls_resume(n.conn), GNIO_ERR_INVALID);
   EXPECT_EQ(gnio_conn_start_tls(n.conn, nullptr, nullptr), GNIO_ERR_INVALID);
+}
+
+// The outcome of client authentication, which an empty peer chain cannot
+// tell: not asked, asked and declined, or a certificate accepted.
+TEST(TlsWrap, TheClientAuthenticationOutcomeIsPassedThrough) {
+  struct Case {
+    GTLS_ClientAuthMode mode;
+    bool with_cert;
+    GTLS_ClientAuthStatus want;
+  };
+  const Case cases[] = {
+      {GTLS_CLIENT_AUTH_NONE, false, GTLS_CLIENT_AUTH_NOT_REQUESTED},
+      {GTLS_CLIENT_AUTH_REQUEST, false, GTLS_CLIENT_AUTH_DECLINED},
+      {GTLS_CLIENT_AUTH_REQUIRE, true, GTLS_CLIENT_AUTH_AUTHENTICATED},
+  };
+  for (const Case & k : cases) {
+    SCOPED_TRACE(k.want);
+    Recorder r;
+    Endpoint e(true, 0, false);
+    Net n;
+    Client c("toy.test", {}, nullptr, k.with_cert);
+    GNIO_TlsRef * trust = nullptr;
+    if (k.mode != GTLS_CLIENT_AUTH_NONE) {
+      ASSERT_EQ(gnio_tls_ref_create(nullptr, pki().trust, nullptr, nullptr,
+          &trust), GNIO_OK);
+      e.settings.trust = trust;
+      e.sc->cfg.client_auth = k.mode;
+    }
+    ASSERT_EQ(e.make(), GNIO_OK);
+    if (trust) {
+      ASSERT_EQ(gnio_tls_ref_release(trust), GNIO_OK);
+    }
+    ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+    r.conn = n.conn;
+    c.step(n);
+    ASSERT_EQ(start_tls(n, e), GNIO_OK);
+    exchange(n, c);
+    ASSERT_TRUE(c.connected());
+    GTLS_ClientAuthStatus status = GTLS_CLIENT_AUTH_PENDING;
+    EXPECT_EQ(gnio_conn_tls_client_auth(n.conn, &status, nullptr), GTLS_OK);
+    EXPECT_EQ(status, k.want);
+    GTLS_PeerChain chain;
+    std::memset(&chain, 0, sizeof chain);
+    EXPECT_EQ(gnio_conn_tls_peer_chain(n.conn, &chain), GTLS_OK);
+    EXPECT_EQ(chain.count > 0, k.with_cert);
+    gnio_conn_destroy(n.conn);
+    n.conn = nullptr;
+  }
 }
 
 TEST(TlsWrap, TheProtocolsAlpnIsSelected) {

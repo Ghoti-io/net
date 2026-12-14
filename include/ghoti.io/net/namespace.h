@@ -127,6 +127,7 @@
 #define gnio_conn_start_tls GHOTIIO_NET(gnio_conn_start_tls)
 #define gnio_conn_tls_alert GHOTIIO_NET(gnio_conn_tls_alert)
 #define gnio_conn_tls_alpn GHOTIIO_NET(gnio_conn_tls_alpn)
+#define gnio_conn_tls_client_auth GHOTIIO_NET(gnio_conn_tls_client_auth)
 #define gnio_conn_tls_failure GHOTIIO_NET(gnio_conn_tls_failure)
 #define gnio_conn_tls_identity GHOTIIO_NET(gnio_conn_tls_identity)
 #define gnio_conn_tls_peer_chain GHOTIIO_NET(gnio_conn_tls_peer_chain)

@@ -1739,6 +1739,12 @@ GTLS_Result gnio_conn_tls_peer_chain(const GNIO_Conn * c,
   return c && c->tls ? gtls_conn_peer_chain(c->tls, out) : GTLS_ERR_INVALID;
 }
 
+GTLS_Result gnio_conn_tls_client_auth(const GNIO_Conn * c,
+    GTLS_ClientAuthStatus * status, size_t * identity) {
+  return c && c->tls ? gtls_conn_client_auth(c->tls, status, identity)
+                     : GTLS_ERR_INVALID;
+}
+
 GTLS_Result gnio_conn_tls_revocation(const GNIO_Conn * c,
     GTLS_RevocationReport * out) {
   return c && c->tls ? gtls_conn_revocation(c->tls, out) : GTLS_ERR_INVALID;

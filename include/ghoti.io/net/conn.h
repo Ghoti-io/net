@@ -803,6 +803,12 @@ GNIO_API GTLS_Result gnio_conn_tls_identity(const GNIO_Conn * conn,
 /** @brief The client's certificate chain (`gtls_conn_peer_chain()`). */
 GNIO_API GTLS_Result gnio_conn_tls_peer_chain(const GNIO_Conn * conn,
     GTLS_PeerChain * out);
+/** @brief The outcome of client authentication
+ *         (`gtls_conn_client_auth()`): what tells a certificate that was not
+ *         asked for from one the client declined to send, which an empty
+ *         chain does not. */
+GNIO_API GTLS_Result gnio_conn_tls_client_auth(const GNIO_Conn * conn,
+    GTLS_ClientAuthStatus * status, size_t * identity);
 /** @brief The revocation check's report (`gtls_conn_revocation()`). */
 GNIO_API GTLS_Result gnio_conn_tls_revocation(const GNIO_Conn * conn,
     GTLS_RevocationReport * out);

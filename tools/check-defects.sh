@@ -1915,6 +1915,20 @@ plant fuzz-tls-output-bound src/conn/conn.c fuzz-replay 'output bound' \
   '  size_t buffered = c->out_len;
   if (buffered > c->out_max'
 
+# The client-authentication outcome is answered without asking `tls`, so a
+# client that declined reads as one never asked.
+plant conn-client-auth-not-passed src/conn/conn.c testTls_wrap \
+  'TlsWrap.TheClientAuthenticationOutcomeIsPassedThrough' \
+  'assert: tests/unit/test_tls_wrap.cpp: status == k.want' \
+  '  return c && c->tls ? gtls_conn_client_auth(c->tls, status, identity)
+                     : GTLS_ERR_INVALID;' \
+  '  (void)identity;
+  if (c && c->tls) {
+    *status = GTLS_CLIENT_AUTH_NOT_REQUESTED;
+    return GTLS_OK;
+  }
+  return GTLS_ERR_INVALID;'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1
