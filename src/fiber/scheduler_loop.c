@@ -44,6 +44,8 @@ static GNIO_Result of_loop(GCU_Loop_Result r) {
   }
 }
 
+// TODO(windows): cutil's fibers are Windows's own there, resumed from a
+// completion port; this has not run on Windows.
 static GNIO_Result loop_park(void * ctx, GNIO_FiberPark * park,
     uint64_t delay_ms) {
   GCU_Loop * loop = ctx;

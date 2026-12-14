@@ -107,6 +107,8 @@ static GNIO_Result result_of(GCU_Resolver_Result r) {
   }
 }
 
+// TODO(windows): the two lookups are Winsock's getaddrinfo there; none of
+// this has run on Windows.
 static GNIO_Result start(void * ctx, GNIO_Lookup * lookup, GCU_Loop * loop,
     const char * name, size_t name_len, uint16_t port) {
   System * s = ctx;
