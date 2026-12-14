@@ -239,6 +239,7 @@ TEST(Observability, NoSentinelReachesAHookOrCounter) {
   EXPECT_EQ(d.listeners[0], "front");
   EXPECT_EQ(static_cast<const void *>(d.reports[0].listener),
       static_cast<const void *>(d.observer.info.listener_name));
+
 }
 
 int main(int argc, char ** argv) {

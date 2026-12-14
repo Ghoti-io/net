@@ -32,6 +32,15 @@
 #define E_REFUSED ECONNREFUSED
 #endif
 
+#ifdef __linux__
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 using loopfx::Client;
 using loopfx::Dialer;
 using loopfx::EchoServer;
@@ -91,6 +100,98 @@ TEST(DialLoopback, LocalhostConnectsToAListenerOnEitherFamily) {
     c.destroy();
   }
 }
+
+#ifdef __linux__
+namespace {
+
+// A loopback address whose connects get no answer: a listener that accepts
+// nothing, with its queue full, so that the system drops what arrives.
+struct Unanswering {
+  int listener = -1;
+  std::vector<int> queued;
+  uint16_t port = 0;
+
+  Unanswering() {
+    struct sockaddr_in at{};
+    at.sin_family = AF_INET;
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    listener = socket(AF_INET, SOCK_STREAM, 0);
+    socklen_t len = sizeof at;
+    if (listener < 0
+        || bind(listener, reinterpret_cast<sockaddr *>(&at), len)
+        || listen(listener, 0)
+        || getsockname(listener, reinterpret_cast<sockaddr *>(&at), &len)) {
+      return;
+    }
+    // Fill the queue until a connect stays waiting.
+    for (int i = 0; i < 8; i++) {
+      int fd = socket(AF_INET, SOCK_STREAM, 0);
+      queued.push_back(fd);
+      (void)fcntl(fd, F_SETFL, O_NONBLOCK);
+      (void)connect(fd, reinterpret_cast<sockaddr *>(&at), len);
+      struct pollfd p{fd, POLLOUT, 0};
+      if (poll(&p, 1, 200) == 0) {
+        port = ntohs(at.sin_port);
+        return;
+      }
+    }
+  }
+  ~Unanswering() {
+    for (int fd : queued) {
+      (void)close(fd);
+    }
+    if (listener >= 0) {
+      (void)close(listener);
+    }
+  }
+};
+
+} // namespace
+
+// The loop's timer is what starts the next attempt when the first says
+// nothing.
+TEST(DialLoop, TheNextAddressIsTriedWhenTheStaggerIsDue) {
+  NEEDS_A_LOOP();
+  Unanswering silent;
+  ASSERT_NE(silent.port, 0);
+  Loop loop;
+  EchoServer server(loop);
+  uint16_t port = server.listen("127.0.0.1");
+  ASSERT_NE(port, 0);
+  Dialer dialer(loop);
+  Client c;
+  GCU_Socket_Address both[2] = {
+      address("127.0.0.1", silent.port), address("127.0.0.1", port)};
+  GNIO_DialOptions o = c.options();
+  ASSERT_EQ(gnio_dial_address(dialer.d, loop.gcu, both, 2, &o, &c.dial),
+      GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return c.calls; }));
+  ASSERT_EQ(c.result, GNIO_OK) << c.report.failure;
+  EXPECT_EQ(gnio_conn_info(c.conn)->peer.port, port);
+  EXPECT_EQ(c.report.attempts, 2u);
+  c.destroy();
+  EXPECT_TRUE(loop.until([&] { return !gnio_dialer_outstanding(dialer.d); }));
+}
+
+// And what ends a dial that nothing answers.
+TEST(DialLoop, ADialNothingAnswersEndsAtItsDeadline) {
+  NEEDS_A_LOOP();
+  Unanswering silent;
+  ASSERT_NE(silent.port, 0);
+  Loop loop;
+  GNIO_DialerConfig config;
+  gnio_dialer_config_default(&config);
+  config.timeouts.dial_ms = 300;
+  Dialer dialer(loop, &config);
+  Client c;
+  ASSERT_EQ(dialer.dial(c, address("127.0.0.1", silent.port)), GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return c.calls; }));
+  EXPECT_EQ(c.result, GNIO_ERR_IO);
+  EXPECT_EQ(c.report.failure, GNIO_DIAL_DEADLINE);
+  EXPECT_GE(c.report.duration_ms, 300u);
+  EXPECT_TRUE(loop.until([&] { return !gnio_dialer_outstanding(dialer.d); }));
+}
+#endif // __linux__
 
 TEST(DialLoop, ADialedConnectionKnowsWhoItIsWith) {
   NEEDS_A_LOOP();

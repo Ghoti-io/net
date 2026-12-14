@@ -2194,6 +2194,8 @@ rules out:
 | `scope-ignored` | rule 8 is skipped | `DialSort.SmallerScopeFirst` |
 | `rule-prefix-ignored` | rule 9 is skipped | `DialSort.TheLongestMatchingPrefixComesFirst` |
 | `rule-prefix-unbounded` | rule 9 compares past the source's subnet | `DialSort.TheLongestMatchingPrefixComesFirst` |
+| `stagger-timer-unset` | the timer between attempts is never set | `DialLoop.TheNextAddressIsTriedWhenTheStaggerIsDue` |
+| `deadline-timer-unset` | a dial's deadline is never set | `DialLoop.ADialNothingAnswersEndsAtItsDeadline` |
 | `not-found-family-fails-dial` | one family with no address ends the lookup | `Resolver.NotFoundForOneFamilyIsAnEmptyAnswer` |
 | `socket-closed-before-completion` | a canceled attempt closes its socket with its connect in flight | `DialLoop.LoserSocketClosesOnlyAfterItsCompletion` |
 | `system-resolver-a-first` | the system resolver asks for IPv4 first | `Resolver.SystemStartsAaaaBeforeA` |

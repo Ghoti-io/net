@@ -1371,6 +1371,22 @@ plant policy-without-default-taken src/dial/dial.c testDial_engine \
   '  return all || count;
 }'
 
+# The loop's timer is never set for the next attempt.
+plant stagger-timer-unset src/dial/dial.c testDial_loop \
+  'DialLoop.TheNextAddressIsTriedWhenTheStaggerIsDue' \
+  'assert: tests/unit/test_dial_loop.cpp: Value of: loop.until([&] { return c.calls; })' \
+  'next = d->attempting ? attempt_due(d) : d->resolution_at;' \
+  'next = d->attempting ? GNIO_NEVER : d->resolution_at;'
+
+# The loop's timer is never set for the dial's deadline.
+plant deadline-timer-unset src/dial/dial.c testDial_loop \
+  'DialLoop.ADialNothingAnswersEndsAtItsDeadline' \
+  'assert: tests/unit/test_dial_loop.cpp: Value of: loop.until([&] { return c.calls; })' \
+  '  uint64_t at = d->deadline;
+' \
+  '  uint64_t at = GNIO_NEVER;
+'
+
 # ---- The fiber layer ------------------------------------------------------
 
 # A park or a read is taken on another thread.

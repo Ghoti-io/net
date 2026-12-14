@@ -40,6 +40,8 @@ const char * const A4 = "192.0.2.1";
 const char * const B6 = "2001:db8::2";
 const char * const B4 = "192.0.2.2";
 
+// AS_WINNING: the first succeeds as late as the second would, and the second's
+// connection, made at the same instant, is the loser.
 enum class First { AT_ONCE, LATE, HANG, SUCCEEDS };
 
 struct Order {
