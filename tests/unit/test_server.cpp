@@ -1183,6 +1183,20 @@ GCU_Loop_Result timer_start(GCU_Loop * loop, GCU_Loop_Op * op, uint64_t ms) {
   return gcu_loop_timer_start(loop, op, ms);
 }
 
+// Set to run out of memory (and, with the second, of the pause's timer too)
+// from the loop's first accept on. Set after listening returns, the loop's
+// thread may or may not have taken the new socket's memory already.
+std::atomic<bool> short_at_accept{false};
+std::atomic<bool> untimed_at_accept{false};
+GCU_Loop_Result accept_start(
+    GCU_Loop * loop, GCU_Loop_Op * op, GCU_Socket * listener) {
+  if (short_at_accept.exchange(false)) {
+    no_timer = untimed_at_accept.load();
+    refuse = true;
+  }
+  return gcu_loop_accept(loop, op, listener);
+}
+
 // A server whose allocator can be made to refuse everything, listening on
 // one loop of its own.
 struct Server {
@@ -1190,7 +1204,10 @@ struct Server {
   GNIO_Server * s = nullptr;
   GCU_Socket_Address bound{};
 
-  void make(bool seam_timer) {
+  void make(bool seam_timer, bool short_from_the_first = false,
+      bool untimed_too = false) {
+    short_at_accept = short_from_the_first;
+    untimed_at_accept = untimed_too;
     refuse = false;
     no_timer = false;
     listener_failed = 0;
@@ -1208,6 +1225,7 @@ struct Server {
     if (seam_timer) {
       s->timer_start = timer_start;
     }
+    s->accept_start = accept_start;
     ASSERT_EQ(gnio_server_run_threads(s, 1), GNIO_OK);
     GCU_Socket_Address addr;
     gcu_socket_address_loopback(&addr, GCU_SOCKET_IPV4, 0);
@@ -1297,8 +1315,7 @@ struct Server {
 // the listener accepts again.
 TEST(ServerBackoff, AConnectionWaitingOnMemoryIsResetNotLeftSilent) {
   starve::Server sv;
-  ASSERT_NO_FATAL_FAILURE(sv.make(false));
-  starve::refuse = true;
+  ASSERT_NO_FATAL_FAILURE(sv.make(false, true));
   Got g = sv.starved_client();
   EXPECT_EQ(g, Got::RESET) << "the client was not reset (1 is an end, 3 a "
                               "wait): " << sv.counts();
@@ -1319,9 +1336,7 @@ TEST(ServerBackoff, AConnectionWaitingOnMemoryIsResetNotLeftSilent) {
 // can start, it pauses as before, and once memory is back it accepts.
 TEST(ServerBackoff, APauseWhoseTimerCannotStartKeepsTheListener) {
   starve::Server sv;
-  ASSERT_NO_FATAL_FAILURE(sv.make(true));
-  starve::no_timer = true;
-  starve::refuse = true;
+  ASSERT_NO_FATAL_FAILURE(sv.make(true, true, true));
   Got g = sv.starved_client();
   EXPECT_EQ(g, Got::RESET) << "the client was not reset (1 is an end, 3 a "
                               "wait): " << sv.counts();
