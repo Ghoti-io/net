@@ -461,7 +461,9 @@ def podman_run(name, interactive=True):
     passthrough none of 900."""
     cmd = [ENGINE, "run", "--rm", "--log-driver=passthrough", "--name", name]
     if engine_is_docker():
-        cmd[3] = "--log-driver=none"
+        # By value, so that a command without the option is left as it is.
+        cmd = ["--log-driver=none" if a == "--log-driver=passthrough" else a
+               for a in cmd]
     if interactive:
         cmd.append("-i")
     return cmd
