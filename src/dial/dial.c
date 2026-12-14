@@ -1203,6 +1203,11 @@ static void set_tls(GNIO_Dial * d, const char * host, size_t host_len) {
 
 static void link_dial(GNIO_Dialer * dialer, GNIO_Dial * d) {
   lock(dialer);
+  if (!d->loop) {
+    // One made from inside a tick is the next tick's: a redial that fails at
+    // once would otherwise keep this one going.
+    d->ticked = dialer->tick;
+  }
   d->next = dialer->dials;
   if (d->next) {
     d->next->prev = d;

@@ -539,6 +539,27 @@ TEST(Dial, CancelAfterTheOutcomeIsInvalid) {
   EXPECT_EQ(w.stats().canceled, 0u);
 }
 
+// A dial made from an outcome waits for the next tick, so that a redial that
+// fails at once cannot keep one tick going.
+TEST(Dial, ADialMadeFromAnOutcomeWaitsForTheNextTick) {
+  World w;
+  ASSERT_EQ(w.create(), GNIO_OK);
+  for (int i = 0; i < 2; i++) {
+    (void)w.plan(A4, 0, 111);
+  }
+  Outcome * first = w.dial_addresses({A4});
+  Outcome * again = nullptr;
+  first->inside = [&](GNIO_Dial *, GNIO_Conn *) {
+    again = w.dial_addresses({A4});
+  };
+  ASSERT_EQ(gnio_dialer_tick(w.dialer), GNIO_OK);
+  ASSERT_EQ(first->calls, 1);
+  ASSERT_NE(again, nullptr);
+  EXPECT_EQ(again->calls, 0);
+  ASSERT_EQ(gnio_dialer_tick(w.dialer), GNIO_OK);
+  EXPECT_EQ(again->calls, 1);
+}
+
 TEST(Dial, AnotherDialMayBeCanceledFromInsideTheOutcome) {
   World w;
   ASSERT_EQ(w.create(), GNIO_OK);

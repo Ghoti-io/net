@@ -2117,6 +2117,7 @@ rules out:
 | `untimed-address-dial-accepted` | a dial by address that cannot be timed is accepted and told at once | `DialLoop.ADialWhoseTimerCannotStartIsRefusedByTheCall` |
 | `untimed-name-dial-accepted` | the same by name | `DialLoop.ADialWhoseTimerCannotStartIsRefusedByTheCall` |
 | `cancel-from-on-open-told` | a dial canceled from its connection's `on_open` is told its outcome anyway | `Dial.CancelFromOnOpenTellsNothing` |
+| `dial-made-in-a-tick-runs-in-it` | a dial made from an outcome runs in the tick that made it | `Dial.ADialMadeFromAnOutcomeWaitsForTheNextTick` |
 | `pressed-budget-not-refused` | a dial is made on a pressed budget | `Dialer.ADialOnAPressedBudgetIsRefused` |
 | `rule-unusable-ignored` | RFC 6724 rule 1 is skipped | `DialSort.AnUnreachableDestinationComesLast` |
 | `rule-matching-scope-ignored` | rule 2 is skipped | `DialSort.MatchingScopeComesFirst` |

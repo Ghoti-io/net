@@ -314,7 +314,9 @@ GNIO_API GNIO_Result gnio_dial_cancel(GNIO_Dial * dial);
  *         the dialer's clock; ::GNIO_NEVER for none. */
 GNIO_API uint64_t gnio_dialer_next_wakeup(GNIO_Dialer * dialer);
 
-/** @brief Do what is due for the dials that have no loop. */
+/** @brief Do what is due for the dials that have no loop, each at most once.
+ *         A dial made during the call, from an outcome say, is left to the
+ *         next call. */
 GNIO_API GNIO_Result gnio_dialer_tick(GNIO_Dialer * dialer);
 
 /** @brief The key two dials to the same place by the same means share. */

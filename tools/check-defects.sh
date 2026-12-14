@@ -1292,6 +1292,13 @@ plant script-answers-outlive-failed-start src/script/dial_script.c testResolver 
   '      while (*mine) {' \
   '      while (*mine && !mine) {'
 
+# A dial made from an outcome runs in the tick that made it.
+plant dial-made-in-a-tick-runs-in-it src/dial/dial.c testDial_engine \
+  'Dial.ADialMadeFromAnOutcomeWaitsForTheNextTick' \
+  'assert: tests/unit/test_dial_engine.cpp: again->calls == 0' \
+  '    d->ticked = dialer->tick;' \
+  '    d->ticked = 0;'
+
 # ---- The fiber layer ------------------------------------------------------
 
 # A park or a read is taken on another thread.
