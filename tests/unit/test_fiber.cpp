@@ -25,6 +25,10 @@
 #include <thread>
 #include <vector>
 
+#ifdef __linux__
+#include <ucontext.h>
+#endif
+
 #define NEEDS_FIBERS()                                                        \
   if (!GCU_FIBER_SUPPORTED) {                                                 \
     GTEST_SKIP() << "this build has no fibers";                               \
@@ -36,11 +40,16 @@ namespace {
 // adapter has been.
 struct Kept {
   std::set<void *> freed;
+  size_t made = 0;
+  size_t refuse_from = SIZE_MAX; // the allocations that are refused
   GNIO_Allocator a;
   Kept() {
     a = *gnio_allocator_default();
     a.ctx = this;
-    a.malloc_fn = [](void *, size_t n) { return std::malloc(n ? n : 1); };
+    a.malloc_fn = [](void * ctx, size_t n) -> void * {
+      Kept * k = static_cast<Kept *>(ctx);
+      return k->made++ >= k->refuse_from ? nullptr : std::malloc(n ? n : 1);
+    };
     a.free_fn = [](void * ctx, void * p) {
       static_cast<Kept *>(ctx)->freed.insert(p);
     };
@@ -129,12 +138,20 @@ struct Rig {
     ASSERT_TRUE(started == GNIO_OK || (done && started == GNIO_ERR_CANCELLED))
         << started;
   }
+  // The adapter destroys the connection at its end: nothing may run it then.
+  bool over() const {
+    return gnio_fiber_conn_end_reason(fc) != GNIO_END_OPEN;
+  }
   // Run what the peer does, resuming the fiber whenever it is woken.
   void run() {
-    ASSERT_EQ(gnio_script_run(script, conn_), GNIO_OK);
+    if (!over()) {
+      ASSERT_EQ(gnio_script_run(script, conn_), GNIO_OK);
+    }
     while (manual.woken && !done) {
       resume();
-      ASSERT_EQ(gnio_script_run(script, conn_), GNIO_OK);
+      if (!over()) {
+        ASSERT_EQ(gnio_script_run(script, conn_), GNIO_OK);
+      }
     }
   }
   void resume() {
@@ -154,7 +171,7 @@ struct Rig {
   }
   ~Rig() {
     // A test that did not finish its fiber lets the connection go first.
-    if (!done && fiber) {
+    if (!done && fiber && !over()) {
       (void)gnio_script_reset(script);
       (void)gnio_script_run(script, conn_);
       while (manual.woken && !done) {
@@ -605,3 +622,116 @@ int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }
+
+// A second fiber may not park on an adapter already parked on: here the park
+// asks from inside the scheduler's.
+TEST(Fiber, ASecondParkIsRefused) {
+  NEEDS_FIBERS();
+  struct Twice {
+    Rig * rig = nullptr;
+    int depth = 0;
+    GNIO_Result second = GNIO_RESULT_COUNT;
+  } twice;
+  Rig r;
+  twice.rig = &r;
+  r.manual.s.ctx = &twice;
+  r.manual.s.park = [](void * ctx, GNIO_FiberPark *, uint64_t) {
+    Twice * t = static_cast<Twice *>(ctx);
+    if (t->depth++) {
+      return GNIO_ERR_IO; // a second park reached the scheduler
+    }
+    GNIO_FiberWake why;
+    t->second = gnio_fiber_park(t->rig->fc, GNIO_FIBER_READABLE,
+        GNIO_FIBER_NO_DEADLINE, &why);
+    return GNIO_ERR_LIMIT; // and end the first
+  };
+  GNIO_Result first = GNIO_RESULT_COUNT;
+  r.start([&](Rig & r) {
+    GNIO_FiberWake why;
+    first = gnio_fiber_park(r.fc, GNIO_FIBER_READABLE, GNIO_FIBER_NO_DEADLINE,
+        &why);
+  });
+  EXPECT_EQ(twice.second, GNIO_ERR_INVALID);
+  EXPECT_EQ(first, GNIO_ERR_LIMIT) << "what the scheduler answered";
+}
+
+// What arrives and cannot be kept cannot be dropped from a stream: the
+// connection ends.
+TEST(Fiber, NoMemoryForWhatArrivesEndsTheConnection) {
+  NEEDS_FIBERS();
+  Rig r;
+  r.start([&](Rig & r) { (void)park(r, GNIO_FIBER_READABLE); });
+  r.memory.refuse_from = r.memory.made;
+  r.send("lost");
+  EXPECT_EQ(gnio_fiber_conn_end_reason(r.fc), GNIO_END_OOM);
+  EXPECT_TRUE(r.done);
+}
+
+// A scheduler that moves fibers between threads: the adapter is its
+// connection's thread's, and a park resumed elsewhere says so.
+#ifdef __linux__
+TEST(Fiber, AParkResumedOnAnotherThreadIsRefused) {
+  NEEDS_FIBERS();
+  struct Moving {
+    ucontext_t fiber;
+    ucontext_t back;
+    int parks = 0;
+    GNIO_Result result = GNIO_RESULT_COUNT;
+    GNIO_FiberConn * fc = nullptr;
+    std::vector<char> stack = std::vector<char>(256 * 1024);
+    static Moving *& the() {
+      static Moving * m = nullptr;
+      return m;
+    }
+  } moving;
+  Moving::the() = &moving;
+  GNIO_FiberScheduler s;
+  s.ctx = &moving;
+  s.park = [](void * ctx, GNIO_FiberPark *, uint64_t) {
+    Moving * m = static_cast<Moving *>(ctx);
+    if (m->parks++) {
+      return GNIO_ERR_IO; // it parked again, and so took no notice
+    }
+    swapcontext(&m->fiber, &m->back);
+    return GNIO_OK;
+  };
+  s.wake = [](void *, GNIO_FiberPark *) {};
+  GNIO_VirtualClock * vc = nullptr;
+  GNIO_Script * script = nullptr;
+  ASSERT_EQ(gnio_virtual_clock_create(nullptr, 1000, 1700000000, &vc), GNIO_OK);
+  ASSERT_EQ(gnio_script_create(nullptr, vc, GNIO_SCRIPT_UNLIMITED, &script),
+      GNIO_OK);
+  ASSERT_EQ(gnio_fiber_conn_create(nullptr, &s,
+                [](void * user, GNIO_FiberConn *) {
+                  Moving * m = static_cast<Moving *>(user);
+                  getcontext(&m->fiber);
+                  m->fiber.uc_stack.ss_sp = m->stack.data();
+                  m->fiber.uc_stack.ss_size = m->stack.size();
+                  m->fiber.uc_link = &m->back;
+                  makecontext(&m->fiber, [] {
+                    Moving * m = Moving::the();
+                    GNIO_FiberWake why;
+                    m->result = gnio_fiber_park(m->fc, GNIO_FIBER_READABLE,
+                        GNIO_FIBER_NO_DEADLINE, &why);
+                  }, 0);
+                  swapcontext(&m->back, &m->fiber);
+                },
+                &moving, &moving.fc),
+      GNIO_OK);
+  GNIO_ConnHandler h;
+  void * ctx = nullptr;
+  ASSERT_EQ(gnio_fiber_conn_handler(moving.fc, &h, &ctx), GNIO_OK);
+  GNIO_Conn * conn = nullptr;
+  ASSERT_EQ(gnio_conn_create(nullptr, nullptr, gnio_script_transport(script),
+                gnio_virtual_clock_clock(vc), &h, ctx, &conn),
+      GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(conn), GNIO_OK);
+  ASSERT_EQ(moving.parks, 1);
+  std::thread other([&] { swapcontext(&moving.back, &moving.fiber); });
+  other.join();
+  EXPECT_EQ(moving.result, GNIO_ERR_INVALID);
+  EXPECT_EQ(gnio_fiber_conn_destroy(moving.fc), GNIO_OK);
+  gnio_script_destroy(script);
+  gnio_virtual_clock_destroy(vc);
+}
+#endif // __linux__

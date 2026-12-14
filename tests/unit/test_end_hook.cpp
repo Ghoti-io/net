@@ -126,6 +126,56 @@ TEST(EndHook, ReportsTheTimerThatEndedIt) {
   EXPECT_EQ(d.ends(GNIO_END_DEADLINE), 1u);
 }
 
+// Every progress rule's end is a timeout, and says which rule.
+TEST(EndHook, ReportsTheStallAndRateRules) {
+  struct Row {
+    GNIO_Progress rule;
+    bool write;
+    GNIO_EndReason reason;
+    GNIO_Timeout timer;
+  } rows[] = {
+    {{0, 0, 0, 100}, false, GNIO_END_READ_STALL, GNIO_TIMEOUT_READ_STALL},
+    {{0, 100, 1, 0}, false, GNIO_END_READ_RATE, GNIO_TIMEOUT_READ_RATE},
+    {{0, 0, 0, 100}, true, GNIO_END_WRITE_STALL, GNIO_TIMEOUT_WRITE_STALL},
+    {{0, 100, 1, 0}, true, GNIO_END_WRITE_RATE, GNIO_TIMEOUT_WRITE_RATE},
+  };
+  for (const Row & row : rows) {
+    SCOPED_TRACE(gnio_end_reason_string(row.reason));
+    Observed d;
+    if (row.write) {
+      // A peer that takes nothing.
+      gnio_script_destroy(d.n.script);
+      ASSERT_EQ(gnio_script_create(nullptr, d.n.vc, 0, &d.n.script), GNIO_OK);
+    }
+    d.start();
+    if (row.write) {
+      ASSERT_EQ(gnio_conn_write(d.n.conn, u8("waiting"), 7), GNIO_OK);
+      ASSERT_EQ(gnio_conn_set_write_progress(d.n.conn, &row.rule), GNIO_OK);
+    } else {
+      ASSERT_EQ(gnio_conn_set_read_progress(d.n.conn, &row.rule), GNIO_OK);
+    }
+    ASSERT_EQ(gnio_script_advance(d.n.script, 100), GNIO_OK);
+    d.n.run();
+    ASSERT_EQ(d.reports.size(), 1u);
+    EXPECT_EQ(d.reports[0].reason, row.reason);
+    EXPECT_TRUE(d.reports[0].timed_out);
+    EXPECT_EQ(d.reports[0].timer, row.timer);
+  }
+  // The protocol may end a connection for one of these itself, outside any
+  // timer's call.
+  for (const Row & row : rows) {
+    SCOPED_TRACE(gnio_end_reason_string(row.reason));
+    Observed d;
+    d.start();
+    ASSERT_EQ(gnio_conn_close(d.n.conn, row.reason), GNIO_OK);
+    d.n.run();
+    ASSERT_EQ(d.reports.size(), 1u);
+    EXPECT_EQ(d.reports[0].reason, row.reason);
+    EXPECT_TRUE(d.reports[0].timed_out);
+    EXPECT_EQ(d.reports[0].timer, row.timer);
+  }
+}
+
 TEST(EndHook, ACloseInsideOnTimeoutIsATimeout) {
   Observed d;
   d.open();

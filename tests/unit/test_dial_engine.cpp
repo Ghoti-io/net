@@ -494,6 +494,25 @@ TEST(DialEngine, AnswersFromInsideTheStartAreTakenUpLater) {
   EXPECT_EQ(out->peer, A6);
 }
 
+// What the last attempt failed with decides the outcome: no memory is not an
+// unreachable address.
+TEST(DialEngine, AnAttemptOutOfMemoryIsNotANetworkFailure) {
+  World w;
+  w.v6(0, {A6}, true);
+  GNIO_ScriptAttemptPlan p;
+  std::memset(&p, 0, sizeof p);
+  p.address = at(A6);
+  p.after_ms = 5;
+  p.result = GNIO_ERR_OOM;
+  ASSERT_EQ(gnio_script_connector_plan(w.sc, &p), GNIO_OK);
+  ASSERT_EQ(w.create(), GNIO_OK);
+  Outcome * out = w.dial("host.example");
+  w.run(1000);
+  ASSERT_EQ(out->calls, 1);
+  EXPECT_EQ(out->result, GNIO_ERR_OOM);
+  EXPECT_EQ(out->report.failure, GNIO_DIAL_NONE);
+}
+
 TEST(DialEngine, AResolverThatCannotStartRefusesTheDial) {
   World w;
   gnio_script_resolver_fail_start(w.sr, GNIO_ERR_OOM);

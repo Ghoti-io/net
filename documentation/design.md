@@ -1697,8 +1697,10 @@ Each count is a 64-bit atomic in a wrapper type, so that `++` on one does not
 compile, and it is changed and read only by three functions. The member is
 declared aligned to 8, which the atomics require on a 32-bit host, where a
 `uint64_t` in a struct is aligned to 4. `make check-counters`
-(`tools/check-counters.py`, part of `make test`) holds the source to this: a
-data race on a count is something no test is sure to see. The counts that are
+(`tools/check-counters.py`, part of `make test`) holds the source to this,
+refusing a counter's member named outside the three functions and a counter's
+memory copied, set or cast: a data race on a count is something no test is sure
+to see. The counts that are
 also limits (connections, hand-offs, handshakes) change under the server's
 lock, so that a cap is decided and counted as one step; `gnio_server_stats`
 reads under the same lock. Counts that only grow are read without any claim
@@ -2139,6 +2141,7 @@ rules out:
 | `counter-without-atomic` | a count is added to without the atomic | `check-counters` |
 | `counter-misaligned` | a count loses the alignment the atomics need on a 32-bit host | `check-counters` |
 | `counter-changed-plainly` | a count is changed outside its functions | `check-counters` |
+| `counter-changed-by-memcpy` | a count is changed through its memory | `check-counters` |
 | `end-hook-twice` | the end hook is called twice for one connection | `EndHook.CalledOncePerConnection` |
 | `end-hook-gets-server-name` | the report carries the name the client asked for | `Observability.NoSentinelReachesAHookOrCounter` |
 | `handshake-timeout-counted-as-failure` | a handshake the deadline ended counts as one that failed | `EndHook.CountsAHandshakeThatTimedOut` |
@@ -2205,6 +2208,12 @@ rules out:
 | `source-deprecated-dropped` | a deprecated source is taken for a current one | `DialEngine.EachAttributeOfASourceReachesTheSort` |
 | `source-tunnel-dropped` | a route through a tunnel is taken for a native one | `DialEngine.EachAttributeOfASourceReachesTheSort` |
 | `source-prefix-dropped` | the length of a source's subnet is not passed on | `DialEngine.EachAttributeOfASourceReachesTheSort` |
+| `attempt-oom-read-as-network` | an attempt that fails for memory is told as a network failure | `DialEngine.AnAttemptOutOfMemoryIsNotANetworkFailure` |
+| `on-open-destroy-unheld` | a connection destroyed from its `on_open` is freed before the dial is done with it | `DialLoop.OnOpenMayDestroyTheConnection` |
+| `system-resolver-cancel-does-nothing` | the system resolver's cancel leaves the lookup in its queue | `DialLoop.ACanceledDialGivesUpItsPlaceInTheResolver` |
+| `first-lookup-left-behind` | a second lookup that cannot start leaves the first one running | `DialLoop.ADialWhoseSecondLookupCannotStartLeavesNoneBehind` |
+| `dialer-handshake-counts-missing` | the dialer's statistics leave out its handshakes | `DialTls.TheDialersCountsHoldHandshakesAndBytes` |
+| `dialer-byte-counts-missing` | the dialer's statistics leave out its bytes | `DialTls.TheDialersCountsHoldHandshakesAndBytes` |
 | `not-found-family-fails-dial` | one family with no address ends the lookup | `Resolver.NotFoundForOneFamilyIsAnEmptyAnswer` |
 | `socket-closed-before-completion` | a canceled attempt closes its socket with its connect in flight | `DialLoop.LoserSocketClosesOnlyAfterItsCompletion` |
 | `system-resolver-a-first` | the system resolver asks for IPv4 first | `Resolver.SystemStartsAaaaBeforeA` |
@@ -2232,6 +2241,11 @@ rules out:
 | `fiber-buffer-unseen-by-upgrade` | an upgrade goes ahead over bytes the adapter holds | `DialTls.AFiberAdaptersUnreadBytesRefuseTheUpgrade` |
 | `fiber-resumed-off-thread` | a park or a read is taken on another thread | `Fiber.ParkOffTheLoopThreadIsRefused` |
 | `fiber-destroy-parked` | an adapter is destroyed with a fiber parked on it | `Fiber.DestroyWhileParkedIsRefused` |
+| `fiber-second-park-taken` | a second fiber parks on an adapter that has one | `Fiber.ASecondParkIsRefused` |
+| `fiber-resume-off-thread-unnoticed` | a park resumed on another thread goes on | `Fiber.AParkResumedOnAnotherThreadIsRefused` |
+| `fiber-oom-keeps-connection` | bytes there is no memory to keep are dropped and the connection goes on | `Fiber.NoMemoryForWhatArrivesEndsTheConnection` |
+| `rule-ends-not-timeouts` | a stall or rate end is not counted or told as a timeout | `EndHook.ReportsTheStallAndRateRules` |
+| `report-timer-dropped` | the hook's report leaves out which timer ran out | `EndHook.ReportsTheStallAndRateRules` |
 | `fiber-false-wake` | a wake is believed without checking the condition | `Fiber.WakeWithoutTheConditionParksAgain` |
 | `fiber-timer-freed-early` | a woken fiber counts as out of its park, so the record can be freed before its wait returns | `Fiber.ParkRecordOutlivesTheWait` |
 | `fiber-freed-inside-callback` | the adapter is freed under the callbacks still to come | `Fiber.DestroyedInTheStartItIsFreedAfterTheCallbacks` |

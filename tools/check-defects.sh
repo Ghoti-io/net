@@ -1440,6 +1440,114 @@ plant client-revocation-store-withheld src/tls/endpoint.c testDial_tls \
   '  bool checks_peer = false
       || '
 
+# The dialer's counts leave out its handshakes.
+plant dialer-handshake-counts-missing src/dial/dial.c testDial_tls \
+  'DialTls.TheDialersCountsHoldHandshakesAndBytes' \
+  'assert: tests/unit/test_dial_tls.cpp: st.handshakes_completed == 1u' \
+  '  out->handshakes_completed = gnio_counter_read(&c->handshakes_completed);
+' \
+  ''
+
+# The dialer's counts leave out what was read.
+plant dialer-byte-counts-missing src/dial/dial.c testDial_tls \
+  'DialTls.TheDialersCountsHoldHandshakesAndBytes' \
+  'assert: tests/unit/test_dial_tls.cpp: Expected: (st.bytes_in) > (7u)' \
+  '  out->bytes_in = gnio_counter_read(&c->bytes_in);
+' \
+  ''
+
+# A progress rule's end is not reported as a timeout.
+plant rule-ends-not-timeouts src/conn/conn.c testEnd_hook \
+  'EndHook.ReportsTheStallAndRateRules' \
+  'assert: tests/unit/test_end_hook.cpp: Value of: d.reports[0].timed_out' \
+  'reason >= GNIO_END_DEADLINE && reason <= GNIO_END_WRITE_RATE' \
+  'reason >= GNIO_END_DEADLINE && reason <= GNIO_END_DEADLINE'
+
+# The end report does not say which timer.
+plant report-timer-dropped src/conn/conn.c testEnd_hook \
+  'EndHook.ReportsTheStallAndRateRules' \
+  'assert: tests/unit/test_end_hook.cpp: d.reports[0].timer == row.timer' \
+  '  r->timer = c->timer;
+' \
+  ''
+
+# An attempt's lack of memory is forgotten.
+plant attempt-oom-read-as-network src/dial/dial.c testDial_engine \
+  'DialEngine.AnAttemptOutOfMemoryIsNotANetworkFailure' \
+  'assert: tests/unit/test_dial_engine.cpp: out->result == GNIO_ERR_OOM' \
+  'd->last_result = a->result;' \
+  'd->last_result = GNIO_ERR_IO;'
+
+# The connection is not held over on_open and on_dialed.
+plant on-open-destroy-unheld src/dial/dial.c testDial_loop \
+  'DialLoop.OnOpenMayDestroyTheConnection' \
+  'assert: tests/unit/test_dial_loop.cpp: seen.reason == GNIO_END_LOCAL' \
+  '  gnio_conn_hold(conn);
+' \
+  '' \
+  '    gnio_conn_destroy(conn);
+    gnio_conn_unhold(conn);
+' \
+  '    gnio_conn_destroy(conn);
+' \
+  '  finish(d, GNIO_OK, GNIO_DIAL_NONE, conn, &peer);
+  gnio_conn_unhold(conn);
+' \
+  '  finish(d, GNIO_OK, GNIO_DIAL_NONE, conn, &peer);
+'
+
+# Canceling the system resolver's lookup does nothing.
+plant system-resolver-cancel-does-nothing src/dial/resolver_system.c testDial_loop \
+  'DialLoop.ACanceledDialGivesUpItsPlaceInTheResolver' \
+  'assert: tests/unit/test_dial_loop.cpp: dialer.dial(second, "second.test", 80) == GNIO_OK' \
+  '  Lookup * l = gnio_lookup_data(lookup);
+  for (int f = V6; f <= V4; f++) {
+    if (!l->answered[f]) {
+      (void)gcu_resolver_lookup_cancel(&l->family[f]);
+    }
+  }
+  free_lookup(l);
+' \
+  '  (void)lookup;
+'
+
+# A second lookup that cannot start leaves the first.
+plant first-lookup-left-behind src/dial/resolver_system.c testDial_loop \
+  'DialLoop.ADialWhoseSecondLookupCannotStartLeavesNoneBehind' \
+  'assert: tests/unit/test_dial_loop.cpp: dialer.dial(after, "after.test", 80) == GNIO_OK' \
+  '      if (f == V4) {
+        (void)gcu_resolver_lookup_cancel(&l->family[V6]);
+      }
+      free_lookup(l);
+' \
+  ''
+
+# A second fiber parks on one adapter.
+plant fiber-second-park-taken src/fiber/fiber.c testFiber \
+  'Fiber.ASecondParkIsRefused' \
+  'assert: tests/unit/test_fiber.cpp: twice.second == GNIO_ERR_INVALID' \
+  '!on_thread(fc) || fc->parked) {' \
+  '!on_thread(fc)) {'
+
+# A park resumed on another thread carries on.
+plant fiber-resume-off-thread-unnoticed src/fiber/fiber.c testFiber \
+  'Fiber.AParkResumedOnAnotherThreadIsRefused' \
+  'assert: tests/unit/test_fiber.cpp: moving.result == GNIO_ERR_INVALID' \
+  '    if (!on_thread(fc)) {
+      return GNIO_ERR_INVALID;
+    }
+' \
+  ''
+
+# Bytes that cannot be kept are dropped and the connection goes on.
+plant fiber-oom-keeps-connection src/fiber/fiber.c testFiber \
+  'Fiber.NoMemoryForWhatArrivesEndsTheConnection' \
+  'assert: tests/unit/test_fiber.cpp: ghotiio_net_0_gnio_fiber_conn_end_reason(r.fc) == GNIO_END_OOM' \
+  '    (void)gnio_conn_close(conn, GNIO_END_OOM);
+' \
+  '    (void)0;
+'
+
 # A deprecated source is taken for a current one.
 plant source-deprecated-dropped src/dial/dial.c testDial_engine \
   'DialEngine.EachAttributeOfASourceReachesTheSort' \
@@ -2372,6 +2480,16 @@ plant counter-changed-plainly src/server/server.c check-counters \
   'assert: src/server/server.c: a counter'\''s value is touched outside its functions' \
   '  gnio_counter_add(counter, 1);' \
   '  counter->value++;'
+
+# A count changed through its memory, which names no member.
+plant counter-changed-by-memcpy src/server/server.c check-counters \
+  'reached other than by its functions' \
+  'assert: src/server/server.c: a counter is reached other than by its functions' \
+  '  gnio_counter_add(counter, 1);' \
+  '  uint64_t held;
+  memcpy(&held, counter, sizeof held);
+  held++;
+  memcpy(counter, &held, sizeof held);'
 
 # The end hook called twice for one connection.
 plant end-hook-twice src/conn/conn.c testEnd_hook \

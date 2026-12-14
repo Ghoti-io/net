@@ -17,11 +17,16 @@
 
 #include <ghoti.io/cutil/resolver.h>
 
+#include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -416,6 +421,14 @@ namespace {
 
 // A name server that answers nothing until it is let.
 struct HeldNames {
+  std::atomic<int> entered{0};
+  // Wait, without the loop, for a lookup to be in the query.
+  bool one_is_in() {
+    for (int i = 0; i < 2000 && !entered; i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return entered > 0;
+  }
   std::mutex m;
   std::condition_variable cv;
   bool open = false;
@@ -430,6 +443,7 @@ GCU_Resolver_Result held_query(void * data, const char *, GCU_Socket_Family,
     GCU_Socket_Type, GCU_Socket_Address *, size_t, size_t * count,
     int * error, int * os_error) {
   HeldNames * h = static_cast<HeldNames *>(data);
+  h->entered++;
   std::unique_lock<std::mutex> lock(h->m);
   h->cv.wait(lock, [h] { return h->open; });
   *count = 0;
@@ -555,6 +569,180 @@ TEST(DialLoop, AnAddressWithNoSourceIsTriedLast) {
   ASSERT_EQ(c.result, GNIO_OK) << c.report.failure;
   EXPECT_EQ(c.report.attempts, 1u);
   c.destroy();
+  EXPECT_TRUE(loop.until([&] { return !gnio_dialer_outstanding(dialer.d); }));
+}
+
+namespace {
+
+// The system resolver with one thread and room for two lookups to wait, its
+// name server held.
+struct NarrowResolver {
+  HeldNames & names;
+  GCU_Resolver_Config config;
+  GNIO_Resolver resolver;
+  GNIO_DialerConfig dialer;
+  explicit NarrowResolver(HeldNames & held) : names(held) {
+    names.open = false;
+    names.entered = 0;
+    gcu_resolver_config_default(&config);
+    config.query = held_query;
+    config.query_data = &names;
+    config.max_running = 1;
+    config.max_queued = 2;
+    EXPECT_EQ(gnio_resolver_system(nullptr, &config, &resolver), GNIO_OK);
+    gnio_dialer_config_default(&dialer);
+    dialer.resolver = &resolver;
+    dialer.own_resolver = true;
+  }
+  ~NarrowResolver() {
+    names.let();
+  }
+};
+
+// Lets the name server answer however the test leaves, so that the dialer,
+// declared before this, can be destroyed.
+struct LetGo {
+  HeldNames & names;
+  ~LetGo() {
+    names.let();
+  }
+};
+
+} // namespace
+
+// A canceled dial's lookups leave the resolver's queue to the dials after it.
+TEST(DialLoop, ACanceledDialGivesUpItsPlaceInTheResolver) {
+  NEEDS_A_LOOP();
+  // Static: a query canceled out of the resolver may outlive the test.
+  static HeldNames names;
+  NarrowResolver narrow(names);
+  Loop loop;
+  Dialer dialer(loop, &narrow.dialer);
+  LetGo let{narrow.names};
+  Client first;
+  Client second;
+  ASSERT_EQ(dialer.dial(first, "first.test", 80), GNIO_OK);
+  ASSERT_TRUE(narrow.names.one_is_in());
+  ASSERT_EQ(gnio_dial_cancel(first.dial), GNIO_OK);
+  EXPECT_EQ(dialer.dial(second, "second.test", 80), GNIO_OK);
+  narrow.names.let();
+  EXPECT_TRUE(loop.until([&] { return !gnio_dialer_outstanding(dialer.d); }));
+}
+
+// A dial whose second lookup cannot start gives back the first.
+TEST(DialLoop, ADialWhoseSecondLookupCannotStartLeavesNoneBehind) {
+  NEEDS_A_LOOP();
+  // Static: a query canceled out of the resolver may outlive the test.
+  static HeldNames names;
+  NarrowResolver narrow(names);
+  Loop loop;
+  Dialer dialer(loop, &narrow.dialer);
+  LetGo let{narrow.names};
+  Client first;
+  Client refused;
+  Client after;
+  ASSERT_EQ(dialer.dial(first, "first.test", 80), GNIO_OK);
+  ASSERT_TRUE(narrow.names.one_is_in());
+  // One lookup waits for the first dial: room for one more, and not two.
+  ASSERT_EQ(dialer.dial(refused, "refused.test", 80), GNIO_ERR_LIMIT);
+  ASSERT_EQ(gnio_dial_cancel(first.dial), GNIO_OK);
+  EXPECT_EQ(dialer.dial(after, "after.test", 80), GNIO_OK);
+  narrow.names.let();
+  EXPECT_TRUE(loop.until([&] { return !gnio_dialer_outstanding(dialer.d); }));
+}
+
+namespace {
+
+// An allocator that keeps what is freed, overwritten, so that what reads it
+// reads nonsense.
+struct Poisoned {
+  GNIO_Allocator a;
+  std::vector<void *> freed;
+  Poisoned() {
+    a = *gnio_allocator_default();
+    a.ctx = this;
+    a.malloc_fn = [](void *, size_t n) -> void * {
+      size_t * p = static_cast<size_t *>(std::malloc(n + 16));
+      if (!p) {
+        return nullptr;
+      }
+      *p = n;
+      return reinterpret_cast<char *>(p) + 16;
+    };
+    a.free_fn = [](void * ctx, void * memory) {
+      if (memory) {
+        size_t n = *reinterpret_cast<size_t *>(
+            static_cast<char *>(memory) - 16);
+        std::memset(memory, 0xA5, n);
+        static_cast<Poisoned *>(ctx)->freed.push_back(memory);
+      }
+    };
+    a.calloc_fn = [](void * ctx, size_t n, size_t size) -> void * {
+      Poisoned * self = static_cast<Poisoned *>(ctx);
+      void * p = self->a.malloc_fn(ctx, n * size);
+      if (p) {
+        std::memset(p, 0, n * size);
+      }
+      return p;
+    };
+    a.realloc_fn = [](void * ctx, void * memory, size_t n) -> void * {
+      Poisoned * self = static_cast<Poisoned *>(ctx);
+      void * p = self->a.malloc_fn(ctx, n);
+      if (p && memory) {
+        size_t had = *reinterpret_cast<size_t *>(
+            static_cast<char *>(memory) - 16);
+        std::memcpy(p, memory, had < n ? had : n);
+        self->a.free_fn(ctx, memory);
+      }
+      return p;
+    };
+  }
+  ~Poisoned() {
+    for (void * p : freed) {
+      std::free(static_cast<char *>(p) - 16);
+    }
+  }
+};
+
+} // namespace
+
+// on_open runs before on_dialed: a protocol may be done with its connection
+// there, and on_dialed still has one to look at.
+TEST(DialLoop, OnOpenMayDestroyTheConnection) {
+  NEEDS_A_LOOP();
+  struct Seen {
+    int calls = 0;
+    GNIO_EndReason reason = GNIO_END_OPEN;
+  } seen;
+  Poisoned memory;
+  Loop loop;
+  EchoServer server(loop);
+  uint16_t port = server.listen("127.0.0.1");
+  ASSERT_NE(port, 0);
+  GNIO_DialerConfig config;
+  gnio_dialer_config_default(&config);
+  config.allocator = &memory.a;
+  Dialer dialer(loop, &config);
+  GNIO_DialOptions o;
+  std::memset(&o, 0, sizeof o);
+  o.handler.on_data = [](GNIO_Conn *, void *, const uint8_t *, size_t) {};
+  o.handler.on_open = [](GNIO_Conn * conn, void *) {
+    gnio_conn_destroy(conn);
+  };
+  o.user = &seen;
+  o.on_dialed = [](void * user, GNIO_Dial *, GNIO_Result, GNIO_Conn * conn,
+                    const GNIO_DialReport *) {
+    Seen * s = static_cast<Seen *>(user);
+    s->calls++;
+    if (conn) {
+      s->reason = gnio_conn_end_reason(conn);
+    }
+  };
+  GCU_Socket_Address at = address("127.0.0.1", port);
+  ASSERT_EQ(gnio_dial_address(dialer.d, loop.gcu, &at, 1, &o, nullptr),
+      GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return seen.calls; }));
+  EXPECT_EQ(seen.reason, GNIO_END_LOCAL);
   EXPECT_TRUE(loop.until([&] { return !gnio_dialer_outstanding(dialer.d); }));
 }
 

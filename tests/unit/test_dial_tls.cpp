@@ -281,6 +281,35 @@ TEST(DialTls, AClientContextHasTheRevocationStore) {
   gcert_revstore_free(store);
 }
 
+TEST(DialTls, TheDialersCountsHoldHandshakesAndBytes) {
+  NEEDS_A_LOOP();
+  Loop loop;
+  TlsServer server(loop);
+  TlsDialer dialer(loop);
+  ClientEndpoint client;
+  TlsClient c;
+  ASSERT_EQ(dial(dialer.get(), loop, c, client.ep, "toy.test", server.port,
+                nullptr),
+      GNIO_OK);
+  ASSERT_EQ(gnio_dial_cancel(c.dial), GNIO_OK); // a name nothing resolves
+  ASSERT_EQ(dial(dialer.get(), loop, c, client.ep, nullptr, server.port,
+                "toy.test"),
+      GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return c.calls; }));
+  ASSERT_EQ(c.result, GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return c.open; }));
+  ASSERT_EQ(c.send("counted"), GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return c.read.size() >= 7; }));
+  c.destroy();
+  GNIO_DialerStats st;
+  ASSERT_EQ(gnio_dialer_stats(dialer.get(), &st), GNIO_OK);
+  EXPECT_EQ(st.handshakes_started, 1u);
+  EXPECT_EQ(st.handshakes_completed, 1u);
+  EXPECT_EQ(st.ends[GNIO_END_LOCAL], 1u);
+  EXPECT_GT(st.bytes_in, 7u);
+  EXPECT_GT(st.bytes_out, 7u);
+}
+
 // The host given is the name `tls` verifies, in place of the dialed one.
 TEST(DialTls, AGivenTlsHostIsTheNameVerified) {
   NEEDS_A_LOOP();
@@ -335,6 +364,9 @@ TEST(DialTls, TheDialersHandshakeTimeEndsASilentHandshake) {
     ASSERT_GE(unasked.handshake_ms, 5000u);
     EXPECT_LT(std::chrono::steady_clock::now() - from,
         std::chrono::milliseconds(unasked.handshake_ms / 2));
+    GNIO_DialerStats st;
+    ASSERT_EQ(gnio_dialer_stats(dialer.d, &st), GNIO_OK);
+    EXPECT_EQ(st.handshakes_timed_out, 1u);
     c.destroy();
   }
   (void)gcu_socket_close(listener);
