@@ -61,7 +61,8 @@ extern "C" {
 
 /** @brief A dialer: the dialing half of a program's networking. */
 typedef struct GNIO_Dialer GNIO_Dialer;
-/** @brief One dial in progress. */
+/** @brief One dial in progress. The handle is live from the call that makes
+ *         it until `on_dialed` returns, or until a cancel succeeds. */
 typedef struct GNIO_Dial GNIO_Dial;
 /** @brief The connecting seam (script.h); NULL for sockets. */
 typedef struct GNIO_Connector GNIO_Connector;
@@ -301,8 +302,11 @@ GNIO_API GNIO_Result gnio_dial_address(GNIO_Dialer * dialer, GCU_Loop * loop,
  * TLS), is as final: the connection is destroyed, its protocol having
  * `on_end` with ::GNIO_END_LOCAL.
  *
- * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL, a dial already canceled,
- *         or one whose outcome has been told.
+ * The handle dies when `on_dialed` returns, and when a cancel succeeds: it
+ * must not be passed to any call after either. Forget it in `on_dialed`.
+ *
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL, and from inside the dial's
+ *         own `on_dialed`, where the outcome has been told.
  */
 GNIO_API GNIO_Result gnio_dial_cancel(GNIO_Dial * dial);
 

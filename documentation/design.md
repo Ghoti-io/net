@@ -1476,7 +1476,11 @@ starts has one outcome, told to its `on_dialed` on the loop's thread and never
 from inside the call that made it, unless the dial is canceled first. A
 cancel before `on_dialed` is final wherever it is made from, the connection's
 own `on_open` included, which for a dial without TLS comes first: the
-connection is destroyed. After the outcome there is nothing to cancel.
+connection is destroyed. After the outcome there is nothing to cancel: from
+inside `on_dialed` a cancel is `GNIO_ERR_INVALID`, and once `on_dialed` has
+returned, or a cancel has succeeded, the `GNIO_Dial` is dead and no call may
+be given it. A dial is not counted or kept past its end, so a late call has
+nothing to be answered from.
 
 **Seams.** The dialer reaches the network through two interfaces: a
 `GNIO_Resolver` (`resolve.h`), which answers one address family at a time, and
