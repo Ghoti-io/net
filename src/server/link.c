@@ -873,6 +873,17 @@ void gnio_link_stop(GNIO_Link * link) {
   link_exit(link);
 }
 
+bool gnio_link_abandon(GNIO_Link * link) {
+  if (link->phase != PHASE_RUNNING || busy(link)) {
+    return false;
+  }
+  link_enter(link);
+  // As a read cancelled by the loop's destroy ends it.
+  (void)gnio_conn_close(link->conn, GNIO_END_IO);
+  link_exit(link);
+  return true;
+}
+
 void gnio_link_end(GNIO_Link * link) {
   link_enter(link);
   if (link->phase == PHASE_RUNNING) {

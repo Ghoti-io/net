@@ -713,7 +713,10 @@ the server's lock, and every post to a loop (a hand-off, a listener's start,
 a stop) is made under that lock and skips a loop that is gone. A loop
 destroyed while attached is therefore never chosen again, what was queued to
 it is cancelled with it, and the other loops go on; the gone loop counts as
-drained once its destroy has delivered everything. A loop is detached on its
+drained once its destroy has delivered everything. The
+cancellations end what has an operation in flight; a connection with none
+(reading paused and its holding buffer full, nothing to write, no deadline)
+is ended by the watch's completion, with the reason a cancelled read gives. A loop is detached on its
 thread or after its destroy: after, it is freed at once; before, the timer is
 cancelled and the loop freed when that completion arrives (its next
 iteration, or its destroy), and until then `gnio_server_destroy` counts it.
@@ -2005,6 +2008,8 @@ rules out:
 | `proxy-v2-buffer-not-grown` | a version 2 header longer than the read buffer is never given room, and is refused | `ServerProxy.AVersion2HeaderLongerThanTheBufferIsTaken` |
 | `adopt-takes-a-non-listener` | an adopted socket is taken whether it listens or not | `ServerAdopt.ANonListenerOrABadConfigurationIsRefusedAndLeftOpen` |
 | `adopt-closes-callers-socket` | a listener that cannot start closes the handle the caller passed to adopt, which the caller still owns | `ServerAdopt.ARefusalLeavesTheSocketOpenAndTheCallers` |
+| `idle-link-left-on-gone-loop` | a connection with nothing in flight is not ended with its loop | `ServerStop.ALoopsDestroyEndsAConnectionWithNothingInFlight` |
+| `idle-links-only-one-ended` | only the first such connection is ended | `ServerStop.ALoopsDestroyEndsAConnectionWithNothingInFlight` |
 | `stop-waits-on-connection` | the drain time passes and no connection is ended | `ServerStop.TheDrainTimeEndsEveryConnection` |
 | `drain-time-ignored` | the drain timer is started at 0 ms, so a stop ends every connection at once | `ServerStop.ADrainStillServesAndEndsAtItsTime` |
 | `handoff-after-stop-taken` | a hand-off reaching its loop after the stop is taken and served | `ServerHandOff.AHandOffArrivingAfterTheStopIsRefused` |

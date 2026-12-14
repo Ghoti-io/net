@@ -390,6 +390,8 @@ struct Fixture {
   uint64_t deadline_ms = 0;      // on_open sets a deadline this far ahead
   std::string staged_reply;      // on_data answers this and closes in stages
   std::string destroy_on;        // on_data destroys the connection on this
+  std::string pause_on;          // on_data pauses reading on this
+  std::atomic<int> paused{0};    // ...and has
   std::atomic<int> stopped_calls{0}; // on_stopped calls
   std::chrono::steady_clock::time_point stopped_at; // the last (m)
   uint64_t staged_linger_ms = 5000; // ...with this time bound
@@ -539,6 +541,13 @@ struct Fixture {
         gnio_conn_destroy(c);
         gnio_conn_destroy(c); // a second call, as the first, ends nothing
         return;
+      }
+      if (!p->f->pause_on.empty()
+          && std::string(reinterpret_cast<const char *>(d), n)
+              == p->f->pause_on) {
+        (void)gnio_conn_pause_read(c);
+        p->f->paused++;
+        return; // nothing read and nothing written from now on
       }
       if (!p->f->staged_reply.empty()) {
         const std::string & r = p->f->staged_reply;
@@ -3367,6 +3376,40 @@ TEST(ServerTls, AStoppedServersEndpointCanGoFirst) {
   size_t out = 0;
   EXPECT_EQ(gnio_tls_endpoint_destroy(e.ep, &out), GNIO_OK) << out;
   e.ep = nullptr;
+}
+
+// A connection with reading paused, its holding buffer full, nothing to write
+// and no deadline has no operation for its loop's destroy to cancel. It is
+// ended with the loop all the same, and the loop can be detached.
+TEST(ServerStop, ALoopsDestroyEndsAConnectionWithNothingInFlight) {
+  GNIO_ServerConfig cfg;
+  gnio_server_config_default(&cfg);
+  cfg.limits.hold_bytes = 16; // soon full, and the holding read with it
+  Fixture f;
+  f.pause_on = "hush";
+  f.make(&cfg);
+  TestLoop * t = f.add_loop();
+  GCU_Socket_Address a = f.listen();
+  Client c[2];
+  for (size_t i = 0; i < 2; i++) {
+    ASSERT_TRUE(c[i].connect_to(a));
+    ASSERT_TRUE(c[i].send_text("hush"));
+    ASSERT_TRUE(eventually(
+        [&] { return f.paused.load() == static_cast<int>(i) + 1; }));
+    ASSERT_TRUE(c[i].send_text(std::string(64, 'x')));
+    ASSERT_TRUE(eventually([&] {
+      size_t held = 0;
+      t->on_thread([&] { held = gnio_conn_held(f.peer(i)->conn); });
+      return held == 16;
+    }));
+  }
+  t->end();
+  for (size_t i = 0; i < 2; i++) {
+    EXPECT_TRUE(f.wait_ended(i, 0ms)) << "connection " << i << " never ended";
+    EXPECT_EQ(f.peer(i)->end, GNIO_END_IO);
+    std::string got;
+    EXPECT_EQ(c[i].read_to_end(got), Got::RESET);
+  }
 }
 
 int main(int argc, char ** argv) {

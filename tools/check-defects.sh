@@ -1679,6 +1679,22 @@ plant source-prefix-dropped src/dial/dial.c testDial_engine \
   '        s->prefix_length = from[i].prefix_length;' \
   '        s->prefix_length = 0;'
 
+# A connection with nothing in flight is left over a loop that is gone.
+plant idle-link-left-on-gone-loop src/server/server.c testServer \
+  'ServerStop.ALoopsDestroyEndsAConnectionWithNothingInFlight' \
+  'assert: tests/unit/test_server.cpp: Value of: f.wait_ended(i, 0ms)' \
+  '  abandon_links(loop);
+' \
+  '  (void)abandon_links;
+'
+
+# Only the first of them is ended.
+plant idle-links-only-one-ended src/server/server.c testServer \
+  'ServerStop.ALoopsDestroyEndsAConnectionWithNothingInFlight' \
+  'assert: tests/unit/test_server.cpp: Value of: f.wait_ended(i, 0ms)' \
+  '    link = gnio_link_abandon(link) ? loop->link_list : gnio_link_next(link);' \
+  '    link = gnio_link_abandon(link) ? NULL : gnio_link_next(link);'
+
 # ---- The fiber layer ------------------------------------------------------
 
 # A park or a read is taken on another thread.

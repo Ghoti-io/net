@@ -596,6 +596,20 @@ GNIO_Result gnio_server_detach_loop(GNIO_Loop * loop) {
 }
 
 /*
+ * The loop is gone, and its destroy cancels what every connection has in
+ * flight, which ends it. A connection with nothing in flight (reading paused
+ * with the holding buffer full, nothing to write, no deadline) is told of
+ * nothing, and is ended here.
+ */
+static void abandon_links(GNIO_Loop * loop) {
+  GNIO_Link * link = loop->link_list;
+  while (link) {
+    // An ended connection's callbacks may end others: start again.
+    link = gnio_link_abandon(link) ? loop->link_list : gnio_link_next(link);
+  }
+}
+
+/*
  * The watch completed. Cancelled by the loop's destroy: the loop is gone,
  * nothing more is posted to it, and once what was on it is delivered (which
  * the destroy does before it returns) it is drained. Cancelled by a detach:
@@ -621,6 +635,7 @@ static void watch_done(GCU_Loop_Op * op, void * ud) {
   loop->gone = true;
   unlock(s);
   loop->stopping = true; // drains as soon as nothing is left on it
+  abandon_links(loop);
   gnio_loop_check_drained(loop);
 }
 
