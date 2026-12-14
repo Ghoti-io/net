@@ -149,6 +149,7 @@ struct GNIO_Conn {
   bool hangup_told;      // on_hangup made for the drained plaintext
   bool notify_sent;      // gtls_conn_close() accepted the close_notify
   bool suspended;        // a revocation suspension is open
+  uint32_t renegotiations; // tls's count of attempts, as last seen
   GNIO_TlsFetcher fetcher;
   bool has_fetcher;
   GNIO_HandshakeCounter counter;
@@ -1033,6 +1034,27 @@ static bool phold_grow(GNIO_Conn * c) {
 }
 
 /*
+ * The peer asked to renegotiate since the last look. Only after the handshake
+ * has been reported, so that an attempt behind the peer's Finished follows
+ * on_open. True when the protocol was told, and may have changed anything.
+ */
+static bool tls_renegotiated(GNIO_Conn * c) {
+  if (!c->tls_ready) {
+    return false;
+  }
+  uint32_t n = gtls_conn_renegotiation_attempts(c->tls);
+  if (n == c->renegotiations) {
+    return false;
+  }
+  c->renegotiations = n;
+  if (!c->h.on_tls_renegotiation) {
+    return false;
+  }
+  c->h.on_tls_renegotiation(c, c->ctx);
+  return true;
+}
+
+/*
  * The transport's stream has ended and tls has taken every byte read. Every
  * plaintext byte tls holds is read out first, into phold (`held`), and only
  * then is tls told: a failed connection discards what it held. A
@@ -1238,6 +1260,10 @@ static void pump(GNIO_Conn * c) {
     bool progressed = flush(c);
     if (c->ended || tls_failed_quietly(c)) {
       break;
+    }
+    // Ahead of every delivery: nothing the same read brought comes first.
+    if (tls_renegotiated(c)) {
+      continue;
     }
     if (!c->paused && c->held > 0) {
       size_t n = c->held;

@@ -57,6 +57,9 @@ struct Recorder {
       self(ctx)->note("hangup:" + std::to_string(held));
     };
     h.on_drain = [](GNIO_Conn *, void * ctx) { self(ctx)->note("drain"); };
+    h.on_tls_renegotiation = [](GNIO_Conn *, void * ctx) {
+      self(ctx)->note("renegotiation");
+    };
     h.on_end = [](GNIO_Conn *, void * ctx, GNIO_EndReason reason) {
       Recorder * r = self(ctx);
       r->note(std::string("end:") + gnio_end_reason_string(reason));

@@ -55,7 +55,8 @@
  * line: `end REASON eof=E version=V alert=A`, where REASON is the end
  * reason's name, E is 1 when the peer's end of stream was seen (on_read_eof),
  * V the TLS version in hex (0 for none) and A the alert sent or received (0
- * for none).
+ * for none). A peer's request to renegotiate, which is refused, prints a line
+ * `renegotiation` as it is seen.
  *
  * The certificate and key types belong to the `tls` library's interface
  * (`GTLS_Identity` holds a `GCERT_Key`), so they reach this program through
@@ -294,6 +295,17 @@ static void on_tls_ready(GNIO_Conn * conn, void * ctx) {
   t->in_tls = true;
 }
 
+// tls refuses the renegotiation and this protocol goes on; one that forbids it
+// (HTTP/2) would close here.
+static void on_tls_renegotiation(GNIO_Conn * conn, void * ctx) {
+  (void)conn;
+  Line * t = ctx;
+  if (t->log) {
+    printf("renegotiation\n");
+    fflush(stdout);
+  }
+}
+
 static void on_end(GNIO_Conn * conn, void * ctx, GNIO_EndReason reason) {
   Line * t = ctx;
   if (t->log) {
@@ -323,6 +335,7 @@ static GNIO_Result on_accept(void * ctx, const GNIO_ConnInfo * info,
   out_handler->on_read_eof = on_read_eof;
   out_handler->on_drain = on_drain;
   out_handler->on_tls_ready = on_tls_ready;
+  out_handler->on_tls_renegotiation = on_tls_renegotiation;
   out_handler->on_end = on_end;
   *out_conn_ctx = t;
   return GNIO_OK;

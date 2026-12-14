@@ -2736,6 +2736,52 @@ plant conn-client-auth-not-passed src/conn/conn.c testTls_wrap \
   }
   return GTLS_ERR_INVALID;'
 
+plant conn-renegotiation-only-with-data src/conn/conn.c testTls_wrap \
+  'TlsRenegotiation.AnAttemptOnItsOwnIsTold' \
+  'assert: tests/unit/test_tls_wrap.cpp: p.r.events == (Events{"open", "renegotiation"})' \
+  '    if (tls_renegotiated(c)) {
+      continue;
+    }
+' '' \
+  '      c->h.on_data(c, c->ctx, c->pbuf, n);
+' '      (void)tls_renegotiated(c);
+      c->h.on_data(c, c->ctx, c->pbuf, n);
+'
+
+plant conn-renegotiation-after-data src/conn/conn.c testTls_wrap \
+  'TlsRenegotiation.ItComesBeforeTheDataOfTheSameRead' \
+  'assert: tests/unit/test_tls_wrap.cpp: p.r.events[1] == "renegotiation"' \
+  '    if (tls_renegotiated(c)) {
+      continue;
+    }
+' '' \
+  '    if (c->tls ? tls_in(c) : (c->may_read && read_once(c))) {
+      continue;
+    }
+' '    if (c->tls ? tls_in(c) : (c->may_read && read_once(c))) {
+      continue;
+    }
+    if (tls_renegotiated(c)) {
+      continue;
+    }
+'
+
+plant conn-renegotiation-before-open src/conn/conn.c testTls_wrap \
+  'TlsRenegotiation.OneBehindTheFinishedFollowsOnOpen' \
+  'assert: tests/unit/test_tls_wrap.cpp: p.r.events == (Events{"open", "renegotiation"})' \
+  '  if (!c->tls_ready) {
+    return false;
+  }
+  uint32_t n' '  if (!c->tls) {
+    return false;
+  }
+  uint32_t n'
+
+plant conn-renegotiation-told-once src/conn/conn.c testTls_wrap \
+  'TlsRenegotiation.EachReadThatRaisesTheCountTellsOnce' \
+  'assert: tests/unit/test_tls_wrap.cpp: p.r.events == (Events{"open", "renegotiation", "renegotiation"})' \
+  '  if (n == c->renegotiations) {' '  if (n == c->renegotiations || c->renegotiations != 0) {'
+
 # The certificate served is answered empty rather than from the connection,
 # so a request's authority has nothing to be compared with.
 plant conn-local-certificate-not-passed src/conn/conn.c testTls_wrap \

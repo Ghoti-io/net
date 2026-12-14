@@ -326,6 +326,19 @@ typedef struct GNIO_ConnHandler {
    * start, `on_open` is this event. May be NULL.
    */
   void (*on_tls_ready)(GNIO_Conn * conn, void * ctx);
+  /**
+   * The peer asked to renegotiate, which tls never does: it answers with a
+   * warning no_renegotiation and the connection goes on, up to the cap on
+   * such attempts (::GTLS_Limits::max_renegotiations). TLS 1.2 only. Called
+   * once after each read that raised gtls_conn_renegotiation_attempts(),
+   * whether or not the read carried application data, while reading is paused
+   * too, and before any byte of that read is delivered; after `on_open` or
+   * `on_tls_ready` when the attempt arrived with the end of the handshake. A
+   * protocol that forbids renegotiation closes the connection here (HTTP/2,
+   * RFC 9113 section 9.2.1). Not called for a read that also fails the
+   * connection, one past the cap included. May be NULL.
+   */
+  void (*on_tls_renegotiation)(GNIO_Conn * conn, void * ctx);
 } GNIO_ConnHandler;
 
 /**

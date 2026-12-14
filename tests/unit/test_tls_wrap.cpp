@@ -14,6 +14,10 @@
 
 #include "tls_fixture.h"
 
+#include <ghoti.io/security/aes_gcm.h>
+#include <ghoti.io/tls/schedule.h>
+#include <ghoti.io/tls/session.h>
+
 #include <algorithm>
 #include <cstdio>
 
@@ -654,6 +658,216 @@ TEST(TlsWrap, ConnectionClosedInOnOpenEndsIt) {
   EXPECT_EQ(r.events[0], "open");
   EXPECT_EQ(r.events[1].rfind("end:", 0), 0u);
   EXPECT_EQ(gnio_conn_readable(n.conn), GNIO_ERR_INVALID);
+}
+
+namespace {
+
+// A TLS 1.2 peer that asks to renegotiate. The library's own client never
+// does, so the ClientHello is sealed here, under the client's write key,
+// derived from what the handshake left behind: the session's master secret and
+// the two hellos' randoms (RFC 5246 sections 6.3 and 7.4.1; RFC 5288).
+struct Tls12Peer {
+  GTLS_TicketKey ticket{};
+  Recorder r;
+  Endpoint e{true, 0, false};
+  Net n;
+  std::unique_ptr<Client> c;
+  GTLS_Session * session = nullptr;
+  std::vector<uint8_t> client_random, server_random;
+  GTLS_Tls12Keys keys{};
+  uint64_t seq = 1; // the Finished was record 0 under these keys
+
+  Tls12Peer() {
+    std::memset(ticket.name, 'k', sizeof ticket.name);
+    std::memset(ticket.key, 's', sizeof ticket.key);
+    ticket.not_before = 0;
+    ticket.not_after = 1800000000;
+    e.sc->cfg.versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
+    e.sc->cfg.ticket_keys = &ticket;
+    e.sc->cfg.ticket_key_count = 1;
+    EXPECT_EQ(e.make(), GNIO_OK);
+  }
+  ~Tls12Peer() {
+    gtls_session_free(session);
+  }
+  static void only_tls12(GTLS_ContextConfig * cfg) {
+    cfg->versions = GTLS_VERSION_TLS12;
+  }
+  static std::vector<uint8_t> random_of(const uint8_t * record, size_t len) {
+    // The record's header, the message's header and the version come first.
+    EXPECT_GE(len, 43u);
+    return std::vector<uint8_t>(record + 11, record + 43);
+  }
+  // Start the client and the connection, as far as the client's hello.
+  void hello(const GTLS_Session * resume = nullptr) {
+    c.reset(new Client("toy.test", {}, only_tls12, false, resume));
+    ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+    r.conn = n.conn;
+    const unsigned char * out = nullptr;
+    size_t len = 0;
+    gtls_conn_stream_output(c->conn, &out, &len);
+    client_random = random_of(out, len);
+    c->step(n);
+    ASSERT_EQ(start_tls(n, e), GNIO_OK);
+  }
+  void derive(const GTLS_Session * from) {
+    size_t len = 0;
+    const uint8_t * got = gnio_script_received(n.script, &len);
+    server_random = random_of(got, len);
+    size_t need = 0;
+    (void)gtls_session_serialize(from, nullptr, 0, &need);
+    std::vector<uint8_t> b(need);
+    ASSERT_EQ(gtls_session_serialize(from, b.data(), b.size(), &need), GTLS_OK);
+    // The serialized layout: version, protocol (2), suite (2), three times of
+    // 4, a time of 8, a flag, the server name and protocol, the secret.
+    const uint32_t suite = (uint32_t)b[3] << 8 | b[4];
+    size_t at = 26;
+    at += 1u + b[at]; // the server name
+    at += 1u + b[at]; // the protocol
+    ASSERT_EQ(b[at], 48u) << "the master secret";
+    ASSERT_EQ(gtls_tls12_traffic_keys(suite, b.data() + at + 1,
+                  client_random.data(), server_random.data(), &keys),
+        GTLS_OK);
+    ASSERT_EQ(keys.iv_len, 4u) << "an AES-GCM suite";
+  }
+  void handshake() {
+    hello();
+    exchange(n, *c);
+    ASSERT_TRUE(c->connected());
+    ASSERT_EQ(gtls_conn_session(c->conn, 0, &session), GTLS_OK);
+    derive(session);
+  }
+  // One record from the client, AES-GCM (RFC 5288 section 3).
+  std::vector<uint8_t> seal(unsigned type, const std::string & pt) {
+    uint8_t nonce[12], aad[13];
+    std::memcpy(nonce, keys.client_iv, 4);
+    for (int i = 0; i < 8; i++) {
+      nonce[4 + i] = aad[i] = (uint8_t)(seq >> (56 - 8 * i));
+    }
+    seq++;
+    const size_t body = 8 + pt.size() + 16;
+    aad[8] = (uint8_t)type;
+    aad[9] = 3;
+    aad[10] = 3;
+    aad[11] = (uint8_t)(pt.size() >> 8);
+    aad[12] = (uint8_t)pt.size();
+    std::vector<uint8_t> out(5 + body);
+    out[0] = (uint8_t)type;
+    out[1] = 3;
+    out[2] = 3;
+    out[3] = (uint8_t)(body >> 8);
+    out[4] = (uint8_t)body;
+    std::memcpy(&out[5], nonce + 4, 8);
+    GSEC_Aes_Gcm gcm;
+    EXPECT_EQ(gsec_aes_gcm_init(&gcm, keys.client_key, keys.key_len), GSEC_OK);
+    EXPECT_EQ(gsec_aes_gcm_seal(&gcm, nonce, sizeof nonce, aad, sizeof aad,
+                  pt.data(), pt.size(), &out[13], &out[13 + pt.size()], 16),
+        GSEC_OK);
+    (void)gsec_aes_gcm_wipe(&gcm);
+    return out;
+  }
+  // A ClientHello after the handshake; tls refuses it unread, so an empty
+  // one does. 22 is the handshake content type, 23 application data.
+  std::vector<uint8_t> attempt() {
+    return seal(22, std::string("\x01\0\0\0", 4));
+  }
+  std::vector<uint8_t> data(const std::string & s) {
+    return seal(23, s);
+  }
+  // Deliver the records in one read.
+  void send(std::initializer_list<std::vector<uint8_t>> records) {
+    std::vector<uint8_t> all;
+    for (const std::vector<uint8_t> & x : records) {
+      all.insert(all.end(), x.begin(), x.end());
+    }
+    ASSERT_EQ(gnio_script_send(n.script, all.data(), all.size()), GNIO_OK);
+    n.run();
+  }
+};
+
+using Events = std::vector<std::string>;
+
+} // namespace
+
+TEST(TlsRenegotiation, AnAttemptOnItsOwnIsTold) {
+  Tls12Peer p;
+  p.handshake();
+  ASSERT_EQ(p.r.events, Events{"open"});
+  p.send({p.attempt()});
+  EXPECT_EQ(p.r.events, (Events{"open", "renegotiation"}));
+  // The connection goes on, and nothing more is told of the same attempt.
+  p.send({p.data("after")});
+  EXPECT_EQ(p.r.events, (Events{"open", "renegotiation", "data"}));
+  EXPECT_EQ(p.r.data, "after");
+  EXPECT_FALSE(p.r.ended);
+}
+
+TEST(TlsRenegotiation, ItComesBeforeTheDataOfTheSameRead) {
+  Tls12Peer p;
+  p.handshake();
+  p.send({p.data("ahead "), p.attempt(), p.data("behind")});
+  EXPECT_EQ(p.r.data, "ahead behind");
+  ASSERT_GE(p.r.events.size(), 3u);
+  EXPECT_EQ(p.r.events[1], "renegotiation");
+  EXPECT_EQ(std::count(p.r.events.begin(), p.r.events.end(), "renegotiation"),
+      1);
+}
+
+TEST(TlsRenegotiation, EachReadThatRaisesTheCountTellsOnce) {
+  Tls12Peer p;
+  p.handshake();
+  p.send({p.attempt(), p.attempt()});
+  EXPECT_EQ(p.r.events, (Events{"open", "renegotiation"}));
+  p.send({p.attempt()});
+  EXPECT_EQ(p.r.events, (Events{"open", "renegotiation", "renegotiation"}));
+}
+
+TEST(TlsRenegotiation, ItComesWhileReadingIsPaused) {
+  Tls12Peer p;
+  p.handshake();
+  ASSERT_EQ(gnio_conn_pause_read(p.n.conn), GNIO_OK);
+  p.send({p.attempt(), p.data("held")});
+  EXPECT_EQ(p.r.events, (Events{"open", "renegotiation"}));
+  ASSERT_EQ(gnio_conn_resume_read(p.n.conn), GNIO_OK);
+  p.n.run();
+  EXPECT_EQ(p.r.data, "held");
+}
+
+TEST(TlsRenegotiation, AReadThatAlsoFailsTheConnectionIsNotTold) {
+  Tls12Peer p;
+  p.handshake();
+  // One past the default cap of four.
+  p.send({p.attempt(), p.attempt(), p.attempt(), p.attempt(), p.attempt()});
+  EXPECT_TRUE(p.r.ended);
+  EXPECT_EQ(p.r.end_reason, GNIO_END_TLS_FAILED);
+  EXPECT_EQ(std::count(p.r.events.begin(), p.r.events.end(), "renegotiation"),
+      0);
+}
+
+TEST(TlsRenegotiation, OneBehindTheFinishedFollowsOnOpen) {
+  // A resumed handshake, where the client has the keys before it sends its
+  // Finished: the attempt goes out in the same read as that flight.
+  Tls12Peer first;
+  first.handshake();
+  Tls12Peer p;
+  p.hello(first.session);
+  p.n.run();
+  size_t len = 0;
+  const uint8_t * got = gnio_script_received(p.n.script, &len);
+  ASSERT_GT(len, 0u);
+  size_t k = 0;
+  ASSERT_EQ(gtls_conn_stream_feed(p.c->conn, got, len, p.c->unix_s, &k),
+      GTLS_OK);
+  p.c->taken = k;
+  ASSERT_EQ(k, len);
+  const unsigned char * out = nullptr;
+  size_t olen = 0;
+  gtls_conn_stream_output(p.c->conn, &out, &olen);
+  ASSERT_GT(olen, 0u) << "the client's ChangeCipherSpec and Finished";
+  std::vector<uint8_t> flight(out, out + olen);
+  p.derive(first.session);
+  p.send({flight, p.attempt()});
+  EXPECT_EQ(p.r.events, (Events{"open", "renegotiation"}));
 }
 
 int main(int argc, char ** argv) {

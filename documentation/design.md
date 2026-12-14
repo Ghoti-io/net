@@ -1135,6 +1135,19 @@ framing that need not exist, and narrowing the documentation would leave a
 bound that means less the smaller the writes. At small bounds the framing
 is still a large share of the bound: up to 261 bytes over it per record.
 
+**Renegotiation** (TLS 1.2). `tls` never renegotiates: it answers each
+request with a warning `no_renegotiation` and carries on, up to
+`GTLS_Limits.max_renegotiations`. Some protocols forbid even the request
+(HTTP/2 makes it a connection error, RFC 9113, section 9.2.1), and only the
+protocol can end its connection in its own terms, so the optional
+`on_tls_renegotiation` tells it. It comes once after each read that raised
+`gtls_conn_renegotiation_attempts`, whether or not application data came with
+it, and while reading is paused. It comes before any byte of that read is
+delivered, so a protocol that closes there has acted on nothing that arrived
+with the request; and after `on_open` or `on_tls_ready` when the request came
+in the same read as the peer's Finished. A read that also fails the
+connection, the one past the cap included, ends it with no such call.
+
 **The end of the peer's stream.** On transport EOF every plaintext byte
 `tls` holds is read out and delivered first (counted as held, with
 `on_hangup`, while the protocol is paused). A `close_notify` received
@@ -1410,7 +1423,8 @@ SMTP-shaped STARTTLS - against `openssl s_client` (OpenSSL 3.5.7) and
 `tools/oracle/containers/IMAGES` pins, both with TLS from the start and with
 `-starttls smtp` (`--starttls-proto=smtp`). toyline runs with TLS 1.2
 enabled beside 1.3, a ticket key, and `--log`, which prints each
-connection's end. Each of the four cases makes ten checks:
+connection's end. Each of the four cases makes ten checks, and each of
+`s_client`'s two one more:
 
 - the protocol chosen by ALPN, with a line echoed after the handshake;
 - an unknown name refused with `unrecognized_name` (112);
@@ -1426,6 +1440,12 @@ connection's end. Each of the four cases makes ten checks:
 - resumption in TLS 1.3 and in TLS 1.2, judged by the client's own report:
   s_client saves the session with `-sess_out` and offers it with
   `-sess_in`, and gnutls-cli reconnects with `--resume`.
+
+The eleventh is renegotiation: over TLS 1.2, `s_client` is given the line `R`
+after an echoed line. toyline's `--log` must print `renegotiation` exactly
+once, the client must receive the `no_renegotiation` warning, and the fatal
+`handshake_failure` with which `s_client` then gives the connection up must
+end it at the server.
 
 Every served check also requires that the client logged the server's
 close_notify (s_client's `-msg` trace; gnutls-cli's `--debug=5` record log,
@@ -1475,7 +1495,7 @@ Before each case the client's own version string is read and compared with
 the pin, and the image's local ID with the one recorded beside it: a
 difference in either, or a missing image, fails the case, and nothing is
 skipped (an image rebuilt from the same pins has another ID, and is recorded
-again deliberately). `make interop-plants` plants fifteen defects, one at a
+again deliberately). `make interop-plants` plants seventeen defects, one at a
 time, in a scratch copy; each must fail exactly the checks it names, each
 for the reason it names, and every other check must still pass.
 
@@ -1497,7 +1517,8 @@ image's compiler, and is recorded with the commit it ran on.
 | `interop-nist-chacha` | the preset lists ChaCha20-Poly1305 | the NIST check, every case |
 | `interop-no-close-notify` | a shutdown sends its FIN without the close_notify | every served check, every case |
 | `interop-client-close-unseen` | the peer's close_notify is not seen, on either path it arrives by, so its clean end is taken for a failure or a truncation | every served check of `s_client`, and both resumption checks of `gnutls-cli`; its other served checks only when it sends a close_notify, which depends on its timing |
-| `interop-tls12-dropped` | the endpoint drops TLS 1.2 from the configuration | both TLS 1.2 checks, every case |
+| `interop-tls12-dropped` | the endpoint drops TLS 1.2 from the configuration | both TLS 1.2 checks, every case, and the renegotiation checks |
+| `interop-renegotiation-only-with-data` | a renegotiation request is reported only when its read carried data | the renegotiation check of both `s_client` cases |
 | `interop-tls-drain-lost` | `on_drain` never comes over TLS | the BIG check, every case |
 | `interop-no-ticket-keys` | the endpoint's ticket keys never reach the context | both resumption checks, every case |
 | `interop-client-output-uncapped` | the driver keeps every byte a client prints | the flood's cap |
@@ -2035,6 +2056,10 @@ rules out:
 | `prefix-length-unchecked` | a prefix longer than its family's addresses compares the bytes past them | `PrefixMatch.WhatCannotBeAPrefixMatchesNothing` |
 | `conn-local-certificate-not-passed` | the certificate served is answered empty rather than read from the connection | `TlsWrap.TheCertificateServedIsReadFromTheConnection` |
 | `conn-client-auth-not-passed` | the client-authentication outcome is answered without asking `tls`, so a client that declined reads as one never asked | `TlsWrap.TheClientAuthenticationOutcomeIsPassedThrough` |
+| `conn-renegotiation-only-with-data` | the request is reported only when its read carried data | `TlsRenegotiation.AnAttemptOnItsOwnIsTold` |
+| `conn-renegotiation-after-data` | the request is reported after the data of its read | `TlsRenegotiation.ItComesBeforeTheDataOfTheSameRead` |
+| `conn-renegotiation-before-open` | a request behind the peer's Finished is reported before `on_open` | `TlsRenegotiation.OneBehindTheFinishedFollowsOnOpen` |
+| `conn-renegotiation-told-once` | only the first request of a connection is reported | `TlsRenegotiation.EachReadThatRaisesTheCountTellsOnce` |
 | `proxy-unnamed-client-per-address` | a header naming no client is counted against the proxy's address under the per-address cap | `ServerProxy.HeadersNamingNoClientAreCountedAgainstTheProxy` |
 | `proxy-sniffed` | bytes that are not a PROXY header are taken for a client that sent none | `ServerProxy.ANoHeaderConnectionIsRefusedNotGuessed` |
 | `timer-leaked-per-connection` | a closed connection's timer is left running, and holds its state until it fires | `ServerTimers.AnEndedConnectionLeavesNoTimer` |

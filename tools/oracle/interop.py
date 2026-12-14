@@ -48,6 +48,14 @@ connection of its own (two, for resumption):
                 own report ("Reused," or "This is a resumed session");
   resume-tls12  the same with TLS 1.2 alone (a ticket, RFC 5077).
 
+Each s_client case makes one more: renegotiation, over TLS 1.2, where the
+client, after a line and its echo, is given `R` and so sends a ClientHello on
+the live connection. The server must be told of it exactly once (toyline's
+`renegotiation` line), the client must receive the warning no_renegotiation,
+and, since s_client gives the connection up at that warning with a fatal
+handshake_failure, the connection must end at the server as `TLS failed` with
+alert 40.
+
 Every served check also requires that the client logged the server's
 close_notify on each connection (s_client's -msg trace, sent to stderr with
 -msgfile; gnutls-cli's --debug=5 record log, since its "Peer has closed the
@@ -143,6 +151,10 @@ BIG_LINES = 4000
 BIG_LINE = "250-" + "x" * 70
 END_WAIT = 10
 # The last dials an address the certificate does not name, and must be refused.
+# s_client alone sends a renegotiation on request: a line `R` on its input.
+RENEGOTIATION = "renegotiation"
+NO_RENEGOTIATION = r"^<<< TLS 1\.2, Alert \[length 0002\], warning no_renegotiation$"
+STEP_WAIT = 15
 DIAL_SERVED = ["name", "dot", "ipv4", "ipv6"]
 DIAL_CHECKS = DIAL_SERVED + ["wrong-name"]
 DIAL_HOSTS = {"name": "localhost", "dot": "localhost.", "ipv4": "127.0.0.1", "ipv6": "[::1]",
@@ -159,6 +171,10 @@ ALL_CASES = [(c, m) for c in ("openssl", "gnutls") for m in ("implicit", "startt
 
 def every(cases, checks, why):
     return {(c, m, k): why for c, m in cases for k in checks}
+
+
+def checks_of(client):
+    return CHECKS + ([RENEGOTIATION] if client == "openssl" else [])
 
 
 DRIVER = "tools/oracle/interop.py"
@@ -208,6 +224,7 @@ PLANTS = {
         # first connection that never got a full handshake.)
         {**every(STARTTLS_CASES, [c for c in CHECKS if not c.startswith("resume")],
                  r"not echoed|not with alert|lines|no connection ended"),
+         **every([("openssl", "starttls")], [RENEGOTIATION], r"not echoed"),
          **every(STARTTLS_CASES, ["resume", "resume-tls12"],
                  r"the first connection was not a full handshake|not resumed: gnutls-cli")}),
     # The listener's protocols never reach the TLS context: none is chosen,
@@ -261,12 +278,24 @@ PLANTS = {
         every([c for c in ALL_CASES if c[0] == "gnutls"],
               [k for k in SERVED if not k.startswith("resume")],
               r"where the client sent close_notify|not echoed|lines arrived")),
+    # The protocol is told of a renegotiation attempt only when the same read
+    # carried data.
+    "interop-renegotiation-only-with-data": (
+        "src/conn/conn.c",
+        [("    // Ahead of every delivery: nothing the same read brought comes first.\n"
+          "    if (tls_renegotiated(c)) {\n      continue;\n    }\n", ""),
+         ("      c->h.on_data(c, c->ctx, c->pbuf, n);\n",
+          "      (void)tls_renegotiated(c);\n      c->h.on_data(c, c->ctx, c->pbuf, n);\n")],
+        every([("openssl", "implicit"), ("openssl", "starttls")], [RENEGOTIATION],
+              r"told of 0 renegotiations")),
     # The endpoint drops TLS 1.2 from whatever the configuration enables.
     "interop-tls12-dropped": (
         "src/tls/endpoint.c",
         [("  cfg->role = role;\n",
           "  cfg->role = role;\n  cfg->versions = GTLS_VERSION_TLS13;\n")],
         {**every(ALL_CASES, ["tls12"], r"not echoed"),
+         **every([("openssl", "implicit"), ("openssl", "starttls")], [RENEGOTIATION],
+                 r"not echoed"),
          **every(ALL_CASES, ["resume-tls12"],
                  r"the first connection was not a full handshake|not resumed: gnutls-cli")}),
     # on_drain never comes over TLS, so output past the bound never resumes.
@@ -419,6 +448,8 @@ class Server:
         self.port = int(m.group(1))
         # The `end` lines --log prints, one per connection, read as they come.
         self.ends = queue.Queue()
+        # And the `renegotiation` lines, each printed before its end line.
+        self.renegotiations = []
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
 
@@ -427,6 +458,8 @@ class Server:
             line = line.strip()
             if line.startswith("end "):
                 self.ends.put(line)
+            elif line == "renegotiation":
+                self.renegotiations.append(line)
 
     def take_ends(self, n):
         """The next n end lines, waiting up to END_WAIT seconds for each."""
@@ -521,11 +554,14 @@ def client_command(client, pin, mode, port, check, session=None, sess=None):
         base += ["-v", "%s:/sess:z" % session]
     base.append(pin["image"])
     name = {"unknown-name": "unknown.test", "absent-name": None}.get(check, "toy.test")
-    tls12 = check in ("tls12", "resume-tls12")
+    tls12 = check in ("tls12", "resume-tls12", RENEGOTIATION)
     if client == "openssl":
         cmd = ["openssl", "s_client", "-connect", "127.0.0.1:%d" % port,
-               "-CAfile", "/pki/root.pem", "-verify_return_error", "-ign_eof",
+               "-CAfile", "/pki/root.pem", "-verify_return_error",
                "-msg", "-msgfile", "/dev/stderr"]
+        # -ign_eof would also turn off the `R` command.
+        if check != RENEGOTIATION:
+            cmd += ["-ign_eof"]
         if mode == "starttls":
             cmd += ["-starttls", "smtp"]
         if name:
@@ -709,8 +745,30 @@ def judge_refused(client, check, runs, ends):
     return None
 
 
-def judge(client, check, runs, ends):
+def judge_renegotiation(runs, ends, told):
+    run = runs[-1]
+    if ("250 %s" % TOKEN) not in run["out"]:
+        return "the line was not echoed (status %s)" % run["status"]
+    if not re.search(r"^RENEGOTIATING$", run["all"], re.M):
+        return "s_client did not take the R command"
+    if told != 1:
+        return "the server was told of %d renegotiations, not 1" % told
+    if not re.search(NO_RENEGOTIATION, run["all"], re.M):
+        return "the client received no no_renegotiation warning"
+    if len(ends) != 1:
+        return "no connection ended at the server, or more than one: %s" % ends
+    e = parse_end(ends[0])
+    # s_client gives the connection up at the warning, with a fatal
+    # handshake_failure.
+    if not e or e["reason"] != "TLS failed" or e["alert"] != 40 or e["version"] != 0x0303:
+        return "the server saw the connection end as %r" % ends[0]
+    return None
+
+
+def judge(client, check, runs, ends, told):
     """None when the check passed; else why not."""
+    if check == RENEGOTIATION:
+        return judge_renegotiation(runs, ends, told)
     if check in REFUSED:
         return judge_refused(client, check, runs, ends)
     return judge_served(client, check, runs, ends)
@@ -731,7 +789,10 @@ def read_capped(stream, keep):
 
 def run_client(cmd, feed, timeout=CLIENT_TIMEOUT, while_running=None, must_be_gone=True):
     """Run one client's container with @p feed on its input; its stdout and
-    stderr, each capped at OUTPUT_CAP. At the timeout the container is
+    stderr, each capped at OUTPUT_CAP. @p feed is a string, or a list of
+    (text, pattern) steps: each text is written once the pattern before it
+    has appeared in the output (or STEP_WAIT has passed), and the input is
+    closed once the last one has. At the timeout the container is
     killed and removed by name. When @p must_be_gone, a container still
     there afterwards is ContainerLeft, which ends the run: nothing else
     removes it. @p while_running is called once the client has started."""
@@ -745,7 +806,15 @@ def run_client(cmd, feed, timeout=CLIENT_TIMEOUT, while_running=None, must_be_go
         t.start()
     extra = None
     try:
-        proc.stdin.write(feed.encode())
+        for text, pattern in ([(feed, None)] if isinstance(feed, str) else feed):
+            proc.stdin.write(text.encode())
+            proc.stdin.flush()
+            end = time.time() + STEP_WAIT
+            while pattern and time.time() < end and proc.poll() is None:
+                seen = (keep["out"]["data"] + keep["err"]["data"]).decode(errors="replace")
+                if re.search(pattern, seen, re.M):
+                    break
+                time.sleep(0.05)
         proc.stdin.close()
     except (BrokenPipeError, OSError):
         pass
@@ -811,10 +880,14 @@ def flood_checks(images):
 
 def run_check(client, pin, mode, server, check):
     stale = server.drain_ends()
+    del server.renegotiations[:]
     if stale:
         return "a connection from an earlier check ended late: %s" % stale
     if check == "big":
         feed = "BIG %d\r\nQUIT\r\n" % BIG_LINES
+    elif check == RENEGOTIATION:
+        # A line and its echo first, so that the R is read on its own.
+        feed = [("ECHO %s\r\n" % TOKEN, "^250 %s" % TOKEN), ("R\n", NO_RENEGOTIATION)]
     else:
         feed = "ECHO %s\r\nQUIT\r\n" % TOKEN
     runs = []
@@ -830,7 +903,7 @@ def run_check(client, pin, mode, server, check):
         runs.append(run_client(client_command(client, pin, mode, server.port, check), feed))
     want = 2 if check.startswith("resume") else 1
     ends = server.take_ends(want)
-    return judge(client, check, runs, ends)
+    return judge(client, check, runs, ends, len(server.renegotiations))
 
 
 PKI_SCRIPT = r"""set -e
@@ -1009,7 +1082,7 @@ def run_all(toyline, dial, images):
             if drift:
                 pin_problems.append(drift)
             for mode in ("implicit", "starttls"):
-                for check in CHECKS:
+                for check in checks_of(client):
                     key = (client, mode, check)
                     if drift:
                         results[key] = drift
@@ -1190,7 +1263,7 @@ def main():
         return anchors()
     if a.list:
         for client, mode in ALL_CASES:
-            for check in CHECKS:
+            for check in checks_of(client):
                 print("%s/%s/%s" % (client, mode, check))
         for client, mode in DIAL_CASES:
             for check in DIAL_CHECKS:
