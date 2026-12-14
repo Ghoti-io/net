@@ -2125,6 +2125,17 @@ rules out:
 | `fuzz-tls-context-leak` | a connection's context reference is never released | `fuzz_net_tls`: context released |
 | `fuzz-tls-forbidden-call` | as `eof-while-suspended` | `fuzz_net_tls`: forbidden call while suspended |
 | `fuzz-tls-output-bound` | a write is admitted against the plaintext alone | `fuzz_net_tls`: output bound |
+| `accessor-peer-chain-invalid` | the peer chain accessor answers nothing | `TlsSuspension.AnAnsweredFetchCompletesTheHandshake` |
+| `accessor-revocation-empty` | the revocation report accessor answers nothing | `TlsSuspension.AnAnsweredFetchCompletesTheHandshake` |
+| `accessor-alert-zero` | the alert accessor answers nothing | `TlsSuspension.AnUnavailableFetchRefusesUnderHardMode` |
+| `rotation-keeps-key-at-not-after` | a ticket key at its `not_after` second is kept at a rotation | `TicketRotation.TheBoundariesAreTheRotationsSecond` |
+| `rotation-cut-from-not-before` | older ticket keys are cut from the new key's `not_before`, not the rotation's time | `TicketRotation.TheBoundariesAreTheRotationsSecond` |
+| `handshake-count-leak-on-completion` | a completed handshake keeps its place in the count | `TlsHandshake.CountReturnsOnCompletion` |
+| `handshake-count-leak-on-failure` | a failed handshake keeps its place in the count | `TlsHandshake.CountReturnsOnFailure` |
+| `trust-by-hand-accepted` | a trust store set by hand, which the endpoint would not hold, is taken | `TlsSettings.BorrowedObjectsSetByHandAreRefused` |
+| `responders-by-hand-accepted` | local responders set by hand are taken | `TlsSettings.BorrowedObjectsSetByHandAreRefused` |
+| `pressure-not-set-at-create` | the configured pressure share never reaches the budget | `ServerLimits.ThePressureShareIsTheBudgets` |
+| `pressure-not-changed-by-set-limits` | a changed pressure share never reaches the budget | `ServerLimits.ThePressureShareIsTheBudgets` |
 | `counter-without-atomic` | a count is added to without the atomic | `check-counters` |
 | `counter-misaligned` | a count loses the alignment the atomics need on a 32-bit host | `check-counters` |
 | `counter-changed-plainly` | a count is changed outside its functions | `check-counters` |
