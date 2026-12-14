@@ -16,7 +16,9 @@
 #include <ghoti.io/net/net.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <string>
 
@@ -30,8 +32,8 @@ inline GCU_Socket_Address address(const char * text, uint16_t port = 0) {
 
 struct Loop {
   GCU_Loop * gcu = nullptr;
-  Loop() {
-    EXPECT_EQ(gcu_loop_create(&gcu, nullptr), GCU_LOOP_OK);
+  explicit Loop(const GCU_Allocator * allocator = nullptr) {
+    EXPECT_EQ(gcu_loop_create(&gcu, allocator), GCU_LOOP_OK);
   }
   ~Loop() {
     destroy();
@@ -52,6 +54,57 @@ struct Loop {
       (void)gcu_loop_run_once(gcu, 10);
     }
     return true;
+  }
+};
+
+// A loop's allocator that can be made to fail, so that starting a timer
+// does: exhaust() fills the loop's timer table first, so that the next start
+// needs room it cannot have.
+struct LoopMemory {
+  GCU_Allocator a;
+  bool failing = false;
+  std::deque<GCU_Loop_Op> fillers;
+  LoopMemory() {
+    a = *gcu_allocator_default();
+    a.ctx = this;
+    a.malloc_fn = [](void * ctx, size_t n) -> void * {
+      return static_cast<LoopMemory *>(ctx)->failing ? nullptr
+                                                     : std::malloc(n ? n : 1);
+    };
+    a.calloc_fn = [](void * ctx, size_t n, size_t size) -> void * {
+      return static_cast<LoopMemory *>(ctx)->failing
+          ? nullptr
+          : std::calloc(n ? n : 1, size ? size : 1);
+    };
+    a.realloc_fn = [](void * ctx, void * p, size_t n) -> void * {
+      return static_cast<LoopMemory *>(ctx)->failing
+          ? nullptr
+          : std::realloc(p, n ? n : 1);
+    };
+    a.free_fn = [](void *, void * p) { std::free(p); };
+  }
+  void exhaust(Loop & loop) {
+    failing = true;
+    for (;;) {
+      fillers.emplace_back();
+      gcu_loop_op_init(&fillers.back(), [](GCU_Loop_Op *, void *) {}, nullptr);
+      if (gcu_loop_timer_start(loop.gcu, &fillers.back(), 3600 * 1000)
+          != GCU_LOOP_OK) {
+        break;
+      }
+    }
+  }
+  // Let timers start again, and take the fillers back.
+  void restore(Loop & loop) {
+    failing = false;
+    for (GCU_Loop_Op & op : fillers) {
+      if (gcu_loop_op_is_pending(&op)) {
+        (void)gcu_loop_timer_cancel(loop.gcu, &op);
+      }
+    }
+    for (int i = 0; i < 5; i++) {
+      (void)gcu_loop_run_once(loop.gcu, 0);
+    }
   }
 };
 

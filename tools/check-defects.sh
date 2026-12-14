@@ -1219,6 +1219,23 @@ plant dial-tls-not-started src/dial/dial.c testDial_tls \
   '  if (false) {
     // The handshake follows'
 
+# A dialed connection whose timer cannot start outside a callback of its own
+# has its link closed under it, and is never told.
+plant dialed-timer-failure-untold src/server/link.c testDial_loop \
+  'DialLoop.AConnectionWhoseTimerCannotStartIsEnded' \
+  'assert: tests/unit/test_dial_loop.cpp: Value of: loop.until([&] { return c.ended != GNIO_END_OPEN; })' \
+  '  if (link->dialed && link->phase == PHASE_RUNNING) {' \
+  '  if (false) {'
+
+# The same from inside a callback of the link.
+plant dialed-timer-failure-closes-the-link src/server/link.c testDial_loop \
+  'DialLoop.ATimerThatCannotStartInsideACallbackEndsTheConnection' \
+  'assert: tests/unit/test_dial_loop.cpp: Value of: loop.until([&] { return c.ended != GNIO_END_OPEN; })' \
+  '  // Last: the link may be freed inside.
+  (void)gnio_conn_close(link->conn, link->end_as);' \
+  '  // Last: the link may be freed inside.
+  link_close(link, true);'
+
 # ---- The fiber layer ------------------------------------------------------
 
 # A park or a read is taken on another thread.

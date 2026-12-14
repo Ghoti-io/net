@@ -944,7 +944,10 @@ server frees it, with its socket, once nothing of the socket is in flight.
 The transport's close cancels its read, write and timer, and the state is
 freed from the last of their completions, never from inside a call into the
 connection; one closed with nothing in flight frees itself from a timer of
-its own. `gnio_conn_info` reports who a connection is with.
+its own. A dialed connection whose timer cannot be started (no memory, or a
+loop being destroyed) has no way to keep its deadlines: it is ended through
+the connection, so its protocol has `on_end`, with `GNIO_END_OOM` or
+`GNIO_END_IO`. `gnio_conn_info` reports who a connection is with.
 
 **TLS handshakes in progress** are counted per loop, against
 `max_handshakes_per_loop`; a connection asks before it starts one, and a
@@ -2113,6 +2116,8 @@ rules out:
 | `client-status-store-accepted` | a client's endpoint takes a `status_store` | `DialTls.AClientEndpointTakesNoServerSettings` |
 | `dial-endpoint-not-held` | a dial does not hold its endpoint | `DialTls.ADialHoldsItsEndpoint` |
 | `dial-tls-not-started` | a dial with TLS hands over a connection in plaintext | `DialTls.CompletesAgainstAListener` |
+| `dialed-timer-failure-untold` | a dialed connection whose timer cannot start has its link closed under it | `DialLoop.AConnectionWhoseTimerCannotStartIsEnded` |
+| `dialed-timer-failure-closes-the-link` | the same, from inside a callback of the link | `DialLoop.ATimerThatCannotStartInsideACallbackEndsTheConnection` |
 | `fiber-resumed-off-thread` | a park or a read is taken on another thread | `Fiber.ParkOffTheLoopThreadIsRefused` |
 | `fiber-destroy-parked` | an adapter is destroyed with a fiber parked on it | `Fiber.DestroyWhileParkedIsRefused` |
 | `fiber-false-wake` | a wake is believed without checking the condition | `Fiber.WakeWithoutTheConditionParksAgain` |

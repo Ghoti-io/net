@@ -149,6 +149,103 @@ TEST(DialLoop, DestroyingTheLoopEndsADialedConnection) {
   c.destroy();
 }
 
+// A dialed connection whose timer cannot be started ends, and its protocol
+// is told: it must not be left open over a transport that has let go of it.
+static void ends_when_its_timer_cannot_start(bool inside_a_callback) {
+  loopfx::LoopMemory memory;
+  {
+    Loop loop(&memory.a);
+    EchoServer server(loop);
+    uint16_t port = server.listen("127.0.0.1");
+    ASSERT_NE(port, 0);
+    Dialer dialer(loop);
+    Client c;
+    GNIO_DialOptions o = c.options();
+    static loopfx::LoopMemory * inside_memory;
+    static Loop * inside_loop;
+    inside_memory = &memory;
+    inside_loop = &loop;
+    if (inside_a_callback) {
+      // The deadline is set from on_data, and the timer started on the way
+      // out of the link's own callback.
+      o.handler.on_data = [](GNIO_Conn * conn, void *, const uint8_t *,
+                              size_t) {
+        inside_memory->exhaust(*inside_loop);
+        (void)gnio_conn_set_deadline(conn,
+            gnio_clock_monotonic_ms(gnio_clock_system()) + 60000);
+      };
+    }
+    GCU_Socket_Address a = address("127.0.0.1", port);
+    ASSERT_EQ(gnio_dial_address(dialer.d, loop.gcu, &a, 1, &o, &c.dial),
+        GNIO_OK);
+    ASSERT_TRUE(loop.until([&] { return c.calls; }));
+    ASSERT_EQ(c.result, GNIO_OK);
+    for (int i = 0; i < 5; i++) {
+      (void)gcu_loop_run_once(loop.gcu, 1); // the dial's own timers go
+    }
+    if (inside_a_callback) {
+      ASSERT_EQ(c.send("x"), GNIO_OK);
+    } else {
+      memory.exhaust(loop);
+      (void)gnio_conn_set_deadline(c.conn,
+          gnio_clock_monotonic_ms(gnio_clock_system()) + 60000);
+    }
+    EXPECT_TRUE(loop.until([&] { return c.ended != GNIO_END_OPEN; }));
+    EXPECT_EQ(c.ended, GNIO_END_OOM);
+    if (c.ended != GNIO_END_OPEN) {
+      EXPECT_EQ(c.send("after"), GNIO_ERR_INVALID);
+    }
+    memory.restore(loop);
+    // Only an ended connection can be destroyed safely if this failed.
+    if (c.ended == GNIO_END_OPEN) {
+      c.conn = nullptr;
+    }
+    c.destroy();
+  }
+}
+
+TEST(DialLoop, AConnectionWhoseTimerCannotStartIsEnded) {
+  NEEDS_A_LOOP();
+  ends_when_its_timer_cannot_start(false);
+}
+
+TEST(DialLoop, ATimerThatCannotStartInsideACallbackEndsTheConnection) {
+  NEEDS_A_LOOP();
+  ends_when_its_timer_cannot_start(true);
+}
+
+TEST(DialLoop, DestroyingTheLoopEndsAConnectionWithADeadline) {
+  NEEDS_A_LOOP();
+  Loop loop;
+  // A listener nothing accepts from: the connection is complete in its
+  // backlog, and stays open.
+  GCU_Socket * listener = nullptr;
+  ASSERT_EQ(gcu_socket_create(&listener, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM,
+                nullptr),
+      GCU_SOCKET_OK);
+  GCU_Socket_Address at = address("127.0.0.1");
+  ASSERT_EQ(gcu_socket_bind(listener, &at), GCU_SOCKET_OK);
+  ASSERT_EQ(gcu_socket_listen(listener, 4), GCU_SOCKET_OK);
+  ASSERT_EQ(gcu_socket_local_address(listener, &at), GCU_SOCKET_OK);
+  Client c;
+  {
+    Dialer dialer(loop);
+    ASSERT_EQ(dialer.dial(c, at), GNIO_OK);
+    ASSERT_TRUE(loop.until([&] { return c.calls; }));
+    ASSERT_EQ(c.result, GNIO_OK);
+  }
+  ASSERT_EQ(gnio_conn_set_deadline(c.conn,
+                gnio_clock_monotonic_ms(gnio_clock_system()) + 60000),
+      GNIO_OK);
+  loop.destroy();
+  EXPECT_NE(c.ended, GNIO_END_OPEN);
+  if (c.ended == GNIO_END_OPEN) {
+    c.conn = nullptr; // its transport is gone
+  }
+  c.destroy();
+  (void)gcu_socket_close(listener);
+}
+
 TEST(DialLoop, APortWithNoListenerIsRefused) {
   NEEDS_A_LOOP();
   Loop loop;

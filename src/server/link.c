@@ -94,6 +94,7 @@ struct GNIO_Link {
   Phase phase;
   unsigned depth; // the link's own callbacks running
   bool stop_told;
+  GNIO_EndReason end_as; // a dialed link's, when its timer could not start
   size_t hold_bytes;
   size_t max_output_bytes;
   uint64_t proxy_until; // monotonic ms
@@ -223,14 +224,14 @@ static void link_enter(GNIO_Link * link) {
   link->depth++;
 }
 
-static void sync_timer(GNIO_Link * link);
+static void sync_timer(GNIO_Link * link, bool in_call);
 
 /* Leaving the link's own callback: at the outermost, keep the timer current,
  * and free a closed link once nothing of it is in flight. */
 static void link_exit(GNIO_Link * link) {
   if (link->depth == 1
       && (link->phase == PHASE_PROXY || link->phase == PHASE_RUNNING)) {
-    sync_timer(link);
+    sync_timer(link, false);
   }
   link->depth--;
   if (link->depth == 0 && link->phase == PHASE_CLOSING && !busy(link)) {
@@ -240,10 +241,39 @@ static void link_exit(GNIO_Link * link) {
 
 /* ---- The timer ----------------------------------------------------------- */
 
+/*
+ * A timer could not be started. Without one the connection's deadlines could
+ * never fire, so it ends rather than outlive them. @p in_call says this may
+ * be inside a call into the connection whose caller goes on using it.
+ *
+ * A dialed connection is the caller's: it is ended through the connection,
+ * which tells its protocol and closes the transport. Closing the link alone
+ * would leave the connection open over a transport that had let go of it. A
+ * server's link closes, and releases the connection as it is freed.
+ */
+static void timer_failed(GNIO_Link * link, GCU_Loop_Result why,
+    bool in_call) {
+  if (!link->dialed) {
+    if (link->depth > 0) {
+      link_close(link, true);
+    } else if (!gcu_loop_op_is_pending(&link->post_op)) {
+      (void)post_deferred(link);
+    }
+    return;
+  }
+  link->end_as = why == GCU_LOOP_ERR_OOM ? GNIO_END_OOM : GNIO_END_IO;
+  if (in_call
+      && (gcu_loop_op_is_pending(&link->post_op) || post_deferred(link))) {
+    return;
+  }
+  // Last: the link may be freed inside.
+  (void)gnio_conn_close(link->conn, link->end_as);
+}
+
 /* Keep the timer at the next time the link needs to act: the PROXY header's
  * deadline, or the connection's next wakeup. A timer set later than needed
  * is cancelled, and its completion sets it again. */
-static void sync_timer(GNIO_Link * link) {
+static void sync_timer(GNIO_Link * link, bool in_call) {
   uint64_t want = GNIO_NEVER;
   if (link->phase == PHASE_PROXY) {
     want = link->proxy_until;
@@ -265,24 +295,17 @@ static void sync_timer(GNIO_Link * link) {
       ? gnio_clock_monotonic_ms(link->clock)
       : now_ms();
   uint64_t delay = want > now ? want - now : 0;
-  if (gcu_loop_timer_start(link->gcu, &link->timer_op, delay)
-      == GCU_LOOP_OK) {
+  GCU_Loop_Result started =
+      gcu_loop_timer_start(link->gcu, &link->timer_op, delay);
+  if (started == GCU_LOOP_OK) {
     link->timer_at = want;
     return;
   }
-  // Without a timer the connection's deadlines could never fire: end it
-  // rather than let it outlive them. Inside the link's own callback that is
-  // done here; outside, it may be inside a call into the connection whose
-  // caller goes on using it, so it is done from a posted record.
-  if (link->depth > 0) {
-    link_close(link, true);
-  } else if (!gcu_loop_op_is_pending(&link->post_op)) {
-    (void)post_deferred(link);
-  }
+  timer_failed(link, started, in_call);
 }
 
 static void wakeup_changed(void * ctx) {
-  sync_timer(ctx);
+  sync_timer(ctx, true);
 }
 
 /* ---- The transport -------------------------------------------------------- */
@@ -711,7 +734,10 @@ static void proxy_bytes(GNIO_Link * link) {
 static void deferred_done(GCU_Loop_Op * op, void * ud) {
   GNIO_Link * link = ud;
   link_enter(link);
-  if (op->result.status == GCU_LOOP_OK || link->phase != PHASE_CLOSING) {
+  if (link->dialed && link->phase == PHASE_RUNNING) {
+    (void)gnio_conn_close(link->conn, link->end_as);
+  } else if (op->result.status == GCU_LOOP_OK
+      || link->phase != PHASE_CLOSING) {
     link_close(link, true);
   }
   link_exit(link);
