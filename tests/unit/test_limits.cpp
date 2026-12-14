@@ -16,9 +16,9 @@
 // Every field is a uint64_t, so the struct has no padding and these sizes say
 // how many fields there are. A field added without a line below changes the
 // size and fails to compile here, which is what keeps the next test complete.
-static_assert(sizeof(GNIO_Limits) == 8 * sizeof(uint64_t),
+static_assert(sizeof(GNIO_Limits) == 10 * sizeof(uint64_t),
     "GNIO_Limits gained or lost a field: update LimitsDefault below");
-static_assert(sizeof(GNIO_Timeouts) == 2 * sizeof(uint64_t),
+static_assert(sizeof(GNIO_Timeouts) == 5 * sizeof(uint64_t),
     "GNIO_Timeouts gained or lost a field: update TimeoutsDefault below");
 
 // The accepted defaults, each with its reason in documentation/design.md.
@@ -36,6 +36,8 @@ TEST(LimitsDefault, EveryFieldHoldsTheAcceptedDefault) {
   EXPECT_EQ(limits.budget_pressure_permille, 875u);
   EXPECT_EQ(limits.budget_pressure_permille,
       static_cast<uint64_t>(GNIO_BUDGET_PRESSURE_DEFAULT));
+  EXPECT_EQ(limits.max_dial_lookups, 256u);
+  EXPECT_EQ(limits.first_address_family_count, 1u);
 }
 
 // A field _default() forgets keeps whatever was in the struct before. Filling
@@ -62,6 +64,9 @@ TEST(TimeoutsDefault, EveryFieldHoldsTheAcceptedDefault) {
   gnio_timeouts_default(&timeouts);
   EXPECT_EQ(timeouts.handshake_ms, 10000u);
   EXPECT_EQ(timeouts.proxy_header_ms, 10000u);
+  EXPECT_EQ(timeouts.dial_ms, 30000u);
+  EXPECT_EQ(timeouts.resolution_delay_ms, 50u);
+  EXPECT_EQ(timeouts.connection_attempt_delay_ms, 250u);
 }
 
 TEST(TimeoutsDefault, SetsEveryFieldWhateverTheStructHeldBefore) {

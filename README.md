@@ -169,6 +169,10 @@ drive.
 - `observe.h`: the end hook, called once as each connection ends with why, what
   TLS said, how many bytes moved and how long it lasted, and never a byte of
   what moved; `gnio_server_stats` answers the counts beside it.
+- `dial.h` and `resolve.h`: `GNIO_Dialer`, connecting by name or address
+  with Happy Eyeballs (RFC 8305) and RFC 6724's ordering, over a resolver and
+  a connector; so far only the scripted ones of `script.h` exist, and TLS is
+  not yet dialed.
 - `inherit.h`: `gnio_inherited_from_environment`, the listening sockets a
   service manager passed (`LISTEN_FDS`, `LISTEN_FDNAMES`), taken only when
   `LISTEN_PID` (and, on Linux, `LISTEN_PIDFDID`) names this process.

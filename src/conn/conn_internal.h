@@ -32,6 +32,7 @@
 
 #include <ghoti.io/net/conn.h>
 #include <ghoti.io/net/observe.h>
+#include <ghoti.io/net/server.h>
 
 #include "../observe/counter_internal.h"
 
@@ -54,8 +55,12 @@ typedef struct GNIO_ConnDriver {
   /** The handshake deadline gnio_conn_start_tls() uses when it is given
    *  none; 0 for the default. */
   uint64_t handshake_ms;
-  /** The server's or dialer's counts, or NULL. They must outlive the
-   *  connection. */
+} GNIO_ConnDriver;
+
+/** Who is told about a connection, and what its end report says of it: a
+ *  server's or a dialer's. */
+typedef struct GNIO_ConnObserver {
+  /** The counts to add to, or NULL. */
   GNIO_ConnCounters * counters;
   /** The end hook; a NULL `fn` for none. */
   GNIO_EndHook hook;
@@ -64,7 +69,28 @@ typedef struct GNIO_ConnDriver {
   /** When its duration runs from, on the connection's clock; 0 for its
    *  start. */
   uint64_t since_ms;
-} GNIO_ConnDriver;
+  /** Who it is with. */
+  GNIO_ConnInfo info;
+  /** Called with `owner` once the connection is freed: what `counters` is
+   *  in may then go. */
+  void (*release)(void * owner);
+  void * owner;
+} GNIO_ConnObserver;
+
+/** Observe @p conn, before its start; @p observer is copied. */
+GNIO_INTERNAL_API void gnio_conn_set_observer(GNIO_Conn * conn,
+    const GNIO_ConnObserver * observer);
+
+/** What a dialed connection's observer said of it, or NULL. */
+GNIO_INTERNAL_API const GNIO_ConnInfo * gnio_conn_observed_info(
+    const GNIO_Conn * conn);
+
+/** Keep @p conn from being freed until gnio_conn_unhold(), though its
+ *  protocol destroys it. */
+GNIO_INTERNAL_API void gnio_conn_hold(GNIO_Conn * conn);
+
+/** Let go of a held connection; frees it when it was destroyed meanwhile. */
+GNIO_INTERNAL_API void gnio_conn_unhold(GNIO_Conn * conn);
 
 /**
  * Make @p driver the connection's owner: from now on gnio_conn_destroy()

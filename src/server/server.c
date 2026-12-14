@@ -466,7 +466,8 @@ GNIO_Result gnio_server_stats(GNIO_Server * s, GNIO_ServerStats * out) {
 
 const GNIO_ConnInfo * gnio_conn_info(const GNIO_Conn * conn) {
   const GNIO_ConnDriver * d = gnio_conn_driver(conn);
-  return d ? (const GNIO_ConnInfo *)d->info : NULL;
+  return d ? (const GNIO_ConnInfo *)d->info
+           : gnio_conn_observed_info(conn);
 }
 
 /* ---- Loops ---------------------------------------------------------------- */

@@ -1981,16 +1981,16 @@ plant counter-changed-plainly src/server/server.c check-counters \
 plant end-hook-twice src/conn/conn.c testEnd_hook \
   'EndHook.CalledOncePerConnection' \
   'assert: tests/unit/test_end_hook.cpp: d.reports.size() == 1u' \
-  '    c->hook.fn(c->hook.user, &report);' \
-  '    c->hook.fn(c->hook.user, &report);
-    c->hook.fn(c->hook.user, &report);'
+  '    c->observer.hook.fn(c->observer.hook.user, &report);' \
+  '    c->observer.hook.fn(c->observer.hook.user, &report);
+    c->observer.hook.fn(c->observer.hook.user, &report);'
 
 # The report carries the name the client asked for.
 plant end-hook-gets-server-name src/conn/conn.c testEnd_hook \
   'Observability.NoSentinelReachesAHookOrCounter' \
   'assert: tests/unit/test_end_hook.cpp: seen.find(secret) == std::string::npos' \
-  '  r->listener = c->listener;' \
-  '  r->listener = c->listener;
+  '  r->listener = c->observer.info.listener_name;' \
+  '  r->listener = c->observer.info.listener_name;
   const unsigned char * sni = NULL;
   size_t sni_len = 0;
   if (c->tls && gtls_conn_server_name(c->tls, &sni, &sni_len) == GTLS_OK
@@ -2026,8 +2026,307 @@ plant timeout-close-not-reported src/conn/conn.c testEnd_hook \
 plant server-end-hook-not-passed src/server/link.c testServer \
   'Server.TheEndHookAndTheCountsSeeEachConnection' \
   'assert: tests/unit/test_server.cpp: Value of: eventually([&] { std::lock_guard<std::mutex> lk(seen.m); return seen.reports.size() == 1; })' \
-  '  d.hook = s->config.end_hook;' \
-  '  memset(&d.hook, 0, sizeof d.hook);'
+  '  o.hook = s->config.end_hook;' \
+  '  memset(&o.hook, 0, sizeof o.hook);'
+
+# The winner leaves the other attempts running.
+plant losers-left-open src/dial/dial.c testDial_engine \
+  'DialEngine.WinnerCancelsAndClosesEveryOtherAttempt' \
+  'assert: tests/unit/test_dial_engine.cpp: ghotiio_net_0_gnio_script_connector_attempt(w.sc, i).canceled_ms == World::START + 505' \
+  '  cancel_lookup(d);
+  cancel_attempts(d);
+  GNIO_DialReport report;' \
+  '  cancel_lookup(d);
+  GNIO_DialReport report;'
+
+# The interleave starts with IPv4.
+plant ipv4-first-when-ipv6-answered-first src/dial/dial.c testDial_engine \
+  'DialEngine.AaaaFirstStartsWithIpv6' \
+  'assert: tests/unit/test_dial_engine.cpp: w.attempts() == "2001:db8::1@" "0"' \
+  '  int first = family_of(&d->entries[all[0]].destination);' \
+  '  int first = V4;'
+
+# Attempts wait for the A answer.
+plant wait-for-both-families src/dial/dial.c testDial_engine \
+  'DialEngine.AaaaAloneStartsWithoutWaitingForA' \
+  'assert: tests/unit/test_dial_engine.cpp: w.attempts() == "2001:db8::1@" "0"' \
+  '  if (d->by_address || has[V6]) {' \
+  '  if (d->by_address || (has[V6] && d->answered[V4])) {'
+
+# Every attempt starts as soon as the floor allows.
+plant no-stagger src/dial/dial.c testDial_engine \
+  'DialEngine.AttemptsAreStaggeredByTheConnectionAttemptDelay' \
+  'assert: tests/unit/test_dial_engine.cpp: w.attempts() == "2001:db8::1@" "0"' \
+  '  d->next_at = after(now, dialer->timeouts.connection_attempt_delay_ms);' \
+  '  d->next_at = now;'
+
+# The deadline is armed anew at each attempt.
+plant deadline-reset-per-attempt src/dial/dial.c testDial_engine \
+  'DialEngine.DeadlineIsOneForTheWholeDial' \
+  'assert: tests/unit/test_dial_engine.cpp: out->report.duration_ms == 600u' \
+  '  d->last_start = now;
+' \
+  '  d->last_start = now;
+  d->deadline = after(now, dialer->timeouts.dial_ms);
+'
+
+# A resolver may dial by name on the dialer it serves.
+plant resolver-reentrancy-recursing src/dial/dial.c testDial_engine \
+  'Reentrancy.ResolverDialingByNameGetsInvalid' \
+  'assert: tests/unit/test_dial_engine.cpp: r.answers == (std::vector<ghotiio_net_0_GNIO_Result>{GNIO_ERR_INVALID, GNIO_ERR_INVALID})' \
+  '  if (marked(dialer)) {' \
+  '  if (marked(dialer) && !name) {'
+
+# Lookups are started past the cap.
+plant lookup-cap-not-enforced src/dial/dial.c testDial_engine \
+  'Reentrancy.AsyncRecursionEndsAtTheLookupCap' \
+  'assert: tests/unit/test_dial_engine.cpp: r == GNIO_ERR_LIMIT' \
+  '      >= dialer->limits.max_dial_lookups) {' \
+  '      >= 1000000u) {'
+
+# An A answer that came first starts IPv4 at once.
+plant resolution-delay-skipped src/dial/dial.c testDial_engine \
+  'DialEngine.AFirstWaitsTheResolutionDelay' \
+  'assert: tests/unit/test_dial_engine.cpp: w.attempts() == ""' \
+  '  return now >= d->resolution_at;' \
+  '  return true;'
+
+# Addresses that come after the attempts began are not added.
+plant late-aaaa-dropped src/dial/dial.c testDial_engine \
+  'DialEngine.LateAnswerIsSortedIntoTheUntriedList' \
+  'assert: tests/unit/test_dial_engine.cpp: w.attempts() == "2001:db8::1@" "0 " "192.0.2.1@" "250 2001:db8::2@500 192.0.2.2@750"' \
+  '  if (answer->status == GNIO_RESOLVE_OK) {
+    for' \
+  '  if (answer->status == GNIO_RESOLVE_OK && !d->attempting) {
+    for'
+
+# A failed attempt's successor starts within 10 ms of it.
+plant stagger-under-10ms src/dial/dial.c testDial_engine \
+  'DialEngine.NoAttemptStartsWithinTenMilliseconds' \
+  'assert: tests/unit/test_dial_engine.cpp: w.attempts() == "2001:db8::1@" "0 2001:db8::2@10 2001:db8::3@20"' \
+  '#define MIN_ATTEMPT_GAP_MS 10
+' \
+  '#define MIN_ATTEMPT_GAP_MS 0
+'
+
+# The next attempt waits the whole delay after a failure.
+plant failure-waits-full-delay src/dial/dial.c testDial_engine \
+  'DialEngine.FailureStartsTheNextAttemptAtOnce' \
+  'assert: tests/unit/test_dial_engine.cpp: w.attempts() == "2001:db8::1@" "0 2001:db8::2@40"' \
+  '        d->next_at = now;
+' \
+  '        (void)now;
+'
+
+# Pending lookups go on after the win.
+plant lookups-left-on-win src/dial/dial.c testDial_engine \
+  'DialEngine.WinCancelsPendingLookups' \
+  'assert: tests/unit/test_dial_engine.cpp: w.resolver().cancels == 1u' \
+  '  d->done = true;
+  cancel_lookup(d);
+' \
+  '  d->done = true;
+'
+
+# The sources are not asked for.
+plant sources-not-asked src/dial/dial.c testDial_engine \
+  'DialEngine.TheSourcesDecideTheOrder' \
+  'assert: tests/unit/test_dial_engine.cpp: w.attempts() == "192.0.2.1@" "0 " "2001:db8::1@" "250"' \
+  '  ask_sources(d);
+  gnio_dial_sort' \
+  '  gnio_dial_sort'
+
+# An IP literal is looked up.
+plant literal-sent-to-resolver src/dial/dial.c testDial_engine \
+  'DialName.LiteralSkipsTheResolver' \
+  'assert: tests/unit/test_dial_engine.cpp: out->calls == 1' \
+  '  if (n.literal) {
+    return dial_known' \
+  '  if (false) {
+    return dial_known'
+
+# A byte at or above 0x80 reaches the resolver.
+plant non-ascii-name-looked-up src/dial/dial.c testDial_engine \
+  'DialName.NonAsciiNameIsRefusedBeforeAnyLookup' \
+  'assert: tests/unit/test_dial_engine.cpp: try_name(w, name) == GNIO_ERR_INVALID' \
+  '    if (c <= 0x20 || c >= 0x7f) {' \
+  '    if (c <= 0x20 || c == 0x7f) {'
+
+# A name longer than DNS allows is taken.
+plant name-length-unchecked src/dial/dial.c testDial_engine \
+  'DialName.NameLengthIsBounded' \
+  'assert: tests/unit/test_dial_engine.cpp: try_name(w, std::string(254, '\''a'\'')) == GNIO_ERR_INVALID' \
+  '#define MAX_NAME 253
+' \
+  '#define MAX_NAME 254
+'
+
+# A TLS dial by address needs no name.
+plant tls-address-no-host src/dial/dial.c testDial_engine \
+  'DialAddress.TlsWithoutHostIsRefused' \
+  'assert: tests/unit/test_dial_engine.cpp: ghotiio_net_0_gnio_dial_address(w.dialer, nullptr, &a, 1, &o, nullptr) == GNIO_ERR_INVALID' \
+  '    if (!options->tls_host || !options->tls_host_len) {' \
+  '    if (false) {'
+
+# A hop is dialed past.
+plant hops-accepted src/dial/dial.c testDial_engine \
+  'DialOptions.HopsAreRefusedUntilProxies' \
+  'assert: tests/unit/test_dial_engine.cpp: ghotiio_net_0_gnio_dial_name(w.dialer, nullptr, "host.example", 12, 80, &o, nullptr) == GNIO_ERR_UNSUPPORTED' \
+  '  if (options->hop_count) {
+    return GNIO_ERR_UNSUPPORTED;
+  }
+  return GNIO_OK;' \
+  '  return GNIO_OK;'
+
+# The attempt delay has no lower bound.
+plant attempt-delay-unbounded src/dial/dial.c testDial_engine \
+  'DialerConfig.AttemptDelayIsBounded' \
+  'assert: tests/unit/test_dial_engine.cpp: w.create() == GNIO_ERR_INVALID' \
+  '      && t->connection_attempt_delay_ms >= MIN_ATTEMPT_DELAY_MS
+' \
+  ''
+
+# A first family count of 0 is taken.
+plant family-count-zero src/dial/dial.c testDial_engine \
+  'DialerConfig.FirstFamilyCountIsAtLeastOne' \
+  'assert: tests/unit/test_dial_engine.cpp: w.create() == GNIO_ERR_INVALID' \
+  '      && l->first_address_family_count && t->dial_ms' \
+  '      && t->dial_ms'
+
+# A dialer is destroyed while a canceled attempt is completing.
+plant destroy-ignores-remnants src/dial/dial.c testDial_engine \
+  'Dialer.DestroyIsRefusedWhileALoserIsClosing' \
+  'assert: tests/unit/test_dial_engine.cpp: destroyed == GNIO_ERR_REFUSED' \
+  '  size_t outstanding = d->dial_count;
+  unlock(d);
+  if' \
+  '  size_t outstanding = 0;
+  for (GNIO_Dial * x = d->dials; x; x = x->next) {
+    outstanding += !x->done && !x->canceled;
+  }
+  unlock(d);
+  if'
+
+# A dialer is destroyed from inside the outcome it is telling.
+plant destroy-in-outcome src/dial/dial.c testDial_engine \
+  'Dialer.DestroyInsideTheOutcomeIsRefused' \
+  'assert: tests/unit/test_dial_engine.cpp: destroyed == GNIO_ERR_REFUSED' \
+  '  d->options.on_dialed(d->options.user, d, result, conn, &report);
+' \
+  '  dialer->dial_count--;
+  d->options.on_dialed(d->options.user, d, result, conn, &report);
+  if (dialer->dial_count != SIZE_MAX) {
+    dialer->dial_count++;
+  }
+'
+
+# A dial is canceled after its outcome.
+plant cancel-after-outcome src/dial/dial.c testDial_engine \
+  'Dial.CancelAfterTheOutcomeIsInvalid' \
+  'assert: tests/unit/test_dial_engine.cpp: canceled == GNIO_ERR_INVALID' \
+  '  if (!d || d->done || d->canceled) {' \
+  '  if (!d || d->canceled) {'
+
+# A dial is made on a pressed budget.
+plant pressed-budget-not-refused src/dial/dial.c testDial_engine \
+  'Dialer.ADialOnAPressedBudgetIsRefused' \
+  'assert: tests/unit/test_dial_engine.cpp: ghotiio_net_0_gnio_dial_address(w.dialer, nullptr, &a, 1, &o, nullptr) == GNIO_ERR_REFUSED' \
+  '  if (dialer->budget && gnio_budget_pressed(dialer->budget)) {' \
+  '  if (dialer->budget && !dialer) {'
+
+# Rule 1 is skipped: an unreachable destination may lead.
+plant rule-unusable-ignored src/dial/sort.c testDial_sort \
+  'DialSort.AnUnreachableDestinationComesLast' \
+  'assert: tests/unit/test_dial_sort.cpp: sorted({first, second}) == want' \
+  '      !(b->source.known && !b->source.available));
+  if (r) {' \
+  '      !(b->source.known && !b->source.available));
+  if (r && !a) {'
+
+# Rule 2 is skipped.
+plant rule-matching-scope-ignored src/dial/sort.c testDial_sort \
+  'DialSort.MatchingScopeComesFirst' \
+  'assert: tests/unit/test_dial_sort.cpp: sorted({first, second}) == want' \
+  '            == gnio_dial_scope(&b->source.address));
+    if (r) {' \
+  '            == gnio_dial_scope(&b->source.address));
+    if (r && !a) {'
+
+# Rule 3 is skipped.
+plant rule-deprecated-ignored src/dial/sort.c testDial_sort \
+  'DialSort.ADeprecatedSourceComesLast' \
+  'assert: tests/unit/test_dial_sort.cpp: sorted({first, second}) == want' \
+  '    r = prefer(!a->source.deprecated, !b->source.deprecated);' \
+  '    r = 0;'
+
+# Rule 4 does not put a home address ahead of a care-of one.
+plant rule-home-ignored src/dial/sort.c testDial_sort \
+  'DialSort.AHomeAddressComesFirst' \
+  'assert: tests/unit/test_dial_sort.cpp: sorted({second, first}) == want' \
+  '    if (a->source.home && !a->source.care_of && b->source.care_of
+        && !b->source.home) {
+      return -1;' \
+  '    if (a->source.home && !a->source.care_of && b->source.care_of
+        && !b->source.home && !a) {
+      return -1;'
+
+# Rule 5 is skipped.
+plant rule-label-ignored src/dial/sort.c testDial_sort \
+  'DialSort.AMatchingLabelComesFirst' \
+  'assert: tests/unit/test_dial_sort.cpp: sorted({first, second}) == want' \
+  '    r = prefer(sl_a == label_a, sl_b == label_b);' \
+  '    r = 0;'
+
+# Rule 6 is skipped: IPv4 may lead native IPv6.
+plant precedence-ignored src/dial/sort.c testDial_sort \
+  'DialSort.NativeIpv6PrecedesIpv4' \
+  'assert: tests/unit/test_dial_sort.cpp: sorted({second, first}) == want' \
+  '  if (prec_a != prec_b) {' \
+  '  if (prec_a != prec_b && !a) {'
+
+# Teredo is given the native precedence.
+plant teredo-preferred src/dial/sort.c testDial_sort \
+  'DialSort.TeredoFollowsIpv4' \
+  'assert: tests/unit/test_dial_sort.cpp: sorted({first, second}) == want' \
+  '  {{0x20, 0x01, 0, 0}, 32, 5, 5},' \
+  '  {{0x20, 0x01, 0, 0}, 32, 40, 5},'
+
+# Rule 7 is skipped.
+plant rule-native-transport-ignored src/dial/sort.c testDial_sort \
+  'DialSort.NativeTransportComesFirst' \
+  'assert: tests/unit/test_dial_sort.cpp: sorted({second, first}) == want' \
+  '    r = prefer(!a->source.encapsulated, !b->source.encapsulated);' \
+  '    r = 0;'
+
+# Rule 8 is skipped.
+plant scope-ignored src/dial/sort.c testDial_sort \
+  'DialSort.SmallerScopeFirst' \
+  'assert: tests/unit/test_dial_sort.cpp: sorted({second, first}) == want' \
+  '  if (scope_a != scope_b) {' \
+  '  if (scope_a != scope_b && !a) {'
+
+# Rule 9 is skipped.
+plant rule-prefix-ignored src/dial/sort.c testDial_sort \
+  'DialSort.TheLongestMatchingPrefixComesFirst' \
+  'assert: tests/unit/test_dial_sort.cpp: sorted({second, first}) == want' \
+  '  if (sources && a->destination.family == b->destination.family) {' \
+  '  if (sources && !a) {'
+
+# Rule 9 counts past the source's subnet.
+plant rule-prefix-unbounded src/dial/sort.c testDial_sort \
+  'DialSort.TheLongestMatchingPrefixComesFirst' \
+  'assert: tests/unit/test_dial_sort.cpp: sorted(alike) == (std::vector<std::string>{"2001:db8:3ffe::1", "2001:db8:1::1"})' \
+  '  return (int)(n < limit ? n : limit);' \
+  '  return (int)n + (int)(limit - limit);'
+
+# One family's NOT_FOUND ends the lookup.
+plant not-found-family-fails-dial src/dial/dial.c testResolver \
+  'Resolver.NotFoundForOneFamilyIsAnEmptyAnswer' \
+  'assert: tests/unit/test_resolver.cpp: out->result == GNIO_OK' \
+  '  if (answer->final) {
+    lookup->live = false;' \
+  '  if (answer->final || answer->status == GNIO_RESOLVE_NOT_FOUND) {
+    lookup->live = false;'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2

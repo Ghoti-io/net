@@ -153,16 +153,9 @@ struct GNIO_Conn {
   uint64_t hs_deadline;  // monotonic ms; GNIO_NEVER once the handshake ends
   bool hs_armed_now;     // armed in this outermost call: not due before the next
 
-  // What the end report and the driver's counts are made from. The report
-  // is copied here when the driver is set: the connection may end after the
-  // driver has let it go.
-  GNIO_ConnCounters * counters;
-  GNIO_EndHook hook;
-  GCU_Socket_Address peer;
-  GCU_Socket_Address local;
-  const char * listener;
-  bool dialed;
-  uint64_t since_ms;     // what the duration runs from
+  // Whose counts and end hook, and who it is with: copied here, since the
+  // connection may end after its server or dialer has let go.
+  GNIO_ConnObserver observer;
   uint64_t bytes_in;
   uint64_t bytes_out;
   bool hs_pending;       // a handshake counted as started and not yet settled
@@ -243,10 +236,11 @@ static uint64_t now_ms(const GNIO_Conn * c) {
   return c->clock.monotonic_ms(c->clock.ctx);
 }
 
-/* Count one of the driver's counts, when there is a driver keeping them. */
+/* Count one of the observer's counts, when there is one keeping them. */
 static void count(GNIO_Conn * c, size_t offset, uint64_t n) {
-  if (c->counters) {
-    gnio_counter_add((GNIO_Counter *)(void *)((char *)c->counters + offset), n);
+  if (c->observer.counters) {
+    gnio_counter_add(
+        (GNIO_Counter *)(void *)((char *)c->observer.counters + offset), n);
   }
 }
 
@@ -554,11 +548,11 @@ static void end_report(const GNIO_Conn * c, GNIO_EndReport * r) {
   r->bytes_in = c->bytes_in;
   r->bytes_out = c->bytes_out;
   uint64_t now = now_ms(c);
-  r->duration_ms = now > c->since_ms ? now - c->since_ms : 0;
-  r->peer = c->peer;
-  r->local = c->local;
-  r->dialed = c->dialed;
-  r->listener = c->listener;
+  r->duration_ms = now > c->observer.since_ms ? now - c->observer.since_ms : 0;
+  r->peer = c->observer.info.peer;
+  r->local = c->observer.info.local;
+  r->dialed = c->observer.dialed;
+  r->listener = c->observer.info.listener_name;
 }
 
 static void finalize(GNIO_Conn * c) {
@@ -585,7 +579,7 @@ static void finalize(GNIO_Conn * c) {
     }
   }
   // The report is made before on_end, while the tls connection is there.
-  bool report_it = c->started && c->hook.fn;
+  bool report_it = c->started && c->observer.hook.fn;
   GNIO_EndReport report;
   if (report_it) {
     end_report(c, &report);
@@ -596,7 +590,7 @@ static void finalize(GNIO_Conn * c) {
     c->h.on_end(c, c->ctx, c->reason);
   }
   if (report_it) {
-    c->hook.fn(c->hook.user, &report);
+    c->observer.hook.fn(c->observer.hook.user, &report);
   }
   // The accessors' pointers are into the tls connection, valid until on_end
   // returns; the context goes back after the connection that used it.
@@ -1274,7 +1268,13 @@ static void free_conn(GNIO_Conn * c) {
   conn_free(c, c->phold);
   tls_free(c);
   const GNIO_Allocator * alloc = c->alloc;
+  void (*release)(void *) = c->observer.release;
+  void * owner = c->observer.owner;
   alloc->free_fn(alloc->ctx, c);
+  // After the connection's memory: its owner may hold the allocator.
+  if (release) {
+    release(owner);
+  }
 }
 
 /* The next wakeup may have moved: a driver that keeps a timer for it
@@ -1382,8 +1382,8 @@ GNIO_Result gnio_conn_start(GNIO_Conn * c) {
   c->started = true;
   c->may_read = true;
   c->may_write = true;
-  if (!c->since_ms) {
-    c->since_ms = now_ms(c);
+  if (!c->observer.since_ms) {
+    c->observer.since_ms = now_ms(c);
   }
   enter(c);
   if (c->h.on_open) {
@@ -1670,16 +1670,22 @@ GNIO_EndReason gnio_conn_end_reason(const GNIO_Conn * c) {
 void gnio_conn_set_driver(GNIO_Conn * c, const GNIO_ConnDriver * driver) {
   c->driver = *driver;
   c->driven = true;
-  c->counters = driver->counters;
-  c->hook = driver->hook;
-  c->dialed = driver->dialed;
-  c->since_ms = driver->since_ms;
-  const GNIO_ConnInfo * info = driver->info;
-  if (info) {
-    c->peer = info->peer;
-    c->local = info->local;
-    c->listener = info->listener_name;
-  }
+}
+
+void gnio_conn_set_observer(GNIO_Conn * c, const GNIO_ConnObserver * o) {
+  c->observer = *o;
+}
+
+const GNIO_ConnInfo * gnio_conn_observed_info(const GNIO_Conn * c) {
+  return c && c->observer.dialed ? &c->observer.info : NULL;
+}
+
+void gnio_conn_hold(GNIO_Conn * c) {
+  enter(c);
+}
+
+void gnio_conn_unhold(GNIO_Conn * c) {
+  (void)leave(c);
 }
 
 const GNIO_ConnDriver * gnio_conn_driver(const GNIO_Conn * c) {
@@ -1753,8 +1759,8 @@ GNIO_Result gnio_conn_start_tls(GNIO_Conn * c, GNIO_TlsEndpoint * endpoint,
     c->may_read = true;
     c->may_write = true;
     c->tls_implicit = true;
-    if (!c->since_ms) {
-      c->since_ms = now;
+    if (!c->observer.since_ms) {
+      c->observer.since_ms = now;
     }
   }
   c->tls_on = true;

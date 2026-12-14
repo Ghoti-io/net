@@ -234,11 +234,16 @@ does not change shape when the mechanism arrives.
 | `max_output_bytes` | 64 KiB | connections | The output a connection holds for a peer that has not taken it: a hard bound, since a write past it is refused whole. The protocols above write in units far smaller than a flow-control window: a TLS 1.3 record is at most 2^14 + 256 bytes after its 5-byte header (RFC 8446, section 5.2), and an HTTP/2 frame at most 16,384 bytes of payload by default (RFC 9113, section 4.2, `SETTINGS_MAX_FRAME_SIZE`) after its 9-byte header; an HTTP/2 sender writes its window as a series of frames, never at once. The bound must take one whole unit after a drain, about 16.3 KiB; 64 KiB takes three whole TLS records (3 x 16,645 bytes) with room to spare, so a protocol can queue the next record while the last is still being taken, without waiting on `on_drain` for each. Beyond that a larger buffer adds no throughput (the operating system's send buffer is behind it) and only lets a peer that does not read pin more memory. `gnio_conn_output_room` tells a protocol how much the next write may hold |
 | `budget_bytes` | 512 MiB | the budget | Bounds everything a server holds (see *Memory*): room for 10,000 connections' holding buffers (160 MiB) and their TLS state with headroom, while staying well inside a small host's memory |
 | `budget_pressure_permille` | 875 | listeners | The share of the budget at which the server is pressed and refuses new connections (see *Memory*): seven-eighths leaves 64 MiB of the default budget for the connections already admitted to finish their work, which is what frees memory. A share rather than a fixed reserve, so that it scales with any budget: a fixed 64 MiB reserve would leave a budget of 64 MiB or less pressed from the start. 1 to 1000, 0 selecting 875; 1000 is pressed only when full |
+| `max_dial_lookups` | 256 | the dialer | Lookups in flight at once on one dialer. It is cutil's default `max_queued`, so the dialer never queues more than the system resolver would hold, and it is where a resolver that dials by name from its own completions ends (see *Dialing*) |
+| `first_address_family_count` | 1 | the dialer | RFC 8305, section 4: how many addresses of the first family are tried before the families alternate. 1 gets the other family tried as early as the recommendation allows; section 8 lets an implementation that favors one family set more |
 
 | Field | Default | Read by | Why this number |
 | --- | --- | --- | --- |
 | `handshake_ms` | 10 s | TLS wrapping | Accept to the end of the handshake, a revocation suspension included: several round trips and retransmissions over a slow, lossy link, plus a revocation fetch, fit; an attacker holding a handshake open costs a connection for at most this long |
 | `proxy_header_ms` | 10 s | PROXY listeners | Accept to the end of a PROXY header. A proxy sends the header at once, in the connection's first segment, so on a working path it takes one round trip; 10 s is the bound a handshake gets, enough for retransmissions on a lossy path between a proxy and this server, and a connection that sends no header holds a cap for no longer than one that stalls a handshake |
+| `dial_ms` | 30 s | the dialer | One dial, from the call to the outcome, never reset per attempt: it covers a system lookup's own retries, which take several seconds each, and the stagger across a dozen addresses, and stays well under the operating system's own connect timeout, which runs to minutes |
+| `resolution_delay_ms` | 50 ms | the dialer | RFC 8305, sections 3 and 8: the recommended Resolution Delay |
+| `connection_attempt_delay_ms` | 250 ms | the dialer | RFC 8305, sections 5 and 8: the recommended Connection Attempt Delay. It is held to 10 ms, the section's MUST, and 2 s, its recommended maximum, because a longer stagger turns the race into a sequence |
 
 The staged (lingering) close is not among these. After a connection closes
 its sending side it may go on reading and discarding what the peer still
@@ -1431,6 +1436,76 @@ image's compiler, and is recorded with the commit it ran on.
 | `interop-client-output-dropped` | client containers run with the `none` log driver, which loses the end of a client's output now and then | the flood's log driver |
 | `interop-timeout-leaves-container` | a client that times out leaves its container running | the flood's removal, and the end-of-run sweep |
 
+## Dialing
+
+`GNIO_Dialer` (`dial.h`) connects by name or by address and hands over a
+started `GNIO_Conn`. A dial that cannot start says why at once; one that
+starts has one outcome, told to its `on_dialed` on the loop's thread and never
+from inside the call that made it, unless the dial is canceled first. After
+the outcome there is nothing to cancel.
+
+**Seams.** The dialer reaches the network through two interfaces: a
+`GNIO_Resolver` (`resolve.h`), which answers one address family at a time, and
+a `GNIO_Connector` (`script.h`), which makes one connection attempt. Both
+complete exactly once or are canceled, and both may complete from inside their
+own start: the dialer only records a completion there and acts on it on its
+next turn, so neither can recurse into it. A connector may also say which
+source address the system would use for each destination; without that the
+addresses are ordered by their destinations alone. With a `GNIO_VirtualClock`,
+a scripted resolver and a scripted connector, `gnio_script_dial_run` drives a
+dialer with no network and no real time. So far the scripted pair are the only
+ones: a dialer configured without both is `GNIO_ERR_UNSUPPORTED`, as is a dial
+with TLS.
+
+**Names.** A name is 1 to 253 bytes after one trailing dot is dropped, every
+byte visible ASCII: an internationalized name is dialed as its A-labels
+(RFC 5890, section 2.3.2.1), and converting it is the caller's. An IPv4
+literal, or an IPv6 literal in brackets, is dialed without asking the
+resolver; an IPv6 literal without brackets is invalid, since a port could not
+be told from it.
+
+**Order.** The untried addresses are kept sorted by RFC 6724, section 6, and
+then the families alternate, starting with IPv6 when the first of the sorted
+list is IPv6 (RFC 8305, section 4). Rules 2 to 5, 7 and 9 need to know both
+sources, and decide nothing when either is unknown. Rule 9 compares no further
+than the source's prefix, and says nothing for IPv4 when that prefix is
+unknown. Where the rules tie, the order the resolver gave stands. A dial by
+address keeps the caller's order. No more than 128 addresses are taken for one
+dial.
+
+**Time** (RFC 8305, sections 3, 5 and 8). The first attempt starts as soon as
+an IPv6 address is in hand; with only IPv4 addresses it waits
+`resolution_delay_ms` for the other answer, or until that answer arrives
+empty. Each later attempt starts `connection_attempt_delay_ms` after the one
+before, or at once when the latest attempt fails, and never within 10 ms of
+the last start. An answer that arrives while attempts are running is sorted
+into what is not yet tried. `dial_ms` is one deadline for the whole dial, the
+lookup included.
+
+**The end of a dial.** The first attempt to connect wins. The pending lookup
+and every other attempt are canceled; an attempt that had already connected is
+closed in order. A canceled attempt is held until it completes, so
+`gnio_dialer_destroy` is `GNIO_ERR_REFUSED`, with the number outstanding,
+until every dial and every remnant of one is gone. It is also refused from
+inside an outcome. A failed dial says which of `GNIO_DialFailure` it was, and
+the operating system's error from the last attempt that failed.
+
+**Bounds.** `max_dial_lookups` caps the lookups in flight, and a resolver that
+dials by name on the dialer it serves, from `start`, `cancel` or `destroy`,
+gets `GNIO_ERR_INVALID`; one that does so later, from its own completion, ends
+at the cap. A dialer given a budget refuses new dials with `GNIO_ERR_REFUSED`
+while the budget is pressed. It does not set the budget's pressure.
+
+A dialed connection reports its end to the dialer's `end_hook` and counts, as
+an accepted one does to a server's, with no listener name, and it may outlive
+the dialer.
+
+**Not here.** Proxies are planned (`GNIO_DialOptions.hops` is refused), as is
+connection pooling, for which `GNIO_PoolKey` names what two dials must share.
+NAT64 prefix discovery (RFC 8305, section 7) needs a resolver that can ask for
+it. RFC 6724's care-of addresses (part of rule 4) are not reported by any
+system this library reads, so only a scripted source sets them.
+
 ## Observability
 
 A server keeps counts and reports each connection's end. Both say what
@@ -1888,6 +1963,42 @@ rules out:
 | `bytes-out-not-counted` | what the transport took is not counted | `EndHook.CalledOncePerConnection` |
 | `timeout-close-not-reported` | a close inside `on_timeout` is not reported as a timeout | `EndHook.ACloseInsideOnTimeoutIsATimeout` |
 | `server-end-hook-not-passed` | a server does not give its connections its end hook | `Server.TheEndHookAndTheCountsSeeEachConnection` |
+| `losers-left-open` | the winner leaves the other attempts running | `DialEngine.WinnerCancelsAndClosesEveryOtherAttempt` |
+| `ipv4-first-when-ipv6-answered-first` | the families alternate starting with IPv4 | `DialEngine.AaaaFirstStartsWithIpv6` |
+| `wait-for-both-families` | attempts wait for the A answer | `DialEngine.AaaaAloneStartsWithoutWaitingForA` |
+| `no-stagger` | the next attempt starts as soon as the 10 ms floor allows | `DialEngine.AttemptsAreStaggeredByTheConnectionAttemptDelay` |
+| `deadline-reset-per-attempt` | the deadline is armed anew at each attempt | `DialEngine.DeadlineIsOneForTheWholeDial` |
+| `resolver-reentrancy-recursing` | a resolver may dial by name on the dialer it serves | `Reentrancy.ResolverDialingByNameGetsInvalid` |
+| `lookup-cap-not-enforced` | lookups are started past the cap | `Reentrancy.AsyncRecursionEndsAtTheLookupCap` |
+| `resolution-delay-skipped` | an A answer that came first starts IPv4 at once | `DialEngine.AFirstWaitsTheResolutionDelay` |
+| `late-aaaa-dropped` | addresses that arrive after the attempts began are dropped | `DialEngine.LateAnswerIsSortedIntoTheUntriedList` |
+| `stagger-under-10ms` | an attempt starts within 10 ms of the last | `DialEngine.NoAttemptStartsWithinTenMilliseconds` |
+| `failure-waits-full-delay` | a failure does not bring the next attempt forward | `DialEngine.FailureStartsTheNextAttemptAtOnce` |
+| `lookups-left-on-win` | pending lookups go on after the win | `DialEngine.WinCancelsPendingLookups` |
+| `sources-not-asked` | the addresses are ordered without their sources | `DialEngine.TheSourcesDecideTheOrder` |
+| `literal-sent-to-resolver` | an IP literal is looked up | `DialName.LiteralSkipsTheResolver` |
+| `non-ascii-name-looked-up` | a byte at or above 0x80 reaches the resolver | `DialName.NonAsciiNameIsRefusedBeforeAnyLookup` |
+| `name-length-unchecked` | a name longer than DNS allows is taken | `DialName.NameLengthIsBounded` |
+| `tls-address-no-host` | a TLS dial by address needs no name to verify | `DialAddress.TlsWithoutHostIsRefused` |
+| `hops-accepted` | a proxy hop is ignored and dialed past | `DialOptions.HopsAreRefusedUntilProxies` |
+| `attempt-delay-unbounded` | the attempt delay has no lower bound | `DialerConfig.AttemptDelayIsBounded` |
+| `family-count-zero` | a first family count of 0 is taken | `DialerConfig.FirstFamilyCountIsAtLeastOne` |
+| `destroy-ignores-remnants` | a dialer is destroyed while a canceled attempt is completing | `Dialer.DestroyIsRefusedWhileALoserIsClosing` |
+| `destroy-in-outcome` | a dialer is destroyed from inside the outcome it is telling | `Dialer.DestroyInsideTheOutcomeIsRefused` |
+| `cancel-after-outcome` | a dial is canceled after its outcome | `Dial.CancelAfterTheOutcomeIsInvalid` |
+| `pressed-budget-not-refused` | a dial is made on a pressed budget | `Dialer.ADialOnAPressedBudgetIsRefused` |
+| `rule-unusable-ignored` | RFC 6724 rule 1 is skipped | `DialSort.AnUnreachableDestinationComesLast` |
+| `rule-matching-scope-ignored` | rule 2 is skipped | `DialSort.MatchingScopeComesFirst` |
+| `rule-deprecated-ignored` | rule 3 is skipped | `DialSort.ADeprecatedSourceComesLast` |
+| `rule-home-ignored` | rule 4 does not put a home address first | `DialSort.AHomeAddressComesFirst` |
+| `rule-label-ignored` | rule 5 is skipped | `DialSort.AMatchingLabelComesFirst` |
+| `precedence-ignored` | rule 6 is skipped | `DialSort.NativeIpv6PrecedesIpv4` |
+| `teredo-preferred` | Teredo has the precedence of native IPv6 | `DialSort.TeredoFollowsIpv4` |
+| `rule-native-transport-ignored` | rule 7 is skipped | `DialSort.NativeTransportComesFirst` |
+| `scope-ignored` | rule 8 is skipped | `DialSort.SmallerScopeFirst` |
+| `rule-prefix-ignored` | rule 9 is skipped | `DialSort.TheLongestMatchingPrefixComesFirst` |
+| `rule-prefix-unbounded` | rule 9 compares past the source's subnet | `DialSort.TheLongestMatchingPrefixComesFirst` |
+| `not-found-family-fails-dial` | one family with no address ends the lookup | `Resolver.NotFoundForOneFamilyIsAnEmptyAnswer` |
 
 ## Sources
 
@@ -1918,6 +2029,9 @@ the text it was written from:
   checksum; 2.2.5, the unique ID (see *The PROXY protocol*).
 - RFC 4291, IPv6 addressing: section 2.2, the text forms of an IPv6 address.
 - RFC 4960, SCTP: appendix B, the CRC32c.
+- RFC 6724, default address selection: section 2.1, the policy table; section
+  3.1, scopes; section 6, the order destinations are tried in (see *Dialing*).
+- RFC 5890, IDNA definitions: section 2.3.2.1, A-labels.
 - POSIX `accept` (XSH, Issue 8, `posix-accept.html`) and the Linux accept(2)
   page (`linux-accept.2.html`): the accept errors, and Linux passing on a new
   connection's pending network error (see *Listening*).

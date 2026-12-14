@@ -38,6 +38,9 @@
 #   unrecognized_name alert strict SNI answers an unknown name with.
 # RFC 7301 (ALPN): section 3.2, the server's selection and the
 #   no_application_protocol alert.
+# RFC 6724 (address selection): sections 2.1, 3.1 and 6, the order a dialer
+#   tries addresses in, with section 10.2's examples as its tests.
+# RFC 5890 (IDNA): section 2.3.2.1, the A-labels a dialed name is made of.
 # NIST SP 800-52 Rev. 2: sections 3.3.1.1, 3.3.1.2 and 3.4.2.2, the suites and
 #   groups the NIST preset selects.
 6d9ac8be4b0286f8c3d337addf442b2eb6a9b14e1366594ea7fbc273f93dc2d9	rfc9293.txt	https://www.rfc-editor.org/rfc/rfc9293.txt
@@ -59,3 +62,5 @@ e3475381d056bde1eed65252954cce68250168454387f6799b38660806f215bc	rfc9325.txt	htt
 6a33cceaa5e1b6518923d9d04ffaa738bad0417806b3c94a995484e140f5cbc0	rfc6066.txt	https://www.rfc-editor.org/rfc/rfc6066.txt
 ba122aee58871c604c9e98e2c9f81d5042e4056bd497cd41e23ad80fe3123222	rfc7301.txt	https://www.rfc-editor.org/rfc/rfc7301.txt
 f9a4dbb9cc6ac6778bb9f4e6be9272c2f14d113f3ad241a295684ac6bd71f257	sp800-52r2.pdf	https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-52r2.pdf
+deab574626b2bc886748401617f29a33cf97927f3690dba2fb183d31315741f6	rfc6724.txt	https://www.rfc-editor.org/rfc/rfc6724.txt
+24d27002e26fedaec6c9f6479547e9d0855d952bc47d6ce1000851efd70b7430	rfc5890.txt	https://www.rfc-editor.org/rfc/rfc5890.txt

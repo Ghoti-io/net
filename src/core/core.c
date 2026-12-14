@@ -72,6 +72,8 @@ void gnio_limits_default(GNIO_Limits * limits) {
   limits->max_output_bytes = 64u * 1024u;
   limits->budget_bytes = (uint64_t)512u * 1024u * 1024u;
   limits->budget_pressure_permille = 875;
+  limits->max_dial_lookups = 256;
+  limits->first_address_family_count = 1;
 }
 
 void gnio_timeouts_default(GNIO_Timeouts * timeouts) {
@@ -80,4 +82,7 @@ void gnio_timeouts_default(GNIO_Timeouts * timeouts) {
   }
   timeouts->handshake_ms = 10000;
   timeouts->proxy_header_ms = 10000;
+  timeouts->dial_ms = 30000;
+  timeouts->resolution_delay_ms = 50;
+  timeouts->connection_attempt_delay_ms = 250;
 }

@@ -137,6 +137,12 @@ typedef struct {
    * zeroed field (a struct from before this field existed) keeps working.
    */
   uint64_t budget_pressure_permille;
+  /** Name lookups in flight at once on one dialer (read by the dialer); a
+   *  dial past it is ::GNIO_ERR_LIMIT. At least 1. 256. */
+  uint64_t max_dial_lookups;
+  /** RFC 8305's First Address Family Count: addresses of the first family
+   *  tried before the two alternate (read by the dialer). At least 1. 1. */
+  uint64_t first_address_family_count;
 } GNIO_Limits;
 
 /**
@@ -161,6 +167,15 @@ typedef struct {
   /** From accept to the end of a PROXY header, on a listener that takes one
    *  (read by the listener). 10 s. */
   uint64_t proxy_header_ms;
+  /** From a dial call to its outcome, lookups and every attempt included
+   *  (read by the dialer). At least 1. 30 s. */
+  uint64_t dial_ms;
+  /** RFC 8305's Resolution Delay: how long an IPv4 answer that came first
+   *  waits for IPv6 (read by the dialer). At most `dial_ms`. 50 ms. */
+  uint64_t resolution_delay_ms;
+  /** RFC 8305's Connection Attempt Delay: from one attempt's start to the
+   *  next's (read by the dialer). 10 to 2000 ms. 250 ms. */
+  uint64_t connection_attempt_delay_ms;
 } GNIO_Timeouts;
 
 /**

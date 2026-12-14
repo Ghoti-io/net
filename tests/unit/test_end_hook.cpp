@@ -1,7 +1,7 @@
 /**
  * @file
  *
- * The end hook and the connection counts, on a driven connection over a
+ * The end hook and the connection counts, on an observed connection over a
  * scripted peer under a virtual clock: once per started connection, after
  * on_end, with why and how much, and nothing of what was carried.
  *
@@ -24,41 +24,39 @@ using namespace tlsfx;
 
 namespace {
 
-// A driver with counts and an end hook of its own, as a server or a dialer
-// is.
-struct Driven {
+// A connection observed with counts and an end hook of the test's own, as a
+// server's and a dialer's are.
+struct Observed {
   Recorder r; // outlives the connection
-  Net n;
   GNIO_ConnCounters counts{};
-  GNIO_ConnInfo info{};
   std::vector<GNIO_EndReport> reports;
   std::vector<bool> after_on_end; // for each report: on_end had returned
   std::vector<std::string> listeners;
+  GNIO_ConnObserver observer{};
+  Net n; // destroyed first, while the hook's vectors are there
 
-  Driven() {
-    EXPECT_EQ(gcu_socket_address_parse(&info.peer, "192.0.2.7", 40000),
+  Observed() {
+    EXPECT_EQ(
+        gcu_socket_address_parse(&observer.info.peer, "192.0.2.7", 40000),
         GCU_SOCKET_OK);
-    EXPECT_EQ(gcu_socket_address_parse(&info.local, "198.51.100.1", 443),
+    EXPECT_EQ(
+        gcu_socket_address_parse(&observer.info.local, "198.51.100.1", 443),
         GCU_SOCKET_OK);
-    info.listener_name = "front";
+    observer.info.listener_name = "front";
+    observer.counters = &counts;
+    observer.hook.user = this;
+    observer.hook.fn = [](void * user, const GNIO_EndReport * report) {
+      Observed * self = static_cast<Observed *>(user);
+      self->reports.push_back(*report);
+      self->after_on_end.push_back(self->r.ended);
+      self->listeners.push_back(report->listener ? report->listener : "");
+    };
   }
 
   void open() {
     ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
     r.conn = n.conn;
-    GNIO_ConnDriver d{};
-    d.wakeup_changed = [](void *) {};
-    d.ctx = this;
-    d.info = &info;
-    d.counters = &counts;
-    d.hook.user = this;
-    d.hook.fn = [](void * user, const GNIO_EndReport * report) {
-      Driven * self = static_cast<Driven *>(user);
-      self->reports.push_back(*report);
-      self->after_on_end.push_back(self->r.ended);
-      self->listeners.push_back(report->listener ? report->listener : "");
-    };
-    gnio_conn_set_driver(n.conn, &d);
+    gnio_conn_set_observer(n.conn, &observer);
   }
 
   void start() {
@@ -69,21 +67,12 @@ struct Driven {
   uint64_t ends(GNIO_EndReason why) const {
     return gnio_counter_read(&counts.ends[why]);
   }
-
-  ~Driven() {
-    // A driven connection is freed by its driver.
-    if (n.conn) {
-      gnio_conn_destroy(n.conn);
-      gnio_conn_release(n.conn);
-      n.conn = nullptr;
-    }
-  }
 };
 
 } // namespace
 
 TEST(EndHook, CalledOncePerConnection) {
-  Driven d;
+  Observed d;
   d.start();
   d.n.send("hello");
   d.n.run();
@@ -91,7 +80,7 @@ TEST(EndHook, CalledOncePerConnection) {
   d.n.run();
   ASSERT_EQ(gnio_virtual_clock_advance(d.n.vc, 250), GNIO_OK);
   ASSERT_EQ(gnio_conn_close(d.n.conn, GNIO_END_LOCAL), GNIO_OK);
-  gnio_conn_destroy(d.n.conn); // a second end of an ended connection
+  ASSERT_EQ(gnio_conn_close(d.n.conn, GNIO_END_LOCAL), GNIO_ERR_INVALID);
   ASSERT_EQ(d.reports.size(), 1u);
   EXPECT_TRUE(d.after_on_end[0]);
   const GNIO_EndReport & e = d.reports[0];
@@ -114,9 +103,10 @@ TEST(EndHook, CalledOncePerConnection) {
 }
 
 TEST(EndHook, AConnectionNeverStartedIsNotReported) {
-  Driven d;
+  Observed d;
   d.open();
   gnio_conn_destroy(d.n.conn);
+  d.n.conn = nullptr;
   EXPECT_TRUE(d.reports.empty());
   for (size_t i = 0; i < GNIO_END_COUNT; i++) {
     EXPECT_EQ(gnio_counter_read(&d.counts.ends[i]), 0u) << i;
@@ -124,7 +114,7 @@ TEST(EndHook, AConnectionNeverStartedIsNotReported) {
 }
 
 TEST(EndHook, ReportsTheTimerThatEndedIt) {
-  Driven d;
+  Observed d;
   d.start();
   ASSERT_EQ(gnio_conn_set_deadline(d.n.conn, d.n.now() + 100), GNIO_OK);
   ASSERT_EQ(gnio_script_advance(d.n.script, 100), GNIO_OK);
@@ -137,7 +127,7 @@ TEST(EndHook, ReportsTheTimerThatEndedIt) {
 }
 
 TEST(EndHook, ACloseInsideOnTimeoutIsATimeout) {
-  Driven d;
+  Observed d;
   d.open();
   GNIO_ConnHandler h = Recorder::handler();
   h.on_timeout = [](GNIO_Conn * c, void *, GNIO_Timeout) {
@@ -155,7 +145,7 @@ TEST(EndHook, ACloseInsideOnTimeoutIsATimeout) {
 }
 
 TEST(EndHook, CountsACompletedHandshake) {
-  Driven d;
+  Observed d;
   Endpoint e;
   Client c;
   d.open();
@@ -180,7 +170,7 @@ TEST(EndHook, CountsACompletedHandshake) {
 }
 
 TEST(EndHook, CountsAHandshakeThatTimedOut) {
-  Driven d;
+  Observed d;
   Endpoint e;
   d.open();
   ASSERT_EQ(start_tls(d.n, e, nullptr, 100), GNIO_OK);
@@ -193,7 +183,7 @@ TEST(EndHook, CountsAHandshakeThatTimedOut) {
 }
 
 TEST(EndHook, CountsAHandshakeThatFailed) {
-  Driven d;
+  Observed d;
   Endpoint e;
   d.open();
   ASSERT_EQ(start_tls(d.n, e), GNIO_OK);
@@ -212,7 +202,7 @@ TEST(EndHook, CountsAHandshakeThatFailed) {
 // report, the text it points to and the counts are searched for the payload,
 // each way, for a ticket key and for the server name the client sent.
 TEST(Observability, NoSentinelReachesAHookOrCounter) {
-  Driven d;
+  Observed d;
   Endpoint e;
   Client c;
   // A ticket key whose name and bytes are marked too.
@@ -248,7 +238,7 @@ TEST(Observability, NoSentinelReachesAHookOrCounter) {
   // The one string the report points to is the listener's configured name.
   EXPECT_EQ(d.listeners[0], "front");
   EXPECT_EQ(static_cast<const void *>(d.reports[0].listener),
-      static_cast<const void *>(d.info.listener_name));
+      static_cast<const void *>(d.observer.info.listener_name));
 }
 
 int main(int argc, char ** argv) {

@@ -502,11 +502,14 @@ static void begin_protocol(GNIO_Link * link) {
   d.info = &link->info;
   d.handshakes = &link->loop->counter;
   d.handshake_ms = link->handshake_ms;
-  d.counters = &s->counts.conns;
-  d.hook = s->config.end_hook;
-  d.dialed = false;
-  d.since_ms = link->accepted_ms;
+  GNIO_ConnObserver o;
+  memset(&o, 0, sizeof o);
+  o.counters = &s->counts.conns;
+  o.hook = s->config.end_hook;
+  o.since_ms = link->accepted_ms;
+  o.info = link->info;
   gnio_conn_set_driver(link->conn, &d);
+  gnio_conn_set_observer(link->conn, &o);
 
   GNIO_ConnHandler h;
   memset(&h, 0, sizeof h);

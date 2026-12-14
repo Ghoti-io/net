@@ -34,10 +34,12 @@
 #include <ghoti.io/net/clock.h>
 #include <ghoti.io/net/conn.h>
 #include <ghoti.io/net/core.h>
+#include <ghoti.io/net/dial.h>
 #include <ghoti.io/net/inherit.h>
 #include <ghoti.io/net/libver.h>
 #include <ghoti.io/net/observe.h>
 #include <ghoti.io/net/proxy.h>
+#include <ghoti.io/net/resolve.h>
 #include <ghoti.io/net/script.h>
 #include <ghoti.io/net/server.h>
 #include <ghoti.io/net/tls.h>

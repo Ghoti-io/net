@@ -1,0 +1,124 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io Net.
+ *
+ * Ghoti.io Net is free software: you can redistribute it and/or modify it under
+ * the terms of the GNU Lesser General Public License version 3 as published by
+ * the Free Software Foundation.
+ *
+ * Ghoti.io Net is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+ * FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License for more
+ * details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file resolve.h
+ *
+ * The resolver a dialer asks (dial.h): an interface of one asynchronous,
+ * cancelable lookup of a name, answered family by family as each answer
+ * arrives (RFC 8305, section 3), with a slot for SVCB and HTTPS records.
+ * gnio_resolver_system() is the operating system's resolver behind it.
+ */
+
+#ifndef GHOTI_IO_GNIO_RESOLVE_H
+#define GHOTI_IO_GNIO_RESOLVE_H
+
+#include <ghoti.io/net/macros.h>
+
+#include <ghoti.io/cutil/loop.h>
+#include <ghoti.io/cutil/socket.h>
+#include <ghoti.io/net/core.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** @brief One lookup a dialer has started; the dialer's, opaque. */
+typedef struct GNIO_Lookup GNIO_Lookup;
+
+/** @brief How one family's answer went. */
+typedef enum GNIO_ResolveStatus {
+  GNIO_RESOLVE_OK = 0,    ///< Answered; the addresses may be none.
+  GNIO_RESOLVE_NOT_FOUND, ///< The name has no address of this family.
+  GNIO_RESOLVE_TRY_AGAIN, ///< A temporary failure.
+  GNIO_RESOLVE_FAILED,    ///< The resolver failed.
+  GNIO_RESOLVE_OOM,       ///< The resolver had no memory.
+} GNIO_ResolveStatus;
+
+/** @brief One family's answer, or part of it. */
+typedef struct GNIO_ResolveAnswer {
+  GCU_Socket_Family family;  ///< ::GCU_SOCKET_IPV6 or ::GCU_SOCKET_IPV4.
+  GNIO_ResolveStatus status; ///< How it went.
+  int os_error;              ///< The system's error for a failure, or 0.
+  /** The addresses, in the resolver's order of preference, with the port
+   *  to connect to. Read during the call only. */
+  const GCU_Socket_Address * addresses;
+  size_t count;              ///< How many.
+  /** No further answer comes for this lookup, of either family. */
+  bool final;
+  /** An SVCB or HTTPS record set (RFC 9460), or NULL. The system resolver
+   *  gives none; a dialer does not read it yet. */
+  const uint8_t * svcb;
+  size_t svcb_len;           ///< Its length.
+} GNIO_ResolveAnswer;
+
+/**
+ * @brief A resolver.
+ *
+ * `start` begins one lookup of `name` (not terminated; `name_len` bytes
+ * of printable ASCII, no trailing dot) on behalf of `lookup`, on the
+ * thread of `loop` (NULL for a dialer without one). It returns ::GNIO_OK,
+ * and then delivers answers through gnio_lookup_deliver() on that thread
+ * until one marked `final`, or until `cancel`; on any other result it
+ * delivers nothing. It may deliver from within `start` itself.
+ *
+ * `cancel` is final and never waits: once it returns, the resolver does
+ * not touch the lookup again. It is not called for a lookup whose final
+ * answer was delivered.
+ *
+ * `destroy` releases the resolver, never waiting for a lookup in the
+ * system.
+ */
+typedef struct GNIO_Resolver {
+  void * ctx; ///< Passed to each function.
+  /** Begin a lookup. */
+  GNIO_Result (*start)(void * ctx, GNIO_Lookup * lookup, GCU_Loop * loop,
+      const char * name, size_t name_len, uint16_t port);
+  /** Withdraw one. */
+  void (*cancel)(void * ctx, GNIO_Lookup * lookup);
+  /** Release the resolver. */
+  void (*destroy)(void * ctx);
+} GNIO_Resolver;
+
+/**
+ * @brief Deliver an answer to a lookup, on the lookup's thread.
+ *
+ * @param lookup The lookup, as `start` was given it.
+ * @param answer The answer; read during the call only. A NULL `lookup` or
+ *        `answer`, a family that is neither, or a delivery after the final
+ *        one does nothing.
+ */
+GNIO_API void gnio_lookup_deliver(GNIO_Lookup * lookup,
+    const GNIO_ResolveAnswer * answer);
+
+/** @brief Keep a pointer of the resolver's with a lookup. */
+GNIO_API void gnio_lookup_set_data(GNIO_Lookup * lookup, void * data);
+
+/** @brief The pointer gnio_lookup_set_data() kept, or NULL. */
+GNIO_API void * gnio_lookup_data(const GNIO_Lookup * lookup);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // GHOTI_IO_GNIO_RESOLVE_H

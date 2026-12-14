@@ -69,6 +69,10 @@
 #include <ghoti.io/net/clock.h>
 #include <ghoti.io/net/conn.h>
 #include <ghoti.io/net/core.h>
+#include <ghoti.io/net/dial.h>
+#include <ghoti.io/net/resolve.h>
+#include <ghoti.io/cutil/socket.h>
+#include <stdbool.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -438,6 +442,195 @@ GNIO_API GNIO_ScriptFetcherCounts gnio_script_fetcher_counts(
     const GNIO_ScriptFetcher * fetcher);
 
 /** @} */
+
+/* ---- Dialing ---------------------------------------------------------------- */
+
+/** @brief One connection attempt a dialer has started; the dialer's, opaque. */
+typedef struct GNIO_Attempt GNIO_Attempt;
+
+/**
+ * @brief How a dialer connects. Given in GNIO_DialerConfig; NULL there is the
+ *        operating system's sockets.
+ *
+ * `start` begins a connection to `address` for `attempt`, and is followed by
+ * exactly one gnio_attempt_complete(), from within `start` or later, on the
+ * dial's thread. `cancel` asks for an attempt not yet completed to stop; its
+ * completion still comes, carrying a success if the connection had already
+ * been made.
+ */
+struct GNIO_Connector {
+  void * ctx; ///< Passed to each function.
+  /** Begin a connection. */
+  void (*start)(void * ctx, GNIO_Attempt * attempt, GCU_Loop * loop,
+      const GCU_Socket_Address * address);
+  /** Ask one to stop. */
+  void (*cancel)(void * ctx, GNIO_Attempt * attempt);
+  /**
+   * The source address that would be used for each destination, as
+   * gcu_socket_source_addresses() answers, for the ordering of RFC 6724.
+   * False when it cannot tell. NULL means it cannot.
+   */
+  bool (*sources)(void * ctx, const GCU_Socket_Address * destinations,
+      size_t count, GCU_Socket_Source * out);
+};
+
+/**
+ * @brief Report how an attempt ended. The attempt is the dialer's again: do
+ *        not use it after this.
+ *
+ * @param attempt The attempt; NULL, or one already completed, does nothing.
+ * @param result ::GNIO_OK with a connected transport, which is the dialer's
+ *        from here; else ::GNIO_ERR_IO or ::GNIO_ERR_OOM.
+ * @param os_error The system's error for a failure, or 0.
+ * @param transport The transport, with ::GNIO_OK; else ignored.
+ */
+GNIO_API void gnio_attempt_complete(GNIO_Attempt * attempt,
+    GNIO_Result result, int os_error, GNIO_Transport transport);
+
+/** @brief Say which local address an attempt connected from, before it
+ *         completes: the end report's `local`. */
+GNIO_API void gnio_attempt_set_local(GNIO_Attempt * attempt,
+    const GCU_Socket_Address * local);
+
+/** @brief Keep a pointer of the connector's with an attempt. */
+GNIO_API void gnio_attempt_set_data(GNIO_Attempt * attempt, void * data);
+
+/** @brief The pointer gnio_attempt_set_data() kept, or NULL. */
+GNIO_API void * gnio_attempt_data(const GNIO_Attempt * attempt);
+
+/** @brief An answer time meaning "from within the resolver's start". */
+#define GNIO_SCRIPT_IN_START UINT64_MAX
+
+/** @brief A resolver that answers as told, at virtual times. */
+typedef struct GNIO_ScriptResolver GNIO_ScriptResolver;
+
+/** @brief Make one, on a virtual clock. */
+GNIO_API GNIO_Result gnio_script_resolver_create(
+    const GNIO_Allocator * allocator, const GNIO_Clock * clock,
+    GNIO_ScriptResolver ** out_resolver);
+
+/** @brief Free one. */
+GNIO_API void gnio_script_resolver_destroy(GNIO_ScriptResolver * resolver);
+
+/** @brief The resolver to give a dialer; valid while the script is. */
+GNIO_API const GNIO_Resolver * gnio_script_resolver_resolver(
+    GNIO_ScriptResolver * resolver);
+
+/**
+ * @brief Add an answer every lookup gets, `after_ms` after it starts (or
+ *        ::GNIO_SCRIPT_IN_START). Answers due together go in the order added.
+ *        The addresses are copied; `svcb` is borrowed.
+ */
+GNIO_API GNIO_Result gnio_script_resolver_answer(
+    GNIO_ScriptResolver * resolver, uint64_t after_ms,
+    const GNIO_ResolveAnswer * answer);
+
+/** @brief Make every later `start` return `result`; ::GNIO_OK undoes it. */
+GNIO_API void gnio_script_resolver_fail_start(GNIO_ScriptResolver * resolver,
+    GNIO_Result result);
+
+/** @brief When the next answer is due; ::GNIO_NEVER for none. */
+GNIO_API uint64_t gnio_script_resolver_next_wakeup(
+    const GNIO_ScriptResolver * resolver);
+
+/** @brief Deliver every answer due now. */
+GNIO_API void gnio_script_resolver_run(GNIO_ScriptResolver * resolver);
+
+/** @brief What the dialer did with the resolver. */
+typedef struct GNIO_ScriptResolverCounts {
+  size_t starts;    ///< Lookups started.
+  size_t cancels;   ///< Lookups canceled.
+  size_t destroys;  ///< Calls of `destroy`.
+  /** The name of the last lookup, terminated; empty before one. */
+  char last_name[254];
+  uint16_t last_port; ///< Its port.
+} GNIO_ScriptResolverCounts;
+
+/** @brief The counts so far. */
+GNIO_API GNIO_ScriptResolverCounts gnio_script_resolver_counts(
+    const GNIO_ScriptResolver * resolver);
+
+/** @brief A connector whose attempts complete as told, at virtual times. */
+typedef struct GNIO_ScriptConnector GNIO_ScriptConnector;
+
+/** @brief What one attempt is to do. Each plan is used by one attempt. */
+typedef struct GNIO_ScriptAttemptPlan {
+  /** The address the attempt is to be to; a zero `family` takes any. */
+  GCU_Socket_Address address;
+  /** From the start to the completion: 0 completes from within the start;
+   *  ::GNIO_NEVER never completes unless canceled. */
+  uint64_t after_ms;
+  GNIO_Result result;       ///< How it completes.
+  int os_error;             ///< With a failure.
+  GNIO_Transport transport; ///< With ::GNIO_OK.
+  /** From a cancel to the completion that answers it. */
+  uint64_t cancel_ms;
+} GNIO_ScriptAttemptPlan;
+
+/** @brief What one attempt did. */
+typedef struct GNIO_ScriptAttempt {
+  GCU_Socket_Address address; ///< To where.
+  uint64_t started_ms;        ///< When it started.
+  uint64_t canceled_ms;       ///< When it was canceled; ::GNIO_NEVER if not.
+  uint64_t completed_ms;      ///< When it completed; ::GNIO_NEVER if not.
+} GNIO_ScriptAttempt;
+
+/** @brief Make one, on a virtual clock. */
+GNIO_API GNIO_Result gnio_script_connector_create(
+    const GNIO_Allocator * allocator, const GNIO_Clock * clock,
+    GNIO_ScriptConnector ** out_connector);
+
+/** @brief Free one. A transport planned and never handed over is closed. */
+GNIO_API void gnio_script_connector_destroy(GNIO_ScriptConnector * connector);
+
+/** @brief The connector to give a dialer; valid while the script is. */
+GNIO_API const GNIO_Connector * gnio_script_connector_connector(
+    GNIO_ScriptConnector * connector);
+
+/** @brief Add a plan. An attempt with no plan never completes unless
+ *         canceled. */
+GNIO_API GNIO_Result gnio_script_connector_plan(
+    GNIO_ScriptConnector * connector, const GNIO_ScriptAttemptPlan * plan);
+
+/** @brief Answer the source query for `destination`. With none added, the
+ *         connector cannot tell; with some, a destination not listed has no
+ *         source. */
+GNIO_API GNIO_Result gnio_script_connector_source(
+    GNIO_ScriptConnector * connector, const GCU_Socket_Address * destination,
+    const GCU_Socket_Source * source);
+
+/** @brief The attempts started so far. */
+GNIO_API size_t gnio_script_connector_attempts(
+    const GNIO_ScriptConnector * connector);
+
+/** @brief What attempt `index` did; zeros past the last. */
+GNIO_API GNIO_ScriptAttempt gnio_script_connector_attempt(
+    const GNIO_ScriptConnector * connector, size_t index);
+
+/** @brief When the next completion is due; ::GNIO_NEVER for none. */
+GNIO_API uint64_t gnio_script_connector_next_wakeup(
+    const GNIO_ScriptConnector * connector);
+
+/** @brief Deliver every completion due now. */
+GNIO_API void gnio_script_connector_run(GNIO_ScriptConnector * connector);
+
+/**
+ * @brief Run dials with no loop against their scripts, moving the clock from
+ *        one due thing to the next until `until_ms`: at each time, the
+ *        resolver's answers, then the connector's completions, then the
+ *        dialer's timers.
+ *
+ * @param clock The virtual clock the three share.
+ * @param dialer The dialer.
+ * @param resolver The scripted resolver, or NULL.
+ * @param connector The scripted connector, or NULL.
+ * @param until_ms The time to stop at; the clock is left there.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID; ::GNIO_ERR_INTERNAL when time does
+ *         not move forward.
+ */
+GNIO_API GNIO_Result gnio_script_dial_run(GNIO_VirtualClock * clock,
+    GNIO_Dialer * dialer, GNIO_ScriptResolver * resolver,
+    GNIO_ScriptConnector * connector, uint64_t until_ms);
 
 #ifdef __cplusplus
 }
