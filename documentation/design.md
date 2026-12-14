@@ -1524,6 +1524,36 @@ address keeps the caller's order. No more than 128 addresses of each family are
 taken for one dial: the bound is per family so that many of one never crowd out
 the other.
 
+**What each system tells.** Rules 3 (avoid deprecated addresses), 4 (prefer
+home addresses) and 7 (prefer native transport) need state only the system has,
+asked through cutil's `gcu_socket_source_addresses`:
+
+| system | rule 3 | rule 4 | rule 7 |
+| --- | --- | --- | --- |
+| Linux | told | home addresses told; care-of addresses are not designated | told: IPv6 inside IPv4 and IPv4 inside IPv6 |
+| Windows | told (IPv6; an IPv4 address is never deprecated, section 3.2) | no address is designated either | told for IPv6 reached through a tunnel; not for IPv4 |
+| macOS | told (IPv6) | no address is designated either | told for `gif` and `stf` |
+
+The Linux row is run; the Windows and macOS rows are what cutil's code for them
+is written to do, and it has not been run there.
+
+*Rule 4.* RFC 6724 section 3.5 asks only "whether one's own addresses are
+designated as home addresses or care-of addresses", and puts the designating
+"outside the scope of this document". Windows and macOS, having no Mobile IPv6
+mobile node, designate none; Linux designates home addresses and has no mark
+for a care-of address. The rule's conditions each need a care-of address, so in
+use it decides nothing on any of the three. It is applied all the same, and a
+scripted source that designates both shows it.
+
+*Rule 7 on Windows.* Windows says that an interface is a tunnel and of which
+transition mechanism, not which version a tunnel carries IPv4 inside, so an
+IPv4 destination there always reads as native. The mechanisms RFC 6724 names
+for the rule (6rd, ISATAP, configured tunnels of RFC 4213) carry IPv6 inside
+IPv4; going further is its "An implementation MAY generalize this rule".
+
+A system other than these three gives no such state, and on it the three rules
+decide nothing; the library is not run on one.
+
 **Time** (RFC 8305, sections 3, 5 and 8). The first attempt starts as soon as
 an IPv6 address is in hand; with only IPv4 addresses it waits
 `resolution_delay_ms` for the other answer, or until that answer arrives
@@ -1563,8 +1593,7 @@ the dialer.
 **Not here.** Proxies are planned (`GNIO_DialOptions.hops` is refused), as is
 connection pooling, for which `GNIO_PoolKey` names what two dials must share.
 NAT64 prefix discovery (RFC 8305, section 7) needs a resolver that can ask for
-it. RFC 6724's care-of addresses (part of rule 4) are not reported by any
-system this library reads, so only a scripted source sets them.
+it.
 
 **TLS.** `GNIO_DialOptions.tls` is a client-role endpoint, held until the
 dial's outcome. The outcome is the TCP connect; the handshake follows on the
