@@ -13,6 +13,7 @@
 
 #include "dial_fixture.h"
 #include "loop_fixture.h"
+#include "tls_fixture.h"
 
 #include <ghoti.io/cutil/resolver.h>
 
@@ -73,6 +74,45 @@ TEST(Resolver, SystemStartsAaaaBeforeA) {
   std::lock_guard<std::mutex> hold(asked.lock);
   EXPECT_EQ(asked.families,
       (std::vector<GCU_Socket_Family>{GCU_SOCKET_IPV6, GCU_SOCKET_IPV4}));
+}
+
+// A start that fails part way leaves no answer due to a lookup that was
+// never started.
+TEST(Resolver, AScriptedStartThatFailsLeavesNothingDue) {
+  tlsfx::FailAlloc memory;
+  {
+    World w;
+    gnio_script_resolver_destroy(w.sr);
+    ASSERT_EQ(gnio_script_resolver_create(&memory.a,
+                  gnio_virtual_clock_clock(w.vc), &w.sr),
+        GNIO_OK);
+    w.config.resolver = gnio_script_resolver_resolver(w.sr);
+    w.v6(10, {"2001:db8::1"});
+    w.v4(20, {"192.0.2.1"}, true);
+    ASSERT_EQ(w.create(), GNIO_OK);
+    memory.counting = true;
+    memory.fail_at = 1; // the second answer's record
+    GNIO_DialOptions options;
+    std::memset(&options, 0, sizeof options);
+    options.on_dialed = [](void *, GNIO_Dial *, GNIO_Result, GNIO_Conn *,
+                            const GNIO_DialReport *) {};
+    options.handler.on_data = [](GNIO_Conn *, void *, const uint8_t *,
+                                  size_t) {};
+    GNIO_Dial * dial = nullptr;
+    EXPECT_EQ(gnio_dial_name(w.dialer, nullptr, "half.test", 9, 80, &options,
+                  &dial),
+        GNIO_ERR_OOM);
+    EXPECT_EQ(memory.failed, 1u);
+    uint64_t due = gnio_script_resolver_next_wakeup(w.sr);
+    EXPECT_EQ(due, GNIO_NEVER);
+    if (due != GNIO_NEVER) {
+      // It names a freed lookup: leave it, so that it is never run.
+      w.sr = nullptr;
+      ASSERT_EQ(gnio_script_resolver_create(nullptr,
+                    gnio_virtual_clock_clock(w.vc), &w.sr),
+          GNIO_OK);
+    }
+  }
 }
 
 int main(int argc, char ** argv) {

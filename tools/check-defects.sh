@@ -1284,6 +1284,14 @@ plant resolver-limit-uncounted src/dial/dial.c testDial_loop \
       COUNT(dialer, refused_lookups);' \
   '    if (r == GNIO_ERR_LIMIT) {'
 
+# A scripted start that runs out of memory part way leaves answers naming the
+# lookup the dialer frees.
+plant script-answers-outlive-failed-start src/script/dial_script.c testResolver \
+  'Resolver.AScriptedStartThatFailsLeavesNothingDue' \
+  'assert: tests/unit/test_resolver.cpp: due == (18446744073709551615UL)' \
+  '      while (*mine) {' \
+  '      while (*mine && !mine) {'
+
 # ---- The fiber layer ------------------------------------------------------
 
 # A park or a read is taken on another thread.

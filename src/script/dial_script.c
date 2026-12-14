@@ -149,10 +149,17 @@ static GNIO_Result resolver_start(void * ctx, GNIO_Lookup * lookup,
   while (*tail) {
     tail = &(*tail)->next;
   }
+  Due ** mine = tail; // where this lookup's answers begin
   Due * first = NULL;
   for (size_t i = 0; i < r->answer_count; i++) {
     Due * d = salloc(r->alloc, sizeof *d);
     if (!d) {
+      // The lookup was not started: nothing may be left that names it.
+      while (*mine) {
+        Due * next = (*mine)->next;
+        sfree(r->alloc, *mine);
+        *mine = next;
+      }
       return GNIO_ERR_OOM;
     }
     d->lookup = lookup;

@@ -2143,6 +2143,7 @@ rules out:
 | `dial-tls-not-started` | a dial with TLS hands over a connection in plaintext | `DialTls.CompletesAgainstAListener` |
 | `dialer-resolver-queue-default` | the dialer's own resolver keeps cutil's queue, which holds half the lookups the limit allows | `DialLoop.TheDialersOwnResolverHoldsEveryLookupItsLimitAllows` |
 | `resolver-limit-uncounted` | a resolver's refusal at its own limit is not counted | `DialLoop.AResolversOwnLimitIsCounted` |
+| `script-answers-outlive-failed-start` | a scripted start that runs out of memory part way leaves answers naming the lookup the dialer frees | `Resolver.AScriptedStartThatFailsLeavesNothingDue` |
 | `dialed-timer-failure-untold` | a dialed connection whose timer cannot start has its link closed under it | `DialLoop.AConnectionWhoseTimerCannotStartIsEnded` |
 | `dialed-timer-failure-closes-the-link` | the same, from inside a callback of the link | `DialLoop.ATimerThatCannotStartInsideACallbackEndsTheConnection` |
 | `fiber-upgrade-not-told` | a fiber parked for room across a STARTTLS is never woken | `Fiber.ParkedForRoomAcrossAnUpgradeIsWoken` |
