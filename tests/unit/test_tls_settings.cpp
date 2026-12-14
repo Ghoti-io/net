@@ -409,7 +409,10 @@ TEST(TlsSettings, TlsOwnRefusalsAreDescribedAndRefused) {
   EXPECT_EQ(gnio_tls_settings_problem(&e.settings, GTLS_ROLE_SERVER), nullptr);
   EXPECT_NE(gnio_tls_settings_problem(&e.settings, GTLS_ROLE_CLIENT), nullptr);
   EXPECT_NE(gnio_tls_settings_problem(nullptr, GTLS_ROLE_SERVER), nullptr);
+  // A server's certificates are no client's.
   e.ec.role = GTLS_ROLE_CLIENT;
+  EXPECT_EQ(e.make(), GNIO_ERR_INVALID);
+  e.ec.role = static_cast<GTLS_Role>(99);
   EXPECT_EQ(e.make(), GNIO_ERR_UNSUPPORTED);
   e.ec.role = GTLS_ROLE_SERVER;
   ASSERT_EQ(e.make(), GNIO_OK);

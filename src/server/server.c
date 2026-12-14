@@ -739,7 +739,9 @@ static bool listener_config_valid(const GNIO_ListenerConfig * c) {
   return prefixes_valid(c->proxy_sources, c->proxy_source_count)
       && prefixes_valid(c->forwarding_proxies, c->forwarding_proxy_count)
       && c->proxy_source_count <= SIZE_MAX / sizeof(GNIO_AddressPrefix)
-      && c->forwarding_proxy_count <= SIZE_MAX / sizeof(GNIO_AddressPrefix);
+      && c->forwarding_proxy_count <= SIZE_MAX / sizeof(GNIO_AddressPrefix)
+      // A listener serves; a client's endpoint is for dialing.
+      && (!c->tls || gnio_tls_endpoint_role(c->tls) == GTLS_ROLE_SERVER);
 }
 
 static void free_listener(GNIO_Server * s, GNIO_Listener * l) {

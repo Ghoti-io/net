@@ -472,17 +472,6 @@ TEST(DialAddress, RacesInTheCallersOrder) {
   EXPECT_EQ(w.resolver().starts, 0u);
 }
 
-TEST(DialAddress, TlsWithoutHostIsRefused) {
-  World w;
-  ASSERT_EQ(w.create(), GNIO_OK);
-  GNIO_DialOptions o = w.options();
-  o.tls = reinterpret_cast<GNIO_TlsEndpoint *>(&w); // refused before it is read
-  GCU_Socket_Address a = at(A4);
-  EXPECT_EQ(gnio_dial_address(w.dialer, nullptr, &a, 1, &o, nullptr),
-      GNIO_ERR_INVALID);
-  EXPECT_EQ(gnio_dialer_outstanding(w.dialer), 0u);
-}
-
 TEST(Dial, CancelStopsEverythingAndTellsNothing) {
   World w;
   w.v6(0, {A6, B6});

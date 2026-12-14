@@ -56,6 +56,10 @@ GNIO_INTERNAL_API const GTLS_Context * gnio_tls_ctx_context(
 GNIO_INTERNAL_API const GNIO_TlsFetcher * gnio_tls_ctx_fetcher(
     const GNIO_TlsCtx * ctx);
 
+/** The role the endpoint was created for. */
+GNIO_INTERNAL_API GTLS_Role gnio_tls_endpoint_role(
+    const GNIO_TlsEndpoint * endpoint);
+
 /** A listener, or a connection it accepted, serves the endpoint: destroying
  *  it is refused until gnio_tls_endpoint_unhold(). */
 GNIO_INTERNAL_API void gnio_tls_endpoint_hold(GNIO_TlsEndpoint * endpoint);

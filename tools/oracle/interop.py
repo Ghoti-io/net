@@ -8,9 +8,10 @@
 # Ghoti.io Net is free software: you can redistribute it and/or modify it
 # under the terms of the GNU Lesser General Public License version 3 as
 # published by the Free Software Foundation.
-"""Interop: this library's TLS server against OpenSSL and GnuTLS clients.
+"""Interop: this library's TLS server against OpenSSL and GnuTLS clients, and
+its TLS dialing against their servers.
 
-    interop.py --toyline PATH [--plant NAME] [--anchors] [--list]
+    interop.py --toyline PATH --dial PATH [--plant NAME] [--anchors] [--list]
 
 The server is examples/toyline, run on this side with the credentials in
 tests/data/tls. The clients are not linked: each runs in a container (podman
@@ -79,6 +80,23 @@ it started is left. Before the cases a control runs a client that prints
 without end for FLOOD_SECONDS and requires that its output was capped, that
 it was handed to the driver unlogged, and that the container was removed.
 
+The dialing cases run examples/dial on this side against `openssl s_server`
+(`-rev`, so a line comes back reversed) and `gnutls-serv --echo` from the same
+images, over the loopback interface, with TLS from the first byte, under a
+root and a leaf for `localhost`, 127.0.0.1 and ::1 that the driver makes at
+each run with the pinned openssl. Each peer is dialed four times, each time a
+server of its own: `localhost` (name), `localhost.` (dot), 127.0.0.1 (ipv4)
+and [::1] (ipv6). Each check requires the line echoed, TLS 1.3 and the
+protocol `toy` as dial reports them, and the server name the server received:
+`localhost` for the two names, without the dot (RFC 6066 section 3), and none
+for the two literals (the same section). A client's upgrade mid-stream has no
+case: neither server speaks a protocol with STARTTLS as a server.
+
+The engine may be podman or docker ($GHOTI_CONTAINER_ENGINE). Docker has no
+`passthrough` log driver and uses `none`, which there keeps no log and loses
+no output; interop-client-output-dropped is a defect only podman can have,
+and says it was not run under docker.
+
 --plant NAME builds a scratch copy of the tree with one defect planted (see
 PLANTS), runs every case against the planted toyline with the planted copy's
 own driver (three plants are defects in the driver itself), and succeeds only
@@ -92,9 +110,11 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import queue
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -120,9 +140,13 @@ REFUSED = {"unknown-name": 112, "nist-chacha": 40, "alpn-mismatch": 120}
 BIG_LINES = 4000
 BIG_LINE = "250-" + "x" * 70
 END_WAIT = 10
+DIAL_CHECKS = ["name", "dot", "ipv4", "ipv6"]
+DIAL_HOSTS = {"name": "localhost", "dot": "localhost.", "ipv4": "127.0.0.1", "ipv6": "[::1]"}
+DIAL_CASES = [("openssl", "dial"), ("gnutls", "dial")]
+SERVER_WAIT = 20
 
-# Each plant: the file, the text, its replacement (as many pairs as needed),
-# and the checks that must fail under it, as {(client, mode, check): a regular
+# Each plant: the file, the text, its replacement (as many pairs as needed; a
+# third element names another file for that pair), and the checks that must fail under it, as {(client, mode, check): a regular
 # expression the failure must match}. Every other check must still pass.
 STARTTLS_CASES = [("openssl", "starttls"), ("gnutls", "starttls")]
 ALL_CASES = [(c, m) for c in ("openssl", "gnutls") for m in ("implicit", "starttls")]
@@ -148,7 +172,7 @@ PLANTS = {
         # (The anchors are split so that this entry's own text is not one.)
         [('    cmd = [ENGINE, "run", "--rm", "--log-' 'driver=passthrough", "--name", name]',
           '    cmd = [ENGINE, "run", "--rm", "--name", name]')],
-        {("driver", "flood", "no-log"): r"log driver 'k8s-file'"}),
+        {("driver", "flood", "no-log"): r"log driver '(k8s-file|json-file)'"}),
     # Client containers run with the none log driver, which keeps no log but
     # now and then loses the end of a client's output as it exits.
     "interop-client-output-dropped": (
@@ -188,6 +212,7 @@ PLANTS = {
         [("  cfg->alpn = s->alpn;\n  cfg->alpn_count = s->alpn_count;",
           "  cfg->alpn = NULL;\n  cfg->alpn_count = 0;")],
         {**every(ALL_CASES, ["alpn"], r"the protocol chosen was none"),
+         **every(DIAL_CASES, DIAL_CHECKS, r"the protocol chosen was none"),
          **every(ALL_CASES, ["alpn-mismatch"], r"^served, where")}),
     # Strict SNI off by default: an unknown name is served.
     "interop-sni-not-strict": (
@@ -238,6 +263,25 @@ PLANTS = {
         [("  if (c->drain_due && !(c->tls && !c->tls_ready)) {",
           "  if (c->drain_due && !c->tls) {")],
         every(ALL_CASES, ["big"], r"lines")),
+    # The dialed name's trailing dot is sent through to TLS: each place that
+    # drops or refuses it is planted.
+    "interop-dial-sni-with-dot": (
+        "src/dial/dial.c",
+        [("  if (len && name[len - 1] == '.') {\n    len--;",
+          "  if (false) {\n    len--;"),
+         ("  if (len && host[len - 1] == '.') {\n    len--;\n  }\n"
+          "  if (len < 1 || len > MAX_NAME || host[len - 1] == '.') {",
+          "  if (len < 1 || len > MAX_NAME) {"),
+         ("  if (!host || !len || len > 253 || host[len - 1] == '.') {",
+          "  if (!host || !len || len > 253) {", "src/conn/conn.c")],
+        every(DIAL_CASES, ["dot"], r"server name|not echoed")),
+    # A client's protocols never reach the TLS context: none is offered.
+    "interop-dial-alpn-dropped": (
+        "src/tls/endpoint.c",
+        [("  cfg->alpn = s->alpn;\n  cfg->alpn_count = s->alpn_count;",
+          "  cfg->alpn = role == GTLS_ROLE_CLIENT ? NULL : s->alpn;\n"
+          "  cfg->alpn_count = role == GTLS_ROLE_CLIENT ? 0 : s->alpn_count;")],
+        every(DIAL_CASES, DIAL_CHECKS, r"the protocol chosen was none")),
     # The endpoint's ticket keys never reach the context: nothing resumes.
     "interop-no-ticket-keys": (
         "src/tls/endpoint.c",
@@ -268,6 +312,42 @@ def read_images():
 VERSION_COMMAND = {"openssl": "openssl-version", "gnutls": "gnutls-version"}
 
 
+def engine_is_docker():
+    r = subprocess.run([ENGINE, "--version"], capture_output=True, text=True, timeout=120)
+    return "docker" in r.stdout.lower()
+
+
+def quiet_log_driver():
+    """The log driver that keeps no log and passes every byte to the driver."""
+    return "none" if engine_is_docker() else "passthrough"
+
+
+def image_id(image):
+    """The digest of the image's configuration, "" when it cannot be read.
+    Podman calls it the image's ID. Docker's ID may be a manifest's digest
+    instead, which the same image loaded from an archive does not keep, so
+    under docker it is read from the image as `docker save` writes it."""
+    if not engine_is_docker():
+        r = subprocess.run([ENGINE, "image", "inspect", "--format", "{{.Id}}", image],
+                           capture_output=True, text=True)
+        return r.stdout.strip().replace("sha256:", "", 1)
+    proc = subprocess.Popen([ENGINE, "save", image], stdout=subprocess.PIPE)
+    found = ""
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+            for member in archive:
+                if member.name == "manifest.json":
+                    manifest = json.load(archive.extractfile(member))
+                    found = manifest[0]["Config"].split("/")[-1].replace(".json", "")
+        proc.stdout.read()
+    except (tarfile.TarError, ValueError, LookupError, OSError):
+        found = ""
+    finally:
+        proc.stdout.close()
+        proc.wait()
+    return found
+
+
 def check_pin(name, pin):
     """None when the image is present and says the pinned version; else why not."""
     try:
@@ -282,9 +362,7 @@ def check_pin(name, pin):
             name, pin["image"], r.returncode, r.stderr.strip()[-300:])
     if said != pin["version"]:
         return "%s: drift: the image says %r, IMAGES pins %r" % (name, said, pin["version"])
-    r = subprocess.run([ENGINE, "image", "inspect", "--format", "{{.Id}}", pin["image"]],
-                       capture_output=True, text=True)
-    got = r.stdout.strip()
+    got = image_id(pin["image"])
     if got != pin["id"]:
         # The id names the exact build the recorded results came from; a
         # rebuild from the same pins gets another, which may differ in what
@@ -382,13 +460,15 @@ def podman_run(name, interactive=True):
     driver cut short, where the default driver lost none of 900 and
     passthrough none of 900."""
     cmd = [ENGINE, "run", "--rm", "--log-driver=passthrough", "--name", name]
+    if engine_is_docker():
+        cmd[3] = "--log-driver=none"
     if interactive:
         cmd.append("-i")
     return cmd
 
 
 def container_exists(name):
-    r = subprocess.run([ENGINE, "container", "exists", name], capture_output=True,
+    r = subprocess.run([ENGINE, "container", "inspect", name], capture_output=True,
                        timeout=120)
     return r.returncode == 0
 
@@ -692,7 +772,7 @@ def flood_checks(images):
     else:
         results[("driver", "flood", "capped")] = None
     results[("driver", "flood", "no-log")] = (
-        None if run["extra"] == "passthrough"
+        None if run["extra"] == quiet_log_driver()
         else "the client's output is not handed straight to the driver (log driver %r)"
         % run["extra"])
     results[("driver", "flood", "removed")] = (
@@ -725,7 +805,158 @@ def run_check(client, pin, mode, server, check):
     return judge(client, check, runs, ends)
 
 
-def run_all(toyline, images):
+PKI_SCRIPT = r"""set -e
+cd /tmp
+ec="-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes"
+openssl req -x509 $ec -keyout root.key -out root.pem -days 2 -subj "/CN=interop root" \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign 2>/dev/null
+openssl req -x509 $ec -CA root.pem -CAkey root.key -keyout leaf.key -out leaf.pem -days 2 \
+  -subj /CN=localhost -addext basicConstraints=critical,CA:FALSE \
+  -addext extendedKeyUsage=serverAuth \
+  -addext subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1 2>/dev/null
+for f in root.pem leaf.pem leaf.key; do echo "== $f"; cat $f; done
+"""
+
+
+def make_dial_pki(images, directory):
+    """A root and a leaf for this run, written into @p directory."""
+    run = run_client(podman_run(container_name())
+                     + [images["openssl"]["image"], "sh", "-c", PKI_SCRIPT], "")
+    parts = re.split(r"^== (\S+)\n", run["out"], flags=re.M)
+    if run["status"] != 0 or len(parts) != 7:
+        raise RuntimeError("cannot make the dialing certificates: %s" % run["all"][-400:])
+    for name, text in zip(parts[1::2], parts[2::2]):
+        with open(os.path.join(directory, name), "w") as f:
+            f.write(text)
+        os.chmod(os.path.join(directory, name), 0o644)
+    os.chmod(directory, 0o755)
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class PeerServer:
+    """One reference server in a container, its output read as it comes."""
+
+    def __init__(self, peer, image, pki):
+        self.peer = peer
+        self.port = free_port()
+        self.name = container_name()
+        if peer == "openssl":
+            # Line-buffered, so that what it says is read as it says it; and
+            # a port alone listens on both families (an address binds one).
+            cmd = ["stdbuf", "-oL", "-eL", "openssl", "s_server", "-accept", str(self.port),
+                   "-cert", "/pki/leaf.pem", "-key", "/pki/leaf.key", "-alpn", "toy",
+                   "-rev", "-tlsextdebug"]
+            ready, done = r"^ACCEPT", r"^CONNECTION CLOSED"
+        else:
+            cmd = ["gnutls-serv", "--echo", "-p", str(self.port),
+                   "--x509certfile", "/pki/leaf.pem", "--x509keyfile", "/pki/leaf.key",
+                   "--alpn", "toy"]
+            ready, done = r"listening on IPv6 .*done", r"Processing \d+ bytes command"
+        self.done = re.compile(done, re.M)
+        self.text = ""
+        self.lock = threading.Lock()
+        self.proc = subprocess.Popen(
+            podman_run(self.name) + ["--network", "host", "-v", "%s:/pki:ro,z" % pki, image]
+            + cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        threading.Thread(target=self._read, daemon=True).start()
+        if not self.wait_for(re.compile(ready, re.M)):
+            text = self.text
+            self.stop()
+            raise RuntimeError("%s did not start: %s" % (peer, text[-400:]))
+
+    def _read(self):
+        for line in iter(self.proc.stdout.readline, b""):
+            with self.lock:
+                if len(self.text) < OUTPUT_CAP:
+                    self.text += line.decode(errors="replace")
+
+    def wait_for(self, pattern):
+        end = time.time() + SERVER_WAIT
+        while time.time() < end:
+            with self.lock:
+                if pattern.search(self.text):
+                    return True
+            if self.proc.poll() is not None:
+                return False
+            time.sleep(0.05)
+        return False
+
+    def stop(self):
+        remove_container(self.name)
+        self.proc.kill()
+        self.proc.wait()
+
+
+def server_name_seen(peer, text):
+    """The server_name the server says the client sent, or None."""
+    if peer == "gnutls":
+        m = re.search(r"Given server name\[1\]: (.*)$", text, re.M)
+        return m.group(1).strip() if m else None
+    m = re.search(r'^TLS client extension "server name" \(id=0\), len=\d+\n((?:[0-9a-f]{4} - .*\n)+)',
+                  text, re.M)
+    if not m:
+        return None
+    data = bytearray()
+    for line in m.group(1).splitlines():
+        # "0000 - 00 0c .. 09 6c 6f 63-61 6c ..   .....local": sixteen
+        # bytes at most, each three columns, before the printable form.
+        data += bytes.fromhex(line[7:7 + 48].replace("-", " "))
+    # The list's length (2), the name's type (1) and length (2), the name.
+    return data[5:].decode(errors="replace")
+
+
+def run_dial_check(dial, pki, peer, image, check):
+    server = PeerServer(peer, image, pki)
+    try:
+        cmd = [dial, "--ca", os.path.join(pki, "root.pem"), "--alpn", "toy",
+               DIAL_HOSTS[check], str(server.port), TOKEN]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=CLIENT_TIMEOUT)
+            out, err, status = r.stdout, r.stderr, r.returncode
+        except subprocess.TimeoutExpired:
+            out, err, status = "", "", "timeout"
+        want = TOKEN[::-1] if peer == "openssl" else TOKEN
+        if want not in out or status != 0:
+            return "the line was not echoed (status %s): %s" % (status, err.strip()[-300:])
+        said = re.search(r"^dial: tls ([0-9a-f]+) alpn (\S*)$", err, re.M)
+        if not said:
+            return "dial reported no TLS: %s" % err.strip()[-300:]
+        if said.group(2) != "toy":
+            return "the protocol chosen was %s, not toy" % (said.group(2) or "none")
+        if said.group(1) != "0304":
+            return "TLS version %s, not 0304" % said.group(1)
+        if not server.wait_for(server.done):
+            return "the server did not report the connection: %s" % server.text[-300:]
+        name = server_name_seen(peer, server.text)
+        expect = "localhost" if check in ("name", "dot") else None
+        if name != expect:
+            return "the server received the server name %r, not %r" % (name, expect)
+        return None
+    finally:
+        server.stop()
+
+
+def run_dial(dial, images, results, pin_problems, drifts):
+    pki = tempfile.mkdtemp(prefix="gnio-interop-pki.")
+    try:
+        make_dial_pki(images, pki)
+        for peer, mode in DIAL_CASES:
+            for check in DIAL_CHECKS:
+                key = (peer, mode, check)
+                if drifts[peer]:
+                    results[key] = drifts[peer]
+                else:
+                    results[key] = run_dial_check(dial, pki, peer, images[peer]["image"], check)
+    finally:
+        shutil.rmtree(pki, ignore_errors=True)
+
+
+def run_all(toyline, dial, images):
     """Every case; returns ({(client, mode, check): None or why it failed},
     the pin problems: a list, empty when both images are the pinned ones)."""
     results = {}
@@ -736,9 +967,10 @@ def run_all(toyline, images):
         for mode in ("implicit", "starttls"):
             for nist in (False, True):
                 servers[(mode, nist)] = Server(toyline, mode == "starttls", nist)
+        drifts = {}
         for client in ("openssl", "gnutls"):
             pin = images[client]
-            drift = check_pin(client, pin)
+            drift = drifts[client] = check_pin(client, pin)
             if drift:
                 pin_problems.append(drift)
             for mode in ("implicit", "starttls"):
@@ -749,6 +981,7 @@ def run_all(toyline, images):
                         continue
                     server = servers[(mode, check.startswith("nist"))]
                     results[key] = run_check(client, pin, mode, server, check)
+        run_dial(dial, images, results, pin_problems, drifts)
     finally:
         # Whatever this run created and is still there is removed here, by
         # name, and reported: a check cannot pass while it leaves one.
@@ -779,46 +1012,59 @@ def report(results):
     return failed
 
 
-def apply_plant(root, name):
+def plant_texts(root, name):
+    """The planted files' new texts, {path: text}; or why a pair is stale."""
     rel, edits, _ = PLANTS[name]
-    path = os.path.join(root, rel)
-    with open(path) as f:
-        text = f.read()
-    for old, new in edits:
-        n = text.count(old)
+    texts = {}
+    for edit in edits:
+        old, new = edit[0], edit[1]
+        where = edit[2] if len(edit) > 2 else rel
+        if where not in texts:
+            with open(os.path.join(root, where)) as f:
+                texts[where] = f.read()
+        n = texts[where].count(old)
         if n != 1:
-            return "plant %s: its text occurs %d times in %s (a stale plant)" % (name, n, rel)
-        text = text.replace(old, new)
-    with open(path, "w") as f:
-        f.write(text)
+            return "plant %s: its text occurs %d times in %s (a stale plant)" % (name, n, where)
+        texts[where] = texts[where].replace(old, new)
+    return texts
+
+
+def apply_plant(root, name):
+    texts = plant_texts(root, name)
+    if isinstance(texts, str):
+        return texts
+    for rel, text in texts.items():
+        with open(os.path.join(root, rel), "w") as f:
+            f.write(text)
     return None
 
 
 def anchors():
     bad = 0
     for name in sorted(PLANTS):
-        rel, edits, _ = PLANTS[name]
-        with open(os.path.join(ROOT, rel)) as f:
-            text = f.read()
-        for old, _new in edits:
-            if text.count(old) != 1:
-                print("check-interop-anchors: %s: its text occurs %d times in %s"
-                      % (name, text.count(old), rel))
-                bad += 1
-            text = text.replace(old, _new)
+        texts = plant_texts(ROOT, name)
+        if isinstance(texts, str):
+            print("check-interop-anchors: %s" % texts)
+            bad += 1
     if bad:
         return 1
     print("check-interop-anchors: each of the %d interop plants applies exactly once" % len(PLANTS))
     return 0
 
 
-def plant_run(name, toyline, images):
+def plant_run(name, toyline, dial, images):
     if name not in PLANTS:
         print("unknown plant %r; the plants are: %s" % (name, ", ".join(sorted(PLANTS))))
         return 2
+    if name == "interop-client-output-dropped" and engine_is_docker():
+        print("interop plant %s: not run: under docker the none log driver is the one "
+              "the driver uses (a podman defect)" % name)
+        return 0
     rel_bin = os.path.relpath(os.path.abspath(toyline), ROOT)
-    if rel_bin.startswith(".."):
-        print("plant %s: --toyline must be inside the tree, to be rebuilt in the copy" % name)
+    rel_dial = os.path.relpath(os.path.abspath(dial), ROOT)
+    if rel_bin.startswith("..") or rel_dial.startswith(".."):
+        print("plant %s: --toyline and --dial must be inside the tree, to be rebuilt in "
+              "the copy" % name)
         return 2
     scratch = tempfile.mkdtemp(prefix="gnio-interop-plant.")
     try:
@@ -837,12 +1083,14 @@ def plant_run(name, toyline, images):
         if why:
             print(why)
             return 1
-        args = ["make", rel_bin, "-j2"]
+        args = ["make", rel_bin, rel_dial, "-j2"]
         if os.environ.get("PREFIX"):
             args.append("PREFIX=%s" % os.environ["PREFIX"])
         build = subprocess.run(args, cwd=scratch, capture_output=True, text=True)
         planted = os.path.join(scratch, rel_bin)
-        if build.returncode != 0 or not os.path.exists(planted):
+        planted_dial = os.path.join(scratch, rel_dial)
+        if (build.returncode != 0 or not os.path.exists(planted)
+                or not os.path.exists(planted_dial)):
             print("plant %s: the planted copy did not build:\n%s" % (name, build.stderr[-800:]))
             return 1
         print("interop plant %s:" % name)
@@ -850,7 +1098,8 @@ def plant_run(name, toyline, images):
         # planted in the driver is the one judged.
         out_json = os.path.join(scratch, "interop-results.json")
         r = subprocess.run([sys.executable, os.path.join(scratch, "tools", "oracle", "interop.py"),
-                            "--toyline", planted, "--results-json", out_json],
+                            "--toyline", planted, "--dial", planted_dial,
+                            "--results-json", out_json],
                            cwd=scratch, capture_output=True, text=True)
         print(r.stdout[-4000:], end="")
         if not os.path.exists(out_json):
@@ -892,6 +1141,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--toyline", help="the toyline program to serve with")
     p.add_argument("--plant", help="plant this defect in a scratch copy and require it be caught")
+    p.add_argument("--dial", help="the dial program to dial with")
     p.add_argument("--anchors", action="store_true", help="check that every plant applies once")
     p.add_argument("--list", action="store_true", help="list the checks and plants")
     p.add_argument("--results-json", help="also write the results here (for a plant run)")
@@ -902,17 +1152,20 @@ def main():
         for client, mode in ALL_CASES:
             for check in CHECKS:
                 print("%s/%s/%s" % (client, mode, check))
+        for client, mode in DIAL_CASES:
+            for check in DIAL_CHECKS:
+                print("%s/%s/%s" % (client, mode, check))
         for name in sorted(PLANTS):
             print("plant %s" % name)
         return 0
-    if not a.toyline:
-        p.error("--toyline is required")
+    if not a.toyline or not a.dial:
+        p.error("--toyline and --dial are required")
     images = read_images()
     if a.plant:
-        return plant_run(a.plant, a.toyline, images)
+        return plant_run(a.plant, a.toyline, a.dial, images)
     start = time.time()
     try:
-        results, pin_problems = run_all(a.toyline, images)
+        results, pin_problems = run_all(a.toyline, os.path.abspath(a.dial), images)
     except ContainerLeft as e:
         print("check-interop: STOPPED: %s; it was not removed" % e)
         return 1

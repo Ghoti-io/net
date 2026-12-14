@@ -246,6 +246,23 @@ static bool strict_of(const GNIO_TlsSettings * s) {
   }
 }
 
+/* What a role refuses beyond net_problem(): a client serves no name and
+ * holds no ticket keys of its own. */
+static const char * role_problem(const GNIO_TlsSettings * s, GTLS_Role role) {
+  if (role != GTLS_ROLE_SERVER && role != GTLS_ROLE_CLIENT) {
+    return "the role is neither a server's nor a client's";
+  }
+  if (role == GTLS_ROLE_CLIENT) {
+    if (s->strict_server_name != GNIO_SNI_STRICT_AUTO) {
+      return "strict_server_name is a server's setting";
+    }
+    if (s->config->ticket_key_count || s->config->ticket_keys) {
+      return "ticket keys are a server's";
+    }
+  }
+  return NULL;
+}
+
 /* The configuration tls is given: the caller's, with the choices that are
  * the listener's and the objects that are the endpoint's put in. */
 static void build_config(GTLS_ContextConfig * cfg, const GNIO_TlsSettings * s,
@@ -268,21 +285,23 @@ static void build_config(GTLS_ContextConfig * cfg, const GNIO_TlsSettings * s,
   }
   cfg->alpn = s->alpn;
   cfg->alpn_count = s->alpn_count;
-  cfg->strict_server_name = strict_of(s) ? 1 : 0;
-  cfg->require_server_name = s->serve_absent_name ? 0 : 1;
+  bool server = role == GTLS_ROLE_SERVER;
+  cfg->strict_server_name = server && strict_of(s) ? 1 : 0;
+  cfg->require_server_name = server && !s->serve_absent_name ? 1 : 0;
   cfg->trust = s->trust ? s->trust->object : NULL;
   cfg->revocation_responders = s->responders ? s->responders->object : NULL;
   if (!s->responders) {
     cfg->revocation_responder_count = 0;
   }
   cfg->status_store = status_store;
-  // The revocation store is evidence for checking a client's chain. `tls`
-  // refuses any revocation setting on a server that checks none, as
-  // protection it would not be giving, so the store goes only into contexts
-  // that ask for a client's certificate.
-  bool checks_client = role == GTLS_ROLE_SERVER
-      && (cfg->client_auth != GTLS_CLIENT_AUTH_NONE || cfg->post_handshake_auth);
-  cfg->revocation_store = checks_client ? revocation_store : NULL;
+  // The revocation store is evidence for checking the peer's chain: a
+  // client always checks a server's. `tls` refuses any revocation setting on
+  // a server that checks none, as protection it would not be giving, so the
+  // store goes only into server contexts that ask for a client's
+  // certificate.
+  bool checks_peer = !server
+      || cfg->client_auth != GTLS_CLIENT_AUTH_NONE || cfg->post_handshake_auth;
+  cfg->revocation_store = checks_peer ? revocation_store : NULL;
   cfg->ticket_keys = key_count ? keys : NULL;
   cfg->ticket_key_count = key_count;
 }
@@ -302,10 +321,10 @@ static GNIO_Result from_tls(GTLS_Result r) {
 
 const char * gnio_tls_settings_problem(const GNIO_TlsSettings * s,
     GTLS_Role role) {
-  if (role != GTLS_ROLE_SERVER) {
-    return "only the server role is built";
-  }
   const char * p = net_problem(s);
+  if (!p) {
+    p = role_problem(s, role);
+  }
   if (p) {
     return p;
   }
@@ -466,11 +485,12 @@ GNIO_Result gnio_tls_endpoint_create(const GNIO_TlsEndpointConfig * config,
   if (!config || !out || !config->settings) {
     return GNIO_ERR_INVALID;
   }
-  if (config->role != GTLS_ROLE_SERVER) {
+  if (config->role != GTLS_ROLE_SERVER && config->role != GTLS_ROLE_CLIENT) {
     return GNIO_ERR_UNSUPPORTED;
   }
   const GNIO_TlsSettings * s = config->settings;
-  if (net_problem(s)) {
+  if (net_problem(s) || role_problem(s, config->role)
+      || (config->role == GTLS_ROLE_CLIENT && config->status_store)) {
     return GNIO_ERR_INVALID;
   }
   if (s->config->ticket_key_count > GTLS_TICKET_KEYS_MAX) {
@@ -513,7 +533,7 @@ GNIO_Result gnio_tls_endpoint_swap(GNIO_TlsEndpoint * ep,
   if (!ep || !s) {
     return GNIO_ERR_INVALID;
   }
-  if (net_problem(s)) {
+  if (net_problem(s) || role_problem(s, ep->role)) {
     return GNIO_ERR_INVALID;
   }
   if (s->config->ticket_key_count > GTLS_TICKET_KEYS_MAX) {
@@ -698,6 +718,10 @@ const GTLS_Context * gnio_tls_ctx_context(const GNIO_TlsCtx * t) {
 
 const GNIO_TlsFetcher * gnio_tls_ctx_fetcher(const GNIO_TlsCtx * t) {
   return t->has_fetcher ? &t->fetcher : NULL;
+}
+
+GTLS_Role gnio_tls_endpoint_role(const GNIO_TlsEndpoint * ep) {
+  return ep->role; // set at creation, never changed
 }
 
 void gnio_tls_endpoint_hold(GNIO_TlsEndpoint * ep) {

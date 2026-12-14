@@ -1718,6 +1718,21 @@ void gnio_conn_release(GNIO_Conn * c) {
 
 /* ---- TLS ------------------------------------------------------------------ */
 
+/* A server name `tls` takes: 1 to 253 bytes of visible ASCII, no trailing
+ * dot. */
+static bool host_ok(const char * host, size_t len) {
+  if (!host || !len || len > 253 || host[len - 1] == '.') {
+    return false;
+  }
+  for (size_t i = 0; i < len; i++) {
+    unsigned char b = (unsigned char)host[i];
+    if (b <= 0x20 || b >= 0x7f) {
+      return false;
+    }
+  }
+  return true;
+}
+
 GNIO_Result gnio_conn_start_tls(GNIO_Conn * c, GNIO_TlsEndpoint * endpoint,
     const GNIO_TlsStart * start) {
   GNIO_TlsStart none;
@@ -1725,8 +1740,13 @@ GNIO_Result gnio_conn_start_tls(GNIO_Conn * c, GNIO_TlsEndpoint * endpoint,
     memset(&none, 0, sizeof none);
     start = &none;
   }
-  if (!c || !endpoint || c->ended || c->tls_on || start->host
-      || start->host_len) {
+  if (!c || !endpoint || c->ended || c->tls_on) {
+    return GNIO_ERR_INVALID;
+  }
+  // A client names whom it dials; a server takes no name.
+  bool client = gnio_tls_endpoint_role(endpoint) == GTLS_ROLE_CLIENT;
+  if (client ? !host_ok(start->host, start->host_len)
+             : start->host != NULL || start->host_len != 0) {
     return GNIO_ERR_INVALID;
   }
   bool implicit = !c->started;
@@ -1748,7 +1768,7 @@ GNIO_Result gnio_conn_start_tls(GNIO_Conn * c, GNIO_TlsEndpoint * endpoint,
   const GNIO_ConnDriver * d = c->driven ? &c->driver : NULL;
   if (start->counter) {
     c->counter = *start->counter;
-  } else if (d && d->handshakes) {
+  } else if (d && d->handshakes && !client) {
     c->counter = *d->handshakes;
   } else {
     memset(&c->counter, 0, sizeof c->counter);
@@ -1804,7 +1824,10 @@ GNIO_Result gnio_conn_start_tls(GNIO_Conn * c, GNIO_TlsEndpoint * endpoint,
       c->pbuf = conn_alloc(c, c->hold_cap);
       GTLS_Result r = GTLS_ERR_OOM;
       if (c->hold && c->pbuf) {
-        r = gtls_conn_new_server(gnio_tls_ctx_context(c->tls_ctx), &c->tls);
+        const GTLS_Context * context = gnio_tls_ctx_context(c->tls_ctx);
+        r = client ? gtls_conn_new(context, start->host, start->host_len,
+                         &c->tls)
+                   : gtls_conn_new_server(context, &c->tls);
         if (r == GTLS_OK) {
           r = gtls_conn_start(c->tls);
         }

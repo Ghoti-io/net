@@ -107,8 +107,10 @@ typedef struct GNIO_DialReport {
  *
  * On ::GNIO_OK `conn` is a started connection, the caller's to close or
  * destroy; it was made at the TCP connect, so its `on_open` has run, unless
- * it is to run after a TLS handshake. A connection the protocol destroyed in
- * `on_open` is ended, and freed when this returns. On any other result
+ * it is to run after a TLS handshake. A handshake that cannot begin, for want
+ * of memory, ends the connection before this is told. A connection the
+ * protocol destroyed in `on_open` or `on_end` is ended, and freed when this
+ * returns. On any other result
  * `conn` is NULL: ::GNIO_ERR_IO (`report->failure` says why) or
  * ::GNIO_ERR_OOM.
  *
@@ -122,7 +124,11 @@ typedef void (*GNIO_DialedFn)(void * user, GNIO_Dial * dial,
 typedef struct GNIO_DialOptions {
   GNIO_ConnHandler handler; ///< The connection's protocol.
   void * ctx;               ///< Passed to the handler's callbacks.
-  /** TLS from the first byte with this client-role endpoint, or NULL. */
+  /** TLS from the first byte with this client-role endpoint, or NULL. The
+   *  outcome comes at the connect; the handshake follows under
+   *  `handshake_ms`, `on_open` after it, and a failed handshake is the
+   *  connection's end. A server-role endpoint is ::GNIO_ERR_INVALID. The
+   *  dial holds the endpoint until its outcome. */
   GNIO_TlsEndpoint * tls;
   /**
    * The name to verify the server against and, for a host name, to send as

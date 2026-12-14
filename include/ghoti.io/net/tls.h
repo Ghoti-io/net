@@ -246,7 +246,7 @@ GNIO_API void gnio_tls_settings_default(GNIO_TlsSettings * settings);
  * cutil's default allocator and freeing it.
  *
  * @param settings The settings.
- * @param role `GTLS_ROLE_SERVER`; any other role is described as refused.
+ * @param role `GTLS_ROLE_SERVER` or `GTLS_ROLE_CLIENT`.
  * @return A static description, never containing configuration data; NULL
  *         when the settings are accepted.
  */
@@ -281,8 +281,11 @@ typedef struct GNIO_TlsEndpoint GNIO_TlsEndpoint;
 
 /** @brief What an endpoint is made from. */
 typedef struct GNIO_TlsEndpointConfig {
-  /** `GTLS_ROLE_SERVER`. The client role arrives with dialing; it is
-   *  ::GNIO_ERR_UNSUPPORTED here. */
+  /** `GTLS_ROLE_SERVER`, for listeners and server-side upgrades, or
+   *  `GTLS_ROLE_CLIENT`, for dialing and client-side upgrades. A client's
+   *  settings leave `strict_server_name` AUTO and name no ticket keys,
+   *  `status_store` is NULL, `serve_absent_name` is not read, and `alpn` is
+   *  the list offered. */
   GTLS_Role role;
   /** The first settings. Required. */
   const GNIO_TlsSettings * settings;
@@ -312,7 +315,8 @@ typedef struct GNIO_TlsEndpointConfig {
  *
  * @param config The configuration.
  * @param out_endpoint Receives the endpoint.
- * @return ::GNIO_OK; ::GNIO_ERR_UNSUPPORTED for a role other than server;
+ * @return ::GNIO_OK; ::GNIO_ERR_UNSUPPORTED for a role other than server
+ *         or client;
  *         ::GNIO_ERR_INVALID for settings gnio_tls_settings_problem()
  *         describes, or a NULL argument; ::GNIO_ERR_LIMIT for more than
  *         `GTLS_TICKET_KEYS_MAX` keys; ::GNIO_ERR_OOM.
@@ -430,9 +434,12 @@ typedef struct GNIO_TlsStart {
    *  handshake ends, which may be at the connection's end). NULL means the
    *  loop's, for a listener's connection, and none otherwise. */
   const GNIO_HandshakeCounter * counter;
-  /** Reserved for the client role: NULL and 0. */
+  /** For a client endpoint, the server's name: an A-label or an IP literal
+   *  without brackets, 1 to 253 bytes, no trailing dot. It is verified
+   *  against the certificate and, for a name, sent as `server_name`
+   *  (RFC 6066, section 3). NULL for a server endpoint. */
   const char * host;
-  /** Reserved for the client role: 0. */
+  /** The length of `host`; 0 for a server endpoint. */
   size_t host_len;
 } GNIO_TlsStart;
 

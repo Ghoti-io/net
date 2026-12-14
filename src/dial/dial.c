@@ -42,6 +42,7 @@
 #include <ghoti.io/net/script.h>
 
 #include "../server/dialed.h"
+#include "../tls/tls_internal.h"
 #include "connector_internal.h"
 #include "../conn/conn_internal.h"
 #include "../observe/counter_internal.h"
@@ -110,6 +111,8 @@ struct GNIO_Attempt {
 
 struct GNIO_Dial {
   GNIO_Dialer * dialer;
+  char tls_host[MAX_NAME + 1]; // what TLS verifies, when options.tls
+  size_t tls_host_len;
   GNIO_Dial * prev;
   GNIO_Dial * next;
   GCU_Loop * loop;
@@ -789,7 +792,18 @@ static void succeed(GNIO_Dial * d, GNIO_Attempt * a) {
   }
   // Held until on_dialed returns: on_open may destroy it.
   gnio_conn_hold(conn);
-  (void)gnio_conn_start(conn);
+  if (d->options.tls) {
+    // The handshake follows, and its failure is the connection's end, as
+    // is one that cannot begin for want of memory.
+    GNIO_TlsStart start;
+    memset(&start, 0, sizeof start);
+    start.host = d->tls_host;
+    start.host_len = d->tls_host_len;
+    start.handshake_ms = dialer->timeouts.handshake_ms;
+    (void)gnio_conn_start_tls(conn, d->options.tls, &start);
+  } else {
+    (void)gnio_conn_start(conn);
+  }
   GCU_Socket_Address peer = a->address;
   finish(d, GNIO_OK, GNIO_DIAL_NONE, conn, &peer);
   gnio_conn_unhold(conn);
@@ -965,6 +979,9 @@ static void release(GNIO_Dial * d) {
   dfree(a, d->entries);
   dfree(a, d->untried);
   dfree(a, d->tried);
+  if (d->options.tls) {
+    gnio_tls_endpoint_unhold(d->options.tls);
+  }
   lock(dialer);
   *(d->prev ? &d->prev->next : &dialer->dials) = d->next;
   if (d->next) {
@@ -1115,6 +1132,8 @@ static GNIO_Dial * new_dial(GNIO_Dialer * dialer, GCU_Loop * loop,
   d->dialer = dialer;
   d->loop = loop;
   d->options = *options;
+  d->options.tls_host = NULL; // copied by set_tls()
+  d->options.tls_host_len = 0;
   d->lookup.dial = d;
   d->last_family = V4; // the first is chosen by the order, not by this
   d->started_ms = now_ms(dialer);
@@ -1124,6 +1143,36 @@ static GNIO_Dial * new_dial(GNIO_Dialer * dialer, GCU_Loop * loop,
   d->input = true;
   gcu_loop_op_init(&d->timer, timer_done, d);
   return d;
+}
+
+/* The name TLS verifies: `host` without one trailing dot. */
+static bool tls_name(const char * host, size_t len, char * out,
+    size_t * out_len) {
+  if (len && host[len - 1] == '.') {
+    len--;
+  }
+  if (len < 1 || len > MAX_NAME || host[len - 1] == '.') {
+    return false; // one dot is dropped, and `tls` takes none
+  }
+  for (size_t i = 0; i < len; i++) {
+    unsigned char b = (unsigned char)host[i];
+    if (b <= 0x20 || b >= 0x7f) {
+      return false;
+    }
+  }
+  memcpy(out, host, len);
+  out[len] = 0;
+  *out_len = len;
+  return true;
+}
+
+/* Keep what TLS will need: the endpoint held, the name copied. */
+static void set_tls(GNIO_Dial * d, const char * host, size_t host_len) {
+  if (d->options.tls) {
+    memcpy(d->tls_host, host, host_len + 1);
+    d->tls_host_len = host_len;
+    gnio_tls_endpoint_hold(d->options.tls);
+  }
 }
 
 static void link_dial(GNIO_Dialer * dialer, GNIO_Dial * d) {
@@ -1149,7 +1198,8 @@ static void free_new_dial(GNIO_Dial * d) {
 /* A new dial over addresses already known. */
 static GNIO_Result dial_known(GNIO_Dialer * dialer, GCU_Loop * loop,
     const GCU_Socket_Address * addresses, size_t count,
-    const GNIO_DialOptions * options, GNIO_Dial ** out_dial) {
+    const GNIO_DialOptions * options, const char * host, size_t host_len,
+    GNIO_Dial ** out_dial) {
   GNIO_Dial * d = new_dial(dialer, loop, options);
   if (!d) {
     return GNIO_ERR_OOM;
@@ -1160,6 +1210,7 @@ static GNIO_Result dial_known(GNIO_Dialer * dialer, GCU_Loop * loop,
     free_new_dial(d);
     return GNIO_ERR_OOM;
   }
+  set_tls(d, host, host_len);
   link_dial(dialer, d);
   if (out_dial) {
     *out_dial = d;
@@ -1189,15 +1240,23 @@ GNIO_Result gnio_dial_name(GNIO_Dialer * dialer, GCU_Loop * loop,
   if (r != GNIO_OK) {
     return r;
   }
-  if (options->tls) {
-    return GNIO_ERR_UNSUPPORTED;
+  // TLS verifies the name given, or the dialed one.
+  char tls_host[MAX_NAME + 1];
+  size_t tls_host_len = 0;
+  if (options->tls
+      && (gnio_tls_endpoint_role(options->tls) != GTLS_ROLE_CLIENT
+          || !tls_name(options->tls_host ? options->tls_host : n.host,
+              options->tls_host ? options->tls_host_len : n.host_len,
+              tls_host, &tls_host_len))) {
+    return GNIO_ERR_INVALID;
   }
   r = check_pressure(dialer);
   if (r != GNIO_OK) {
     return r;
   }
   if (n.literal) {
-    return dial_known(dialer, loop, &n.address, 1, options, out_dial);
+    return dial_known(dialer, loop, &n.address, 1, options, tls_host, tls_host_len,
+        out_dial);
   }
   lock(dialer);
   if (gnio_counter_read(&dialer->counts.lookups_in_flight)
@@ -1234,6 +1293,7 @@ GNIO_Result gnio_dial_name(GNIO_Dialer * dialer, GCU_Loop * loop,
     return r;
   }
   COUNT(dialer, lookups);
+  set_tls(d, tls_host, tls_host_len);
   link_dial(dialer, d);
   if (out_dial) {
     *out_dial = d;
@@ -1265,17 +1325,22 @@ GNIO_Result gnio_dial_address(GNIO_Dialer * dialer, GCU_Loop * loop,
       return GNIO_ERR_INVALID;
     }
   }
-  if (options->tls) {
-    if (!options->tls_host || !options->tls_host_len) {
-      return GNIO_ERR_INVALID;
-    }
-    return GNIO_ERR_UNSUPPORTED;
+  char tls_host[MAX_NAME + 1];
+  size_t tls_host_len = 0;
+  // A dial by address has no name of its own: TLS needs one given.
+  if (options->tls
+      && (!options->tls_host
+          || gnio_tls_endpoint_role(options->tls) != GTLS_ROLE_CLIENT
+          || !tls_name(options->tls_host, options->tls_host_len, tls_host,
+              &tls_host_len))) {
+    return GNIO_ERR_INVALID;
   }
   r = check_pressure(dialer);
   if (r != GNIO_OK) {
     return r;
   }
-  return dial_known(dialer, loop, addresses, count, options, out_dial);
+  return dial_known(dialer, loop, addresses, count, options, tls_host, tls_host_len,
+        out_dial);
 }
 
 GNIO_Result gnio_dial_cancel(GNIO_Dial * d) {

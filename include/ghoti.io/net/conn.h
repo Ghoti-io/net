@@ -742,7 +742,11 @@ GNIO_API GNIO_EndReason gnio_conn_end_reason(const GNIO_Conn * conn);
  * delivered and everything the protocol wrote meanwhile has been sent.
  *
  * The connection takes a reference to @p endpoint's current context and
- * gives it back when it ends. The server role only.
+ * gives it back when it ends. The endpoint's role is the connection's: a
+ * server's takes no `host`, a client's requires one (a dial with TLS does
+ * this itself). An upgrade as a client refuses the server's plaintext past
+ * its go-ahead the same way (RFC 3207, section 4.2: what was learned before
+ * TLS is discarded). A client does not resume a session.
  *
  * May call the protocol back.
  *
@@ -753,7 +757,8 @@ GNIO_API GNIO_EndReason gnio_conn_end_reason(const GNIO_Conn * conn);
  *         the connection has ended); ::GNIO_ERR_LIMIT (past the handshake
  *         cap; the connection has ended); ::GNIO_ERR_OOM (the connection
  *         has ended); ::GNIO_ERR_INVALID (a NULL argument, an ended or
- *         half-closed connection, one already over TLS, or a `host` given);
+ *         half-closed connection, one already over TLS, or a `host` the
+ *         endpoint's role does not take);
  *         ::GNIO_ERR_CANCELLED.
  */
 GNIO_API GNIO_Result gnio_conn_start_tls(GNIO_Conn * conn,

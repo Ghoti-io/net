@@ -332,6 +332,7 @@
 #define gnio_dial_sort GHOTIIO_NET(gnio_dial_sort)
 #define gnio_conn_set_observer GHOTIIO_NET(gnio_conn_set_observer)
 #define gnio_conn_clear_driver GHOTIIO_NET(gnio_conn_clear_driver)
+#define gnio_tls_endpoint_role GHOTIIO_NET(gnio_tls_endpoint_role)
 #define gnio_link_dialed GHOTIIO_NET(gnio_link_dialed)
 #define gnio_link_attach GHOTIIO_NET(gnio_link_attach)
 #define gnio_connector_system_create GHOTIIO_NET(gnio_connector_system_create)

@@ -1,0 +1,511 @@
+/**
+ * @file
+ *
+ * TLS as a client: a dial with TLS against a listener over the loopback
+ * interface, what the dialer gives `tls` as the server's name, and a
+ * client's upgrade mid-stream over a scripted peer.
+ *
+ * Copyright 2026 by Corey Pennycuff
+ */
+
+#include <gtest/gtest.h>
+
+#include <ghoti.io/net/net.h>
+
+#include "../../src/tls/tls_internal.h"
+#include "loop_fixture.h"
+#include "tls_fixture.h"
+
+#include <cstring>
+#include <string>
+
+using loopfx::Client;
+using loopfx::Loop;
+using loopfx::address;
+
+#define NEEDS_A_LOOP()                                                        \
+  if (!GCU_LOOP_SUPPORTED) {                                                  \
+    GTEST_SKIP() << "this build has no event loop";                           \
+  }
+
+namespace {
+
+// A client-role endpoint trusting the test root.
+struct ClientEndpoint {
+  GTLS_ContextConfig cfg;
+  GNIO_TlsSettings settings;
+  GNIO_TlsEndpointConfig ec;
+  GNIO_TlsRef * trust = nullptr;
+  GNIO_TlsEndpoint * ep = nullptr;
+  const char * alpn[1] = {"toyline"};
+
+  explicit ClientEndpoint(bool create = true) {
+    gtls_context_config_default(&cfg);
+    gnio_tls_settings_default(&settings);
+    settings.config = &cfg;
+    settings.alpn = alpn;
+    settings.alpn_count = 1;
+    EXPECT_EQ(gnio_tls_ref_create(nullptr, tlsfx::pki().trust,
+                  nullptr, nullptr, &trust),
+        GNIO_OK);
+    settings.trust = trust;
+    std::memset(&ec, 0, sizeof ec);
+    ec.role = GTLS_ROLE_CLIENT;
+    ec.settings = &settings;
+    if (create) {
+      EXPECT_EQ(make(), GNIO_OK);
+    }
+  }
+  GNIO_Result make() {
+    return gnio_tls_endpoint_create(&ec, &ep);
+  }
+  ~ClientEndpoint() {
+    size_t out = 0;
+    EXPECT_EQ(gnio_tls_endpoint_destroy(ep, &out), GNIO_OK) << out;
+    gnio_tls_ref_release(trust);
+  }
+};
+
+// A TLS listener that echoes, on `loop`, recording the name it was asked
+// for.
+struct TlsServer {
+  Loop & loop;
+  tlsfx::Endpoint endpoint{true, 1};
+  GNIO_Server * server = nullptr;
+  GNIO_Loop * attached = nullptr;
+  uint16_t port = 0;
+  std::string asked;
+  GNIO_EndReason ended = GNIO_END_OPEN;
+
+  explicit TlsServer(Loop & l) : loop(l) {
+    EXPECT_EQ(gnio_server_create(nullptr, &server), GNIO_OK);
+    EXPECT_EQ(gnio_server_attach_loop(server, loop.gcu, &attached), GNIO_OK);
+    GNIO_ListenerConfig c;
+    std::memset(&c, 0, sizeof c);
+    c.ctx = this;
+    c.tls = endpoint.ep;
+    c.on_accept = [](void * ctx, const GNIO_ConnInfo *, GNIO_ConnHandler * h,
+                      void ** out) {
+      *out = ctx;
+      h->on_open = [](GNIO_Conn * conn, void * ctx) {
+        const unsigned char * name = nullptr;
+        size_t len = 0;
+        TlsServer * s = static_cast<TlsServer *>(ctx);
+        if (gnio_conn_tls_server_name(conn, &name, &len) == GTLS_OK && len) {
+          s->asked.assign(reinterpret_cast<const char *>(name), len);
+        }
+      };
+      h->on_data = [](GNIO_Conn * conn, void *, const uint8_t * data,
+                       size_t len) {
+        (void)gnio_conn_write(conn, data, len);
+      };
+      h->on_end = [](GNIO_Conn * conn, void * ctx, GNIO_EndReason r) {
+        static_cast<TlsServer *>(ctx)->ended = r;
+        gnio_conn_destroy(conn);
+      };
+      return GNIO_OK;
+    };
+    GCU_Socket_Address a = address("127.0.0.1");
+    GNIO_Listener * listener = nullptr;
+    EXPECT_EQ(gnio_server_listen(server, &a, &c, &listener), GNIO_OK);
+    GCU_Socket_Address bound;
+    EXPECT_EQ(gnio_listener_address(listener, &bound), GNIO_OK);
+    port = bound.port;
+  }
+  ~TlsServer() {
+    EXPECT_EQ(gnio_server_stop(server, 0), GNIO_OK);
+    EXPECT_TRUE(loop.until(
+        [this] { return gnio_server_outstanding(server) <= 1; }));
+    EXPECT_EQ(gnio_server_detach_loop(attached), GNIO_OK);
+    EXPECT_TRUE(loop.until([this] {
+      return gnio_server_destroy(server, nullptr) == GNIO_OK;
+    }));
+  }
+};
+
+// The certificates are of the past: the dialer's clock says when they were
+// valid, and its monotonic half is the system's.
+const GNIO_Clock * test_clock() {
+  static GNIO_Clock c = [] {
+    GNIO_Clock clock = *gnio_clock_system();
+    clock.unix_s = [](void *) -> int64_t { return 1700000000; };
+    return clock;
+  }();
+  return &c;
+}
+
+// The outcome, and whether `on_open` had come by then.
+struct TlsClient : Client {
+  bool open = false;
+  bool open_at_outcome = false;
+};
+
+GNIO_Result dial(GNIO_Dialer * d, Loop & loop, TlsClient & c,
+    GNIO_TlsEndpoint * tls, const char * name, uint16_t port,
+    const char * tls_host = nullptr) {
+  GCU_Socket_Address a = address("127.0.0.1", port);
+  GNIO_DialOptions o = c.options();
+  o.handler.on_open = [](GNIO_Conn *, void * ctx) {
+    static_cast<TlsClient *>(static_cast<Client *>(ctx))->open = true;
+  };
+  o.ctx = static_cast<Client *>(&c);
+  o.tls = tls;
+  o.tls_host = tls_host;
+  o.tls_host_len = tls_host ? std::strlen(tls_host) : 0;
+  return name ? gnio_dial_name(d, loop.gcu, name, std::strlen(name), port, &o,
+                    &c.dial)
+              : gnio_dial_address(d, loop.gcu, &a, 1, &o, &c.dial);
+}
+
+struct TlsDialer {
+  loopfx::Dialer * dialer;
+  GNIO_DialerConfig config;
+  explicit TlsDialer(Loop & loop) {
+    gnio_dialer_config_default(&config);
+    config.clock = test_clock();
+    dialer = new loopfx::Dialer(loop, &config);
+  }
+  ~TlsDialer() {
+    delete dialer;
+  }
+  GNIO_Dialer * get() {
+    return dialer->d;
+  }
+};
+
+} // namespace
+
+TEST(DialTls, CompletesAgainstAListener) {
+  NEEDS_A_LOOP();
+  Loop loop;
+  TlsServer server(loop);
+  TlsDialer dialer(loop);
+  ClientEndpoint client;
+  TlsClient c;
+  ASSERT_EQ(dial(dialer.get(), loop, c, client.ep, nullptr, server.port,
+                "toy.test"),
+      GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return c.calls; }));
+  ASSERT_EQ(c.result, GNIO_OK);
+  EXPECT_FALSE(c.open) << "the outcome comes at the connect";
+  ASSERT_TRUE(loop.until([&] { return c.open; }));
+  EXPECT_TRUE(gnio_conn_is_tls(c.conn));
+  EXPECT_EQ(gnio_conn_tls_version(c.conn), 0x0304);
+  const unsigned char * alpn = nullptr;
+  size_t len = 0;
+  ASSERT_EQ(gnio_conn_tls_alpn(c.conn, &alpn, &len), GTLS_OK);
+  EXPECT_EQ(std::string(reinterpret_cast<const char *>(alpn), len), "toyline");
+  ASSERT_EQ(c.send("over TLS"), GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return c.read.size() >= 8; }));
+  EXPECT_EQ(c.read, "over TLS");
+  EXPECT_EQ(server.asked, "toy.test"); // it answered, so it is open
+  c.destroy();
+}
+
+TEST(DialTls, ADialHoldsItsEndpoint) {
+  NEEDS_A_LOOP();
+  Loop loop;
+  TlsDialer dialer(loop);
+  ClientEndpoint client;
+  TlsClient c;
+  ASSERT_EQ(dial(dialer.get(), loop, c, client.ep, nullptr, 9, "toy.test"),
+      GNIO_OK);
+  // Until the dial's outcome, or its release once canceled.
+  GNIO_Result r = gnio_tls_endpoint_destroy(client.ep, nullptr);
+  if (r == GNIO_OK) {
+    client.ep = nullptr;
+  }
+  EXPECT_EQ(r, GNIO_ERR_REFUSED);
+  EXPECT_EQ(gnio_dial_cancel(c.dial), GNIO_OK);
+  EXPECT_TRUE(loop.until(
+      [&] { return gnio_dialer_outstanding(dialer.get()) == 0; }));
+}
+
+TEST(DialTls, TrailingDotIsDroppedForTls) {
+  NEEDS_A_LOOP();
+  Loop loop;
+  TlsServer server(loop);
+  TlsDialer dialer(loop);
+  ClientEndpoint client;
+  TlsClient c;
+  ASSERT_EQ(dial(dialer.get(), loop, c, client.ep, nullptr, server.port,
+                "toy.test."),
+      GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return c.calls; }));
+  ASSERT_EQ(c.result, GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return c.open || c.ended != GNIO_END_OPEN; }));
+  ASSERT_TRUE(c.open) << gnio_end_reason_string(c.ended);
+  ASSERT_TRUE(loop.until([&] { return !server.asked.empty(); }));
+  EXPECT_EQ(server.asked, "toy.test");
+}
+
+TEST(DialTls, TheDialedNameIsVerified) {
+  NEEDS_A_LOOP();
+  Loop loop;
+  TlsServer server(loop);
+  TlsDialer dialer(loop);
+  ClientEndpoint client;
+  // The plain identity's certificate names 127.0.0.1 and no other.
+  TlsClient c;
+  ASSERT_EQ(dial(dialer.get(), loop, c, client.ep, "127.0.0.1", server.port),
+      GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return c.calls; }));
+  ASSERT_EQ(c.result, GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return c.ended != GNIO_END_OPEN || c.open; }));
+  // The default identity is toy's, which does not name this address: an IP
+  // literal is never sent as server_name (RFC 6066, section 3).
+  EXPECT_FALSE(c.open);
+  EXPECT_EQ(c.ended, GNIO_END_TLS_FAILED);
+  EXPECT_EQ(server.asked, "");
+}
+
+// A dial by address has no name of its own to verify.
+TEST(DialAddress, TlsWithoutHostIsRefused) {
+  NEEDS_A_LOOP();
+  Loop loop;
+  TlsDialer dialer(loop);
+  ClientEndpoint client;
+  TlsClient c;
+  GNIO_Result r = dial(dialer.get(), loop, c, client.ep, nullptr, 9);
+  if (r == GNIO_OK) {
+    EXPECT_EQ(gnio_dial_cancel(c.dial), GNIO_OK);
+    EXPECT_TRUE(loop.until(
+        [&] { return gnio_dialer_outstanding(dialer.get()) == 0; }));
+  }
+  EXPECT_EQ(r, GNIO_ERR_INVALID);
+}
+
+TEST(DialTls, WhatDoesNotFitIsRefused) {
+  NEEDS_A_LOOP();
+  Loop loop;
+  TlsDialer dialer(loop);
+  ClientEndpoint client;
+  tlsfx::Endpoint server_side;
+  TlsClient c;
+  EXPECT_EQ(dial(dialer.get(), loop, c, server_side.ep, "toy.test", 443),
+      GNIO_ERR_INVALID);
+  EXPECT_EQ(dial(dialer.get(), loop, c, server_side.ep, nullptr, 443,
+                "toy.test"),
+      GNIO_ERR_INVALID);
+  // One trailing dot is dropped, and `tls` takes none.
+  for (const char * bad : {"toy test", "toy.test..", "."}) {
+    EXPECT_EQ(dial(dialer.get(), loop, c, client.ep, nullptr, 443, bad),
+        GNIO_ERR_INVALID)
+        << bad;
+  }
+}
+
+TEST(DialTls, AListenerTakesNoClientEndpoint) {
+  NEEDS_A_LOOP();
+  Loop loop;
+  ClientEndpoint client;
+  GNIO_Server * server = nullptr;
+  ASSERT_EQ(gnio_server_create(nullptr, &server), GNIO_OK);
+  GNIO_Loop * attached = nullptr;
+  ASSERT_EQ(gnio_server_attach_loop(server, loop.gcu, &attached), GNIO_OK);
+  GNIO_ListenerConfig c;
+  std::memset(&c, 0, sizeof c);
+  c.tls = client.ep;
+  c.on_accept = [](void *, const GNIO_ConnInfo *, GNIO_ConnHandler *,
+                    void **) { return GNIO_ERR_REFUSED; };
+  GCU_Socket_Address a = address("127.0.0.1");
+  EXPECT_EQ(gnio_server_listen(server, &a, &c, nullptr), GNIO_ERR_INVALID);
+  EXPECT_EQ(gnio_server_detach_loop(attached), GNIO_OK);
+  EXPECT_TRUE(loop.until(
+      [&] { return gnio_server_destroy(server, nullptr) == GNIO_OK; }));
+}
+
+TEST(DialTls, AClientEndpointTakesNoServerSettings) {
+  ClientEndpoint e(false);
+  EXPECT_EQ(gnio_tls_settings_problem(&e.settings, GTLS_ROLE_CLIENT), nullptr);
+  e.settings.strict_server_name = GNIO_SNI_STRICT_OFF;
+  EXPECT_STREQ(gnio_tls_settings_problem(&e.settings, GTLS_ROLE_CLIENT),
+      "strict_server_name is a server's setting");
+  EXPECT_EQ(e.make(), GNIO_ERR_INVALID);
+  e.settings.strict_server_name = GNIO_SNI_STRICT_AUTO;
+  GTLS_TicketKey key;
+  std::memset(&key, 1, sizeof key);
+  e.cfg.ticket_keys = &key;
+  e.cfg.ticket_key_count = 1;
+  EXPECT_STREQ(gnio_tls_settings_problem(&e.settings, GTLS_ROLE_CLIENT),
+      "ticket keys are a server's");
+  EXPECT_EQ(e.make(), GNIO_ERR_INVALID);
+  e.cfg.ticket_keys = nullptr;
+  e.cfg.ticket_key_count = 0;
+  e.ec.status_store = e.trust;
+  EXPECT_EQ(e.make(), GNIO_ERR_INVALID);
+  e.ec.status_store = nullptr;
+  EXPECT_EQ(e.make(), GNIO_OK);
+  GNIO_TlsSettings s = e.settings;
+  s.strict_server_name = GNIO_SNI_STRICT_ON;
+  EXPECT_EQ(gnio_tls_endpoint_swap(e.ep, &s), GNIO_ERR_INVALID);
+}
+
+/* ---- A client's upgrade mid-stream --------------------------------------- */
+
+namespace {
+
+// A connection over a scripted peer, upgraded as a client on "go".
+struct Upgrade {
+  GNIO_VirtualClock * vc = nullptr;
+  GNIO_Script * script = nullptr;
+  GNIO_Conn * conn = nullptr;
+  GNIO_TlsEndpoint * tls = nullptr;
+  GNIO_Result upgraded = GNIO_RESULT_COUNT;
+  GNIO_EndReason ended = GNIO_END_OPEN;
+
+  explicit Upgrade(GNIO_TlsEndpoint * endpoint) : tls(endpoint) {
+    EXPECT_EQ(gnio_virtual_clock_create(nullptr, 1000, 1700000000, &vc),
+        GNIO_OK);
+    EXPECT_EQ(gnio_script_create(nullptr, vc, GNIO_SCRIPT_UNLIMITED, &script), GNIO_OK);
+  }
+  void start() {
+    GNIO_ConnHandler h;
+    std::memset(&h, 0, sizeof h);
+    h.on_data = [](GNIO_Conn * c, void * ctx, const uint8_t * data,
+                    size_t len) {
+      Upgrade * u = static_cast<Upgrade *>(ctx);
+      const char * end = static_cast<const char *>(memchr(data, '\n', len));
+      if (!end) {
+        return;
+      }
+      GNIO_TlsStart s;
+      std::memset(&s, 0, sizeof s);
+      s.trailing = len - (size_t)(end + 1 - (const char *)data);
+      s.host = "toy.test";
+      s.host_len = 8;
+      u->upgraded = gnio_conn_start_tls(c, u->tls, &s);
+    };
+    h.on_end = [](GNIO_Conn *, void * ctx, GNIO_EndReason r) {
+      static_cast<Upgrade *>(ctx)->ended = r;
+    };
+    const GNIO_Transport * t = gnio_script_transport(script);
+    ASSERT_EQ(gnio_conn_create(nullptr, nullptr, t,
+                  gnio_virtual_clock_clock(vc), &h, this, &conn),
+        GNIO_OK);
+    ASSERT_EQ(gnio_conn_start(conn), GNIO_OK);
+  }
+  ~Upgrade() {
+    gnio_conn_destroy(conn);
+    gnio_script_destroy(script);
+    gnio_virtual_clock_destroy(vc);
+  }
+};
+
+} // namespace
+
+TEST(DialTls, ClientUpgradeRefusesInjectedServerBytes) {
+  ClientEndpoint client;
+  Upgrade u(client.ep);
+  u.start();
+  ASSERT_EQ(gnio_script_send(u.script, tlsfx::u8("go\nINJECTED"), 11),
+      GNIO_OK);
+  ASSERT_EQ(gnio_script_run(u.script, u.conn), GNIO_OK);
+  EXPECT_EQ(u.upgraded, GNIO_ERR_REFUSED);
+  EXPECT_EQ(u.ended, GNIO_END_TLS_INJECTED);
+}
+
+TEST(DialTls, ClientUpgradeSendsItsHello) {
+  ClientEndpoint client;
+  Upgrade u(client.ep);
+  u.start();
+  ASSERT_EQ(gnio_script_send(u.script, tlsfx::u8("go\n"), 3), GNIO_OK);
+  ASSERT_EQ(gnio_script_run(u.script, u.conn), GNIO_OK);
+  EXPECT_EQ(u.upgraded, GNIO_OK);
+  size_t len = 0;
+  const uint8_t * out = gnio_script_received(u.script, &len);
+  // A handshake record (RFC 8446, section 5.1) holding a ClientHello.
+  ASSERT_GT(len, 6u);
+  EXPECT_EQ(out[0], 22);
+  EXPECT_EQ(out[5], 1);
+}
+
+TEST(DialTls, TheRoleDecidesWhetherAHostIsGiven) {
+  ClientEndpoint client;
+  tlsfx::Endpoint server_side;
+  Upgrade u(client.ep);
+  u.start();
+  EXPECT_EQ(gnio_conn_start_tls(u.conn, client.ep, nullptr), GNIO_ERR_INVALID);
+  GNIO_TlsStart s;
+  std::memset(&s, 0, sizeof s);
+  for (const char * bad : {"toy.test.", "toy test", ""}) {
+    s.host = bad;
+    s.host_len = std::strlen(bad);
+    EXPECT_EQ(gnio_conn_start_tls(u.conn, client.ep, &s), GNIO_ERR_INVALID)
+        << bad;
+  }
+  s.host = "toy.test";
+  s.host_len = 8;
+  EXPECT_EQ(gnio_conn_start_tls(u.conn, server_side.ep, &s), GNIO_ERR_INVALID);
+  EXPECT_FALSE(gnio_conn_is_tls(u.conn));
+}
+
+TEST(DialTls, AClientHandshakeIsNotCountedAgainstTheLoop) {
+  NEEDS_A_LOOP();
+  Loop loop;
+  ClientEndpoint client;
+  struct Upgrader {
+    GNIO_TlsEndpoint * tls;
+    int asked = 0;
+    GNIO_Result results[2] = {GNIO_RESULT_COUNT, GNIO_RESULT_COUNT};
+  } u;
+  u.tls = client.ep;
+  GNIO_ServerConfig sc;
+  gnio_server_config_default(&sc);
+  sc.limits.max_handshakes_per_loop = 1;
+  GNIO_Server * server = nullptr;
+  ASSERT_EQ(gnio_server_create(&sc, &server), GNIO_OK);
+  GNIO_Loop * attached = nullptr;
+  ASSERT_EQ(gnio_server_attach_loop(server, loop.gcu, &attached), GNIO_OK);
+  GNIO_ListenerConfig c;
+  std::memset(&c, 0, sizeof c);
+  c.ctx = &u;
+  c.on_accept = [](void * ctx, const GNIO_ConnInfo *, GNIO_ConnHandler * h,
+                    void ** out) {
+    *out = ctx;
+    h->on_data = [](GNIO_Conn * conn, void * ctx, const uint8_t *, size_t) {
+      Upgrader * u = static_cast<Upgrader *>(ctx);
+      GNIO_TlsStart s;
+      std::memset(&s, 0, sizeof s);
+      s.host = "toy.test";
+      s.host_len = 8;
+      u->results[u->asked++ % 2] = gnio_conn_start_tls(conn, u->tls, &s);
+    };
+    h->on_end = [](GNIO_Conn * conn, void *, GNIO_EndReason) {
+      gnio_conn_destroy(conn);
+    };
+    return GNIO_OK;
+  };
+  GCU_Socket_Address a = address("127.0.0.1");
+  GNIO_Listener * listener = nullptr;
+  ASSERT_EQ(gnio_server_listen(server, &a, &c, &listener), GNIO_OK);
+  GCU_Socket_Address bound;
+  ASSERT_EQ(gnio_listener_address(listener, &bound), GNIO_OK);
+  {
+    TlsDialer dialer(loop);
+    TlsClient first, second;
+    ASSERT_EQ(dial(dialer.get(), loop, first, nullptr, nullptr, bound.port),
+        GNIO_OK);
+    ASSERT_EQ(dial(dialer.get(), loop, second, nullptr, nullptr, bound.port),
+        GNIO_OK);
+    ASSERT_TRUE(loop.until([&] { return first.calls && second.calls; }));
+    ASSERT_EQ(first.send("go\n"), GNIO_OK);
+    ASSERT_EQ(second.send("go\n"), GNIO_OK);
+    ASSERT_TRUE(loop.until([&] { return u.asked >= 2; }));
+    EXPECT_EQ(u.results[0], GNIO_OK);
+    EXPECT_EQ(u.results[1], GNIO_OK);
+    first.destroy();
+    second.destroy();
+  }
+  EXPECT_EQ(gnio_server_stop(server, 0), GNIO_OK);
+  EXPECT_TRUE(loop.until(
+      [&] { return gnio_server_outstanding(server) <= 1; }));
+  EXPECT_EQ(gnio_server_detach_loop(attached), GNIO_OK);
+  EXPECT_TRUE(loop.until(
+      [&] { return gnio_server_destroy(server, nullptr) == GNIO_OK; }));
+}
+
+int main(int argc, char ** argv) {
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

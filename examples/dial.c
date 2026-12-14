@@ -23,10 +23,15 @@
  *
  * Dial a host by name, send a line and print the line that comes back.
  *
- *     dial HOST PORT [LINE]
+ *     dial [--ca FILE] [--alpn NAME] HOST PORT [LINE]
+ *
+ * `--ca` dials with TLS, trusting the certificates in FILE and verifying the
+ * server against HOST; `--alpn` offers one protocol. With TLS, the version
+ * and the protocol chosen are written to standard error.
  */
 
 #include <ghoti.io/net/net.h>
+#include <ghoti.io/net/tls.h>
 
 #include <ghoti.io/cutil/loop.h>
 
@@ -44,6 +49,16 @@ typedef struct State {
 
 static void send_line(GNIO_Conn * conn, void * ctx) {
   State * s = ctx;
+  if (gnio_conn_is_tls(conn)) {
+    const unsigned char * alpn = NULL;
+    size_t len = 0;
+    if (gnio_conn_tls_alpn(conn, &alpn, &len) != GTLS_OK) {
+      len = 0;
+    }
+    fprintf(stderr, "dial: tls %04x alpn %.*s\n",
+        (unsigned)gnio_conn_tls_version(conn), (int)len,
+        len ? (const char *)alpn : "");
+  }
   (void)gnio_conn_write(conn, (const uint8_t *)s->line, strlen(s->line));
   (void)gnio_conn_write(conn, (const uint8_t *)"\n", 1);
 }
@@ -54,7 +69,9 @@ static void receive(GNIO_Conn * conn, void * ctx, const uint8_t * data,
   fwrite(data, 1, len, stdout);
   if (memchr(data, '\n', len)) {
     s->status = EXIT_SUCCESS;
-    (void)gnio_conn_close(conn, GNIO_END_LOCAL);
+    // Orderly: the peer is told the end (close_notify with TLS, then the
+    // FIN), and is read for up to a second.
+    (void)gnio_conn_close_staged(conn, 1000, 65536);
   }
 }
 
@@ -81,9 +98,54 @@ static void dialed(void * user, GNIO_Dial * dial, GNIO_Result result,
   s->conn = conn;
 }
 
+// A client's endpoint trusting the certificates in `ca`; NULL on failure.
+// `trust` and `ref` are released by the caller, after the endpoint.
+static GNIO_TlsEndpoint * client_endpoint(const char * ca, const char * alpn,
+    GCERT_TrustStore ** trust, GNIO_TlsRef ** ref) {
+  if (gcert_trust_new(NULL, NULL, trust) != GCERT_OK
+      || gcert_trust_add_file(*trust, ca, NULL, NULL) != GCERT_OK
+      || gnio_tls_ref_create(NULL, *trust, NULL, NULL, ref) != GNIO_OK) {
+    fprintf(stderr, "dial: cannot load %s\n", ca);
+    return NULL;
+  }
+  GTLS_ContextConfig config;
+  gtls_context_config_default(&config);
+  const char * protocols[1] = {alpn};
+  GNIO_TlsSettings settings;
+  gnio_tls_settings_default(&settings);
+  settings.config = &config;
+  settings.trust = *ref;
+  settings.alpn = alpn ? protocols : NULL;
+  settings.alpn_count = alpn ? 1 : 0;
+  GNIO_TlsEndpointConfig ec;
+  memset(&ec, 0, sizeof ec);
+  ec.role = GTLS_ROLE_CLIENT;
+  ec.settings = &settings;
+  GNIO_TlsEndpoint * endpoint = NULL;
+  if (gnio_tls_endpoint_create(&ec, &endpoint) != GNIO_OK) {
+    fprintf(stderr, "dial: TLS settings refused\n");
+  }
+  return endpoint;
+}
+
 int main(int argc, char ** argv) {
-  if (argc < 3 || argc > 4) {
-    fprintf(stderr, "usage: %s HOST PORT [LINE]\n", argv[0]);
+  const char * program = argv[0];
+  const char * ca = NULL;
+  const char * alpn = NULL;
+  while (argc > 2 && strncmp(argv[1], "--", 2) == 0) {
+    if (strcmp(argv[1], "--ca") == 0) {
+      ca = argv[2];
+    } else if (strcmp(argv[1], "--alpn") == 0) {
+      alpn = argv[2];
+    } else {
+      break;
+    }
+    argc -= 2;
+    argv += 2;
+  }
+  if (argc < 3 || argc > 4 || strncmp(argv[1], "--", 2) == 0) {
+    fprintf(stderr,
+        "usage: %s [--ca FILE] [--alpn NAME] HOST PORT [LINE]\n", program);
     return 2;
   }
   State s = {NULL, NULL, argc > 3 ? argv[3] : "hello", EXIT_FAILURE, 0};
@@ -104,6 +166,14 @@ int main(int argc, char ** argv) {
   options.handler.on_open = send_line;
   options.handler.on_data = receive;
   options.handler.on_end = ended;
+  GCERT_TrustStore * trust = NULL;
+  GNIO_TlsRef * ref = NULL;
+  if (ca) {
+    options.tls = client_endpoint(ca, alpn, &trust, &ref);
+    if (!options.tls) {
+      r = GNIO_ERR_INVALID;
+    }
+  }
   if (r == GNIO_OK) {
     r = gnio_dial_name(dialer, s.loop, argv[1], strlen(argv[1]),
         (uint16_t)strtoul(argv[2], NULL, 10), &options, NULL);
@@ -121,5 +191,10 @@ int main(int argc, char ** argv) {
   }
   (void)gnio_dialer_destroy(dialer, NULL);
   (void)gcu_loop_destroy(s.loop);
+  (void)gnio_tls_endpoint_destroy(options.tls, NULL);
+  if (ref) {
+    (void)gnio_tls_ref_release(ref);
+  }
+  gcert_trust_free(trust);
   return s.status;
 }

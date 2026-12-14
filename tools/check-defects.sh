@@ -1130,6 +1130,95 @@ plant outstanding-counts-connections-only src/server/server.c testServer \
   unlock(s);
   if (outstanding == 0 && foreign_bytes(s) > 0) {'
 
+# ---- TLS as a client ------------------------------------------------------
+
+# The dialed name's trailing dot is left on the name TLS is given.
+plant trailing-dot-to-tls src/dial/dial.c testDial_tls \
+  'DialTls.TrailingDotIsDroppedForTls' \
+  'assert: tests/unit/test_dial_tls.cpp: dial(dialer.get(), loop, c, client.ep, nullptr, server.port, "toy.test.") == GNIO_OK' \
+  '  if (len && host[len - 1] == '\''.'\'') {
+    len--;' \
+  '  if (false) {
+    len--;'
+
+# A client's upgrade carries on with what followed the server's go-ahead.
+plant client-starttls-carries-plaintext src/conn/conn.c testDial_tls \
+  'DialTls.ClientUpgradeRefusesInjectedServerBytes' \
+  'assert: tests/unit/test_dial_tls.cpp: u.upgraded == GNIO_ERR_REFUSED' \
+  '    if (start->trailing > 0 || c->held > 0) {' \
+  '    if ((start->trailing > 0 || c->held > 0) && !client) {'
+
+# A client's upgrade is taken without a server's name.
+plant client-host-unchecked src/conn/conn.c testDial_tls \
+  'DialTls.TheRoleDecidesWhetherAHostIsGiven' \
+  'assert: tests/unit/test_dial_tls.cpp: ghotiio_net_0_gnio_conn_start_tls(u.conn, client.ep, nullptr) == GNIO_ERR_INVALID' \
+  '  if (client ? !host_ok(start->host, start->host_len)' \
+  '  if (client ? start->host && !host_ok(start->host, start->host_len)'
+
+# A server's upgrade is taken with a name.
+plant server-host-accepted src/conn/conn.c testDial_tls \
+  'DialTls.TheRoleDecidesWhetherAHostIsGiven' \
+  'assert: tests/unit/test_dial_tls.cpp: ghotiio_net_0_gnio_conn_start_tls(u.conn, server_side.ep, &s) == GNIO_ERR_INVALID' \
+  '             : start->host != NULL || start->host_len != 0) {' \
+  '             : false) {'
+
+# A client handshake takes a place under the loop's cap.
+plant client-handshake-counted src/conn/conn.c testDial_tls \
+  'DialTls.AClientHandshakeIsNotCountedAgainstTheLoop' \
+  'assert: tests/unit/test_dial_tls.cpp: u.results[1] == GNIO_OK' \
+  '  } else if (d && d->handshakes && !client) {' \
+  '  } else if (d && d->handshakes) {'
+
+# A dial takes a server's endpoint.
+plant server-endpoint-dials src/dial/dial.c testDial_tls \
+  'DialTls.WhatDoesNotFitIsRefused' \
+  'assert: tests/unit/test_dial_tls.cpp: dial(dialer.get(), loop, c, server_side.ep, "toy.test", 443) == GNIO_ERR_INVALID' \
+  '      && (gnio_tls_endpoint_role(options->tls) != GTLS_ROLE_CLIENT
+          || !tls_name(' \
+  '      && (!tls_name('
+
+# A listener takes a client's endpoint.
+plant listener-takes-client-endpoint src/server/server.c testDial_tls \
+  'DialTls.AListenerTakesNoClientEndpoint' \
+  'assert: tests/unit/test_dial_tls.cpp: ghotiio_net_0_gnio_server_listen(server, &a, &c, nullptr) == GNIO_ERR_INVALID' \
+  '      && (!c->tls || gnio_tls_endpoint_role(c->tls) == GTLS_ROLE_SERVER);' \
+  ';'
+
+# A client's settings keep a server's.
+plant client-strict-accepted src/tls/endpoint.c testDial_tls \
+  'DialTls.AClientEndpointTakesNoServerSettings' \
+  'assert: tests/unit/test_dial_tls.cpp: ghotiio_net_0_gnio_tls_settings_problem(&e.settings, GTLS_ROLE_CLIENT) == "strict_server_name is a server'\''s setting"' \
+  '    if (s->strict_server_name != GNIO_SNI_STRICT_AUTO) {' \
+  '    if (false) {'
+plant client-ticket-keys-accepted src/tls/endpoint.c testDial_tls \
+  'DialTls.AClientEndpointTakesNoServerSettings' \
+  'assert: tests/unit/test_dial_tls.cpp: ghotiio_net_0_gnio_tls_settings_problem(&e.settings, GTLS_ROLE_CLIENT) == "ticket keys are a server'\''s"' \
+  '    if (s->config->ticket_key_count || s->config->ticket_keys) {' \
+  '    if (false) {'
+plant client-status-store-accepted src/tls/endpoint.c testDial_tls \
+  'DialTls.AClientEndpointTakesNoServerSettings' \
+  'assert: tests/unit/test_dial_tls.cpp: e.make() == GNIO_ERR_INVALID' \
+  '      || (config->role == GTLS_ROLE_CLIENT && config->status_store)) {' \
+  ') {'
+
+# A dial does not hold its endpoint.
+plant dial-endpoint-not-held src/dial/dial.c testDial_tls \
+  'DialTls.ADialHoldsItsEndpoint' \
+  'assert: tests/unit/test_dial_tls.cpp: r == GNIO_ERR_REFUSED' \
+  '    gnio_tls_endpoint_hold(d->options.tls);' \
+  '' \
+  '    gnio_tls_endpoint_unhold(d->options.tls);' \
+  ''
+
+# A dial with TLS hands over a connection in plaintext.
+plant dial-tls-not-started src/dial/dial.c testDial_tls \
+  'DialTls.CompletesAgainstAListener' \
+  'assert: tests/unit/test_dial_tls.cpp: Value of: c.open' \
+  '  if (d->options.tls) {
+    // The handshake follows' \
+  '  if (false) {
+    // The handshake follows'
+
 # ---- TLS (each with the test that catches it) ------------------------------
 
 # An upgrade carries on with bytes that came after the command.
@@ -1150,8 +1239,8 @@ plant upgrade-ignores-held src/conn/conn.c testTls_upgrade \
 plant upgrade-twice src/conn/conn.c testTls_upgrade \
   'TlsUpgrade.SecondUpgradeIsRefused' \
   'assert: tests/unit/test_tls_upgrade.cpp: ghotiio_net_0_gnio_conn_start_tls(u.n.conn, u.e.ep, &st) == GNIO_ERR_INVALID' \
-  '  if (!c || !endpoint || c->ended || c->tls_on || start->host' \
-  '  if (!c || !endpoint || c->ended || start->host'
+  '  if (!c || !endpoint || c->ended || c->tls_on) {' \
+  '  if (!c || !endpoint || c->ended) {'
 
 # Plaintext is taken before the handshake has completed.
 plant write-before-handshake src/conn/conn.c testTls_wrap \
@@ -1731,8 +1820,8 @@ plant stores-lost-on-swap src/tls/endpoint.c testTls_endpoint \
 plant revocation-store-in-every-context src/tls/endpoint.c testTls_endpoint \
   'TlsEndpoint.StoresAreTheSameAcrossSwaps' \
   'assert: tests/unit/test_tls_endpoint.cpp: ghotiio_net_0_gnio_tls_endpoint_swap(e.ep, &s) == GNIO_OK' \
-  '  cfg->revocation_store = checks_client ? revocation_store : NULL;' \
-  '  (void)checks_client;
+  '  cfg->revocation_store = checks_peer ? revocation_store : NULL;' \
+  '  (void)checks_peer;
   cfg->revocation_store = revocation_store;'
 
 # A swap frees the old context at once, under its connections.
@@ -2162,11 +2251,15 @@ plant name-length-unchecked src/dial/dial.c testDial_engine \
 '
 
 # A TLS dial by address needs no name.
-plant tls-address-no-host src/dial/dial.c testDial_engine \
+plant tls-address-no-host src/dial/dial.c testDial_tls \
   'DialAddress.TlsWithoutHostIsRefused' \
-  'assert: tests/unit/test_dial_engine.cpp: ghotiio_net_0_gnio_dial_address(w.dialer, nullptr, &a, 1, &o, nullptr) == GNIO_ERR_INVALID' \
-  '    if (!options->tls_host || !options->tls_host_len) {' \
-  '    if (false) {'
+  'assert: tests/unit/test_dial_tls.cpp: r == GNIO_ERR_INVALID' \
+  '  if (options->tls
+      && (!options->tls_host
+' \
+  '  if (options->tls && options->tls_host
+      && (!options->tls_host
+'
 
 # A hop is dialed past.
 plant hops-accepted src/dial/dial.c testDial_engine \

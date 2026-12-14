@@ -2,9 +2,9 @@
 
 **Status:** in progress. Streams, memory, deadlines, the test seam, the
 server (listening, the hand-off to event loops, the caps, the PROXY protocol,
-stop and destroy) and TLS in the server role are built; *What exists* lists
-them. Everything else here (dialing, with TLS in the client role, and fibers)
-is design, built in later stages.
+stop and destroy), TLS in both roles and dialing by name or address are
+built; *What exists* lists them. Everything else here (hops, pooling and
+fibers) is design, built in later stages.
 
 ## Purpose
 
@@ -1000,14 +1000,24 @@ be detached.
 
 ## TLS
 
-A connection runs TLS through `tls`, in the server role: the record layer
-and the handshake are `tls`'s, and this library moves bytes between it, the
-transport and the protocol, keeps the handshake's time and count, and owns
-the contexts. The client role arrives with dialing; until then
-`GNIO_TlsEndpointConfig.role` other than the server is
-`GNIO_ERR_UNSUPPORTED`. The headers are `tls.h` (settings, endpoints, refs,
+A connection runs TLS through `tls`: the record layer and the handshake are
+`tls`'s, and this library moves bytes between it, the transport and the
+protocol, keeps the handshake's time and count, and owns the contexts. An
+endpoint has one role. A server's serves listeners and upgrades; a client's
+is for dialing and for a protocol's upgrade mid-stream (*The client role*,
+below). The headers are `tls.h` (settings, endpoints, refs,
 the fetcher interface) and `conn.h` (starting TLS, resuming, the
 accessors).
+
+**The client role.** `gnio_conn_start_tls` with a client's endpoint takes the
+server's name in `GNIO_TlsStart.host`, which `tls` verifies against the
+certificate; a server's endpoint takes none. An upgrade mid-stream is refused
+when the server's bytes run past its go-ahead, as a server refuses a
+client's (RFC 3207, section 4.2), and nothing of them reaches `tls`. A client
+handshake is not counted against a loop's handshake cap, which bounds what
+peers can make this process do. A client's settings name no ticket keys and
+leave `strict_server_name` AUTO, it takes no `status_store`, and it does not
+resume sessions.
 
 **Starting it.** `gnio_conn_start_tls(conn, endpoint, start)` takes a
 reference to the endpoint's current context and starts a `tls` connection
@@ -1391,6 +1401,18 @@ so that close_notify meets a reset; that connection alone may end
 `transport error`. A refusal requires the alert at the client and the
 server's end as `TLS failed` with that alert.
 
+The other direction is `examples/dial` against `openssl s_server` (`-rev`,
+so a line comes back reversed) and `gnutls-serv --echo` from the same images,
+with TLS from the first byte over the loopback interface, under a root and a
+leaf for `localhost`, 127.0.0.1 and ::1 that the driver makes at each run
+with the pinned `openssl`. Each peer is dialed four times, each time a server
+of its own: `localhost`, `localhost.`, 127.0.0.1 and [::1]. Each requires the
+line echoed, TLS 1.3 and the protocol `toy` as the client reports them, and
+the `server_name` the server received: `localhost` for both names, without
+the dot, and none for the literals. A client's upgrade mid-stream has no
+case, since neither server speaks a protocol with STARTTLS as a server; it is
+tested on the scripted transport.
+
 The driver runs each client's container with `--log-driver=passthrough`, so
 the client's stdout and stderr are the driver's own pipes and podman keeps no
 copy of what it prints, and reads them itself,
@@ -1411,11 +1433,16 @@ Before each case the client's own version string is read and compared with
 the pin, and the image's local ID with the one recorded beside it: a
 difference in either, or a missing image, fails the case, and nothing is
 skipped (an image rebuilt from the same pins has another ID, and is recorded
-again deliberately). `make interop-plants` plants thirteen defects, one at a
+again deliberately). `make interop-plants` plants fifteen defects, one at a
 time, in a scratch copy; each must fail exactly the checks it names, each
 for the reason it names, and every other check must still pass.
 
-The interop gates run on the host, outside the build image: the clients
+The engine is podman, or docker (`$GHOTI_CONTAINER_ENGINE`). Docker has no
+`passthrough` driver and the driver uses `none` there, which under docker
+keeps no log and loses no output; `interop-client-output-dropped` is a defect
+only podman can have, and its run says it was not run under docker.
+
+The interop gates run on the host, outside the build image: the peers
 run in containers, which the build image cannot start. `make test` does not
 run them; a result from them is the host compiler's, not a result of the
 image's compiler, and is recorded with the commit it ran on.
@@ -1435,6 +1462,8 @@ image's compiler, and is recorded with the commit it ran on.
 | `interop-client-output-logged` | client containers run with podman's default log driver | the flood's log driver |
 | `interop-client-output-dropped` | client containers run with the `none` log driver, which loses the end of a client's output now and then | the flood's log driver |
 | `interop-timeout-leaves-container` | a client that times out leaves its container running | the flood's removal, and the end-of-run sweep |
+| `interop-dial-sni-with-dot` | the dialed name's trailing dot is left on the name TLS is given, which takes none, so the dial is refused | the `localhost.` check, both peers |
+| `interop-dial-alpn-dropped` | a client offers no protocol | every dialing check |
 
 ## Dialing
 
@@ -1453,8 +1482,7 @@ next turn, so neither can recurse into it. A connector may also say which
 source address the system would use for each destination; without that the
 addresses are ordered by their destinations alone. With a `GNIO_VirtualClock`,
 a scripted resolver and a scripted connector, `gnio_script_dial_run` drives a
-dialer with no network and no real time. A dial with TLS is not built yet and
-is `GNIO_ERR_UNSUPPORTED`.
+dialer with no network and no real time.
 
 **The system's resolver and sockets.** Given no resolver, the dialer makes
 `gnio_resolver_system`, cutil's `getaddrinfo` on threads of the resolver's own:
@@ -1517,6 +1545,17 @@ connection pooling, for which `GNIO_PoolKey` names what two dials must share.
 NAT64 prefix discovery (RFC 8305, section 7) needs a resolver that can ask for
 it. RFC 6724's care-of addresses (part of rule 4) are not reported by any
 system this library reads, so only a scripted source sets them.
+
+**TLS.** `GNIO_DialOptions.tls` is a client-role endpoint, held until the
+dial's outcome. The outcome is the TCP connect; the handshake follows on the
+connection under `handshake_ms`, `on_open` after it, and a failed handshake
+is the connection's end, told as every other end is. The name verified, and
+sent as `server_name` when it is not an IP literal (RFC 6066, section 3), is
+`tls_host`, or else the dialed name without its brackets and without the one
+trailing dot a name may carry (section 3 again: the name is sent without
+one). A dial by address has no name, so TLS needs `tls_host`. The endpoint's
+role is checked at the call: a server's is `GNIO_ERR_INVALID` for a dial, and
+a client's for a listener.
 
 ## Observability
 
@@ -2014,6 +2053,18 @@ rules out:
 | `socket-closed-before-completion` | a canceled attempt closes its socket with its connect in flight | `DialLoop.LoserSocketClosesOnlyAfterItsCompletion` |
 | `system-resolver-a-first` | the system resolver asks for IPv4 first | `Resolver.SystemStartsAaaaBeforeA` |
 | `dialed-connection-never-freed` | destroying a dialed connection only closes it | `DialLoop.AServerWaitsForADialerThatHoldsItsBudget` |
+| `trailing-dot-to-tls` | the dialed name's trailing dot is left on the name TLS is given | `DialTls.TrailingDotIsDroppedForTls` |
+| `client-starttls-carries-plaintext` | a client's upgrade carries on with what followed the server's go-ahead | `DialTls.ClientUpgradeRefusesInjectedServerBytes` |
+| `client-host-unchecked` | a client's upgrade is taken without a server's name | `DialTls.TheRoleDecidesWhetherAHostIsGiven` |
+| `server-host-accepted` | a server's upgrade is taken with a name | `DialTls.TheRoleDecidesWhetherAHostIsGiven` |
+| `client-handshake-counted` | a client handshake takes a place under the loop's cap | `DialTls.AClientHandshakeIsNotCountedAgainstTheLoop` |
+| `server-endpoint-dials` | a dial takes a server's endpoint | `DialTls.WhatDoesNotFitIsRefused` |
+| `listener-takes-client-endpoint` | a listener takes a client's endpoint | `DialTls.AListenerTakesNoClientEndpoint` |
+| `client-strict-accepted` | a client's settings keep `strict_server_name` | `DialTls.AClientEndpointTakesNoServerSettings` |
+| `client-ticket-keys-accepted` | a client's settings keep ticket keys | `DialTls.AClientEndpointTakesNoServerSettings` |
+| `client-status-store-accepted` | a client's endpoint takes a `status_store` | `DialTls.AClientEndpointTakesNoServerSettings` |
+| `dial-endpoint-not-held` | a dial does not hold its endpoint | `DialTls.ADialHoldsItsEndpoint` |
+| `dial-tls-not-started` | a dial with TLS hands over a connection in plaintext | `DialTls.CompletesAgainstAListener` |
 
 ## Sources
 

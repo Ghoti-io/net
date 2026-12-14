@@ -192,7 +192,8 @@ typedef struct GNIO_ListenerConfig {
    * held, and refuses its own destruction, until the listener has closed
    * (after gnio_server_stop()) and every connection it accepted has ended:
    * so an endpoint allocated from gnio_server_budget() is destroyed after
-   * stop and join and before gnio_server_destroy().
+   * stop and join and before gnio_server_destroy(). A client-role endpoint
+   * is ::GNIO_ERR_INVALID.
    */
   GNIO_TlsEndpoint * tls;
 } GNIO_ListenerConfig;
