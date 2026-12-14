@@ -108,6 +108,10 @@ struct GNIO_Conn {
   uint64_t linger_until; // monotonic ms, or GNIO_NEVER before the FIN
   bool ack_waiting;      // the FIN is out, the peer has not acknowledged all
   uint64_t ack_poll_at;  // when to ask the transport again
+  // A staged close that sends no close_notify (gnio_conn_close_truncated()),
+  // and the time by which its FIN must be out.
+  bool truncating;
+  uint64_t send_until;
 
   uint64_t deadline; // monotonic ms, or GNIO_NEVER
   unsigned fired;    // timers fired in this outermost call (1 << GNIO_Timeout)
@@ -676,6 +680,12 @@ static bool run_timers(GNIO_Conn * c) {
     end_conn(c, GNIO_END_LINGER_TIMEOUT);
     return true;
   }
+  // So is the truncated close's bound on the sending, which holds whatever
+  // the protocol armed, or did not.
+  if (c->truncating && !c->write_shut && now >= c->send_until) {
+    end_conn(c, GNIO_END_DEADLINE);
+    return true;
+  }
   if (protocol_closed(c)) {
     return false;
   }
@@ -822,7 +832,8 @@ static bool tls_seal(GNIO_Conn * c) {
   }
   // A suspension is part of the handshake (tls_ready is false through it),
   // so a shutdown asked for then waits for the guard above, not here.
-  if (c->shut_requested && c->out_len == 0 && !c->notify_sent) {
+  if (c->shut_requested && c->out_len == 0 && !c->notify_sent
+      && !c->truncating) {
     GTLS_Result r = tls_close(c);
     if (r == GTLS_OK) {
       c->notify_sent = true;
@@ -928,8 +939,10 @@ static bool flush(GNIO_Conn * c) {
     }
     return true;
   }
-  // Over TLS the FIN follows the close_notify.
-  if (c->shut_requested && !c->write_shut && (!c->tls || c->notify_sent)) {
+  // Over TLS the FIN follows the close_notify, except in a truncated close,
+  // which sends none: the FIN then follows the last record.
+  if (c->shut_requested && !c->write_shut
+      && (!c->tls || c->notify_sent || (c->truncating && c->out_len == 0))) {
     c->write_shut = true;
     GNIO_IoStatus st = c->transport.shutdown_write(c->transport.ctx);
     if (st != GNIO_IO_OK) {
@@ -1507,11 +1520,9 @@ GNIO_Result gnio_conn_shutdown_write(GNIO_Conn * c) {
   return leave(c) ? GNIO_ERR_CANCELLED : GNIO_OK;
 }
 
-GNIO_Result gnio_conn_close_staged(GNIO_Conn * c, uint64_t linger_ms,
+/* Both staged closes, on a connection their checks have passed. */
+static GNIO_Result close_in_stages(GNIO_Conn * c, uint64_t linger_ms,
     uint64_t linger_bytes) {
-  if (!c || !c->started || c->ended || c->lingering) {
-    return GNIO_ERR_INVALID;
-  }
   if (c->tls && !c->tls_ready) {
     // A handshake not yet finished, or suspended on a revocation fetch: no
     // close_notify can be sent before it completes, and the protocol cannot
@@ -1547,6 +1558,25 @@ GNIO_Result gnio_conn_close_staged(GNIO_Conn * c, uint64_t linger_ms,
     end_conn(c, GNIO_END_LINGER_LIMIT);
   }
   return leave(c) ? GNIO_ERR_CANCELLED : GNIO_OK;
+}
+
+GNIO_Result gnio_conn_close_staged(GNIO_Conn * c, uint64_t linger_ms,
+    uint64_t linger_bytes) {
+  if (!c || !c->started || c->ended || c->lingering) {
+    return GNIO_ERR_INVALID;
+  }
+  return close_in_stages(c, linger_ms, linger_bytes);
+}
+
+GNIO_Result gnio_conn_close_truncated(GNIO_Conn * c, uint64_t send_ms,
+    uint64_t linger_ms, uint64_t linger_bytes) {
+  // After gnio_conn_shutdown_write() the close_notify is promised, or gone.
+  if (!c || !c->started || c->ended || c->shut_requested) {
+    return GNIO_ERR_INVALID;
+  }
+  c->truncating = true;
+  c->send_until = sat_add(now_ms(c), send_ms);
+  return close_in_stages(c, linger_ms, linger_bytes);
 }
 
 GNIO_Result gnio_conn_pause_read(GNIO_Conn * c) {
@@ -1649,6 +1679,9 @@ uint64_t gnio_conn_next_wakeup(const GNIO_Conn * c) {
   }
   if (c->lingering && c->ack_waiting && c->ack_poll_at < wake) {
     wake = c->ack_poll_at;
+  }
+  if (c->truncating && !c->write_shut && c->send_until < wake) {
+    wake = c->send_until;
   }
   if (protocol_closed(c)) {
     return wake;

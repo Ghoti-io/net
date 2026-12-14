@@ -483,6 +483,22 @@ which is what lets every behavior below be tested byte for byte.
   bound from the call, or from the acknowledgment if one is still awaited).
   A second staged close is refused, as its bounds would otherwise be ignored
   without a word.
+- **The truncated close** (`gnio_conn_close_truncated`). A protocol whose
+  message ends at the close, and which cannot finish it, must send what it
+  has written and not claim the message is whole. `gnio_conn_close` discards
+  what is not yet sent and resets; the other two closes send `close_notify`,
+  after which a TLS peer takes the stream for complete. The truncated close
+  is the staged close without the `close_notify`: over TLS the FIN follows
+  the last record, and the peer sees a truncation (RFC 8446, section 6.1). In
+  clear there is no such mark, and the peer sees the bytes and a FIN, as for
+  a complete stream; a reset there would be a mark, but one that can destroy
+  bytes the peer has not yet read, so it is not sent. The sending has a bound
+  of its own, `send_ms` from the call, because this close is made where
+  something has already gone wrong and the protocol may have no deadline or
+  write rule armed: past it the connection ends with `GNIO_END_DEADLINE`,
+  abortively. It is a bound on the whole sending, not a stall rule, which the
+  protocol's write rule already is. After `gnio_conn_shutdown_write` it is
+  refused: that call declared the stream complete.
 - **How it ended** is reported once, by `on_end`, with a reason
   (`GNIO_EndReason`): closed cleanly, closed locally, reset by the peer, a
   transport failure, a buffer the budget refused, or a limit the protocol
@@ -1167,7 +1183,7 @@ peer that never takes the reply is the write rule's (or the deadline's) to end.
 
 **`close_notify`.** `gnio_conn_shutdown_write` and `gnio_conn_close_staged`
 send it after every plaintext byte the protocol queued has been sealed, and
-before the FIN. Should `tls` have no room for it (`GTLS_ERR_LIMIT`), it is
+before the FIN; `gnio_conn_close_truncated` sends none. Should `tls` have no room for it (`GTLS_ERR_LIMIT`), it is
 asked for again once the transport has taken output, never dropped; `tls`
 keeps room for one after any application data, so this does not happen
 today, and the retry is there because `tls`'s interface allows it: it is
@@ -2150,6 +2166,12 @@ rules out:
 | `write-before-handshake-invalid` | a write during the handshake is refused as invalid, not declined for now | `TlsWrap.WriteBeforeTheHandshakeIsRefused` |
 | `drain-during-handshake` | `on_drain` comes during a STARTTLS handshake, where nothing can be written | `TlsUpgrade.OnDrainWaitsForTheHandshake` |
 | `staged-close-lingers-through-handshake` | a staged close during the handshake waits for the handshake deadline, holding the count | `TlsHandshake.AStagedCloseDuringTheHandshakeEndsAtOnce` |
+| `truncated-close-sends-notify` | a truncated close sends close_notify after all | `TlsTruncatedClose.EveryByteArrivesAndNoCloseNotifyFollows` |
+| `truncated-close-drops-output` | a truncated close discards what is not yet sent | the same |
+| `truncated-close-no-fin` | over TLS the FIN waits for a close_notify that never comes | the same |
+| `truncated-close-unbounded` | the sending has no bound of its own | `TruncatedClose.APeerThatDoesNotReadIsLetGoAtTheBound` |
+| `truncated-close-bound-after-fin` | the sending's bound goes on past the FIN | `TruncatedClose.TheSendingsBoundEndsAtTheFin` |
+| `truncated-close-after-shutdown` | a stream declared complete can still be "truncated" | `TruncatedClose.IsRefusedOnceTheStreamIsDeclaredComplete` |
 | `staged-close-handshake-abortive` | a staged close during the handshake resets rather than closing with a FIN | the same |
 | `no-close-notify` | the shutdown sends its FIN without a close_notify | `TlsWrap.ShutdownSendsCloseNotifyBeforeFin` |
 | `close-notify-before-the-data` | the close_notify is queued before every plaintext byte is sealed | `TlsWrap.CloseNotifyComesAfterAFullOutput` |

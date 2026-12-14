@@ -529,6 +529,50 @@ GNIO_API GNIO_Result gnio_conn_close_staged(GNIO_Conn * conn,
     uint64_t linger_ms, uint64_t linger_bytes);
 
 /**
+ * @brief Close a stream that is being cut short: send what was already
+ *        written, then the FIN, and over TLS no close_notify.
+ *
+ * For a protocol whose message ends at the close and that cannot finish it.
+ * The peer receives every byte written before the call, and then a TLS peer
+ * sees a stream that ended without close_notify, which it must not take for a
+ * complete one (RFC 8446, section 6.1). gnio_conn_close() would discard the
+ * bytes not yet sent, and gnio_conn_shutdown_write() or
+ * gnio_conn_close_staged() would send close_notify after them.
+ *
+ * **On a cleartext connection** the peer sees the bytes and a FIN, which
+ * looks the same as a complete stream: nothing in the transport can say
+ * otherwise. A protocol that needs the mark there has to carry it in its own
+ * framing.
+ *
+ * **Bounds.** @p send_ms bounds the sending: if the FIN has not gone out that
+ * long after the call, the connection ends with ::GNIO_END_DEADLINE, an
+ * abortive close, without asking `on_timeout`. It goes out in the call, or
+ * the connection ends in it, when @p send_ms is 0. ::GNIO_NEVER sets no bound
+ * of its own, leaving the protocol's deadline and write rule, which apply
+ * until the FIN whatever @p send_ms is. From the FIN on, the close is a staged
+ * one: gnio_conn_close_staged() describes @p linger_ms, @p linger_bytes, the
+ * discarding of what the peer sends, and the end reasons
+ * (::GNIO_END_CLOSED, ::GNIO_END_LINGER_TIMEOUT, ::GNIO_END_LINGER_LIMIT). So
+ * a peer that does not read holds the connection for at most @p send_ms and
+ * twice @p linger_ms.
+ *
+ * During a TLS handshake it does as gnio_conn_close_staged() does there.
+ *
+ * @param conn The connection.
+ * @param send_ms How long the sending may take, from the call.
+ * @param linger_ms As for gnio_conn_close_staged().
+ * @param linger_bytes As for gnio_conn_close_staged().
+ * @return ::GNIO_OK;
+ *         ::GNIO_ERR_CANCELLED if the protocol destroyed the connection
+ *         during the call (it is freed; do not use @p conn again);
+ *         ::GNIO_ERR_INVALID for NULL, a connection not started or ended, one
+ *         already shut for writing (gnio_conn_shutdown_write()), whose stream
+ *         has been declared complete, or one already closed in stages.
+ */
+GNIO_API GNIO_Result gnio_conn_close_truncated(GNIO_Conn * conn,
+    uint64_t send_ms, uint64_t linger_ms, uint64_t linger_bytes);
+
+/**
  * @brief Stop delivering bytes to the protocol.
  *
  * The connection keeps one bounded read going (into the holding buffer, up to

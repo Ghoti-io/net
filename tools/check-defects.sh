@@ -2127,7 +2127,8 @@ plant rotation-cut-from-not-before src/tls/endpoint.c testTicket_rotation \
 plant staged-close-no-close-notify src/conn/conn.c testTls_wrap \
   'TlsWrap.StagedCloseOverTlsSendsCloseNotifyThenFin' \
   'assert: tests/unit/test_tls_wrap.cpp: Value of: ghotiio_net_0_gnio_script_peer_saw_fin(s.n.script)' \
-  '  if (c->shut_requested && c->out_len == 0 && !c->notify_sent) {' \
+  '  if (c->shut_requested && c->out_len == 0 && !c->notify_sent
+      && !c->truncating) {' \
   '  if (c->shut_requested && c->out_len == 0 && !c->notify_sent
       && !c->lingering) {'
 
@@ -2735,6 +2736,49 @@ plant conn-client-auth-not-passed src/conn/conn.c testTls_wrap \
     return GTLS_OK;
   }
   return GTLS_ERR_INVALID;'
+
+plant truncated-close-sends-notify src/conn/conn.c testTls_wrap \
+  'TlsTruncatedClose.EveryByteArrivesAndNoCloseNotifyFollows' \
+  'assert: tests/unit/test_tls_wrap.cpp: Value of: ghotiio_tls_0_gtls_conn_peer_closed(s.c.conn)' \
+  '  if (c->shut_requested && c->out_len == 0 && !c->notify_sent
+      && !c->truncating) {' '  if (c->shut_requested && c->out_len == 0 && !c->notify_sent) {'
+
+plant truncated-close-drops-output src/conn/conn.c testTls_wrap \
+  'TlsTruncatedClose.EveryByteArrivesAndNoCloseNotifyFollows' \
+  'assert: tests/unit/test_tls_wrap.cpp: s.c.plain == body' \
+  '  c->truncating = true;
+' '  c->truncating = true;
+  c->out_len = c->raw_len;
+'
+
+plant truncated-close-no-fin src/conn/conn.c testTls_wrap \
+  'TlsTruncatedClose.EveryByteArrivesAndNoCloseNotifyFollows' \
+  'assert: tests/unit/test_tls_wrap.cpp: Value of: ghotiio_net_0_gnio_script_peer_saw_fin(s.n.script)' \
+  '      && (!c->tls || c->notify_sent || (c->truncating && c->out_len == 0))) {' \
+  '      && (!c->tls || c->notify_sent)) {'
+
+plant truncated-close-unbounded src/conn/conn.c testStaged \
+  'TruncatedClose.APeerThatDoesNotReadIsLetGoAtTheBound' \
+  'assert: tests/unit/test_staged.cpp: Value of: then.ended_then' \
+  '  if (c->truncating && !c->write_shut && now >= c->send_until) {' \
+  '  if (c->truncating && !c->write_shut && now >= c->send_until && !now) {'
+
+plant truncated-close-bound-after-fin src/conn/conn.c testStaged \
+  'TruncatedClose.TheSendingsBoundEndsAtTheFin' \
+  'assert: tests/unit/test_staged.cpp: Value of: later.ended_then' \
+  '  if (c->truncating && !c->write_shut && now >= c->send_until) {' \
+  '  if (c->truncating && now >= c->send_until) {'
+
+plant truncated-close-after-shutdown src/conn/conn.c testStaged \
+  'TruncatedClose.IsRefusedOnceTheStreamIsDeclaredComplete' \
+  'assert: tests/unit/test_staged.cpp: ghotiio_net_0_gnio_conn_close_truncated(n.conn, 1, 1, 1) == GNIO_ERR_INVALID' \
+  '  if (!c || !c->started || c->ended || c->shut_requested) {
+    return GNIO_ERR_INVALID;
+  }
+  c->truncating = true;' '  if (!c || !c->started || c->ended) {
+    return GNIO_ERR_INVALID;
+  }
+  c->truncating = true;'
 
 plant conn-renegotiation-only-with-data src/conn/conn.c testTls_wrap \
   'TlsRenegotiation.AnAttemptOnItsOwnIsTold' \

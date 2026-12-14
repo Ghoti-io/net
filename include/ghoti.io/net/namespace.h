@@ -113,6 +113,7 @@
 #define gnio_clock_unix_s GHOTIIO_NET(gnio_clock_unix_s)
 #define gnio_conn_close GHOTIIO_NET(gnio_conn_close)
 #define gnio_conn_close_staged GHOTIIO_NET(gnio_conn_close_staged)
+#define gnio_conn_close_truncated GHOTIIO_NET(gnio_conn_close_truncated)
 #define gnio_conn_create GHOTIIO_NET(gnio_conn_create)
 #define gnio_conn_destroy GHOTIIO_NET(gnio_conn_destroy)
 #define gnio_conn_end_reason GHOTIIO_NET(gnio_conn_end_reason)

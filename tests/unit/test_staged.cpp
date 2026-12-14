@@ -39,6 +39,79 @@ struct Probe {
 
 } // namespace
 
+// In clear the truncated close is a staged close: the bytes, then a FIN.
+TEST(TruncatedClose, InClearSendsTheBytesThenTheFin) {
+  Recorder r;
+  Net n(0); // the peer reads only when told
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_write(n.conn, u8("half an answer"), 14), GNIO_OK);
+  ASSERT_EQ(gnio_conn_close_truncated(n.conn, 1000, 1000, 65536), GNIO_OK);
+  EXPECT_FALSE(gnio_script_peer_saw_fin(n.script));
+  EXPECT_EQ(gnio_conn_write(n.conn, u8("more"), 4), GNIO_ERR_INVALID);
+  ASSERT_EQ(gnio_script_peer_read(n.script, 14), GNIO_OK);
+  ASSERT_EQ(gnio_script_fin(n.script), GNIO_OK);
+  n.run();
+  EXPECT_EQ(n.received(), "half an answer");
+  EXPECT_TRUE(gnio_script_peer_saw_fin(n.script));
+  EXPECT_EQ(r.end_reason, GNIO_END_CLOSED);
+  EXPECT_FALSE(gnio_script_closed_abortively(n.script));
+}
+
+// A peer that does not read is let go of when the sending's bound passes,
+// with nothing else armed.
+TEST(TruncatedClose, APeerThatDoesNotReadIsLetGoAtTheBound) {
+  Recorder r;
+  Net n(0);
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_write(n.conn, u8("answer"), 6), GNIO_OK);
+  const uint64_t at = n.now();
+  ASSERT_EQ(gnio_conn_close_truncated(n.conn, 1000, 1000, 65536), GNIO_OK);
+  EXPECT_EQ(gnio_conn_next_wakeup(n.conn), at + 1000);
+  ASSERT_EQ(gnio_script_advance(n.script, 999), GNIO_OK);
+  Probe almost{&n, &r};
+  ASSERT_EQ(gnio_script_call(n.script, Probe::check, &almost), GNIO_OK);
+  ASSERT_EQ(gnio_script_advance(n.script, 1), GNIO_OK);
+  Probe then{&n, &r};
+  ASSERT_EQ(gnio_script_call(n.script, Probe::check, &then), GNIO_OK);
+  n.run();
+  EXPECT_FALSE(almost.ended_then);
+  EXPECT_TRUE(then.ended_then) << "still open at the sending's bound";
+  EXPECT_EQ(r.end_reason, GNIO_END_DEADLINE);
+  EXPECT_TRUE(gnio_script_closed_abortively(n.script));
+}
+
+// Once the FIN is out the sending's bound is spent: the linger has its own.
+TEST(TruncatedClose, TheSendingsBoundEndsAtTheFin) {
+  Recorder r;
+  Net n;
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_write(n.conn, u8("answer"), 6), GNIO_OK);
+  ASSERT_EQ(gnio_conn_close_truncated(n.conn, 100, 1000, 65536), GNIO_OK);
+  ASSERT_EQ(gnio_script_advance(n.script, 500), GNIO_OK);
+  Probe later{&n, &r};
+  ASSERT_EQ(gnio_script_call(n.script, Probe::check, &later), GNIO_OK);
+  ASSERT_EQ(gnio_script_advance(n.script, 500), GNIO_OK);
+  n.run();
+  EXPECT_FALSE(later.ended_then) << "ended by the sending's bound after it";
+  EXPECT_EQ(r.end_reason, GNIO_END_LINGER_TIMEOUT);
+}
+
+TEST(TruncatedClose, IsRefusedOnceTheStreamIsDeclaredComplete) {
+  Recorder r;
+  Net n(0);
+  EXPECT_EQ(gnio_conn_close_truncated(nullptr, 1, 1, 1), GNIO_ERR_INVALID);
+  ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  EXPECT_EQ(gnio_conn_close_truncated(n.conn, 1, 1, 1), GNIO_ERR_INVALID)
+      << "not started";
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  ASSERT_EQ(gnio_conn_write(n.conn, u8("answer"), 6), GNIO_OK);
+  ASSERT_EQ(gnio_conn_shutdown_write(n.conn), GNIO_OK);
+  EXPECT_EQ(gnio_conn_close_truncated(n.conn, 1, 1, 1), GNIO_ERR_INVALID);
+}
+
 // RFC 9293, sections 3.6 and 3.6.1: the answer and the end of the stream
 // reach the peer in order, and what the peer sends after is read and
 // discarded rather than left to reset the connection.

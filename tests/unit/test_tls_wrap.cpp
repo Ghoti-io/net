@@ -870,6 +870,40 @@ TEST(TlsRenegotiation, OneBehindTheFinishedFollowsOnOpen) {
   EXPECT_EQ(p.r.events, (Events{"open", "renegotiation"}));
 }
 
+// A response cut short: the bytes all arrive, and the stream ends without
+// close_notify, so the client knows it is not whole.
+TEST(TlsTruncatedClose, EveryByteArrivesAndNoCloseNotifyFollows) {
+  Session s(1000); // the peer's window: 1000 bytes unread at most
+  s.open(false, false);
+  s.exchange_granted();
+  ASSERT_TRUE(s.c.connected());
+  const std::string body(40000, 'b');
+  // In two writes: the first is sealed at once, and the second waits, unsealed,
+  // for the transport to take it.
+  for (size_t at = 0; at < body.size(); at += body.size() / 2) {
+    ASSERT_EQ(gnio_conn_write(s.n.conn,
+                  reinterpret_cast<const uint8_t *>(body.data()) + at,
+                  body.size() / 2),
+        GNIO_OK);
+  }
+  ASSERT_EQ(gnio_conn_close_truncated(s.n.conn, 60000, 1000, 65536), GNIO_OK);
+  EXPECT_FALSE(gnio_script_peer_saw_fin(s.n.script));
+  for (int i = 0; i < 200 && !gnio_script_peer_saw_fin(s.n.script); i++) {
+    ASSERT_EQ(gnio_script_peer_read(s.n.script, 1000), GNIO_OK);
+    s.n.run();
+    s.c.step(s.n);
+  }
+  ASSERT_TRUE(gnio_script_peer_saw_fin(s.n.script));
+  s.c.step(s.n);
+  EXPECT_EQ(s.c.plain, body);
+  EXPECT_FALSE(gtls_conn_peer_closed(s.c.conn)) << "a close_notify was sent";
+  EXPECT_EQ(gtls_conn_stream_eof(s.c.conn), GTLS_ERR_TRUNCATED);
+  ASSERT_EQ(gnio_script_fin(s.n.script), GNIO_OK);
+  s.n.run();
+  EXPECT_EQ(s.r.end_reason, GNIO_END_CLOSED);
+  EXPECT_FALSE(gnio_script_closed_abortively(s.n.script));
+}
+
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
