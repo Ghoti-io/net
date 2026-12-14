@@ -116,6 +116,44 @@ TEST(TlsWrap, PlaintextConnectionsAnswerTheAccessorsWithInvalid) {
   EXPECT_EQ(gnio_conn_start_tls(n.conn, nullptr, nullptr), GNIO_ERR_INVALID);
 }
 
+// The certificate served is read from the connection, so that it stays the
+// one this connection presented when the endpoint's identities are replaced.
+TEST(TlsWrap, TheCertificateServedIsReadFromTheConnection) {
+  auto served = [](const GNIO_Conn * conn) {
+    const unsigned char * der = nullptr;
+    size_t len = 0;
+    EXPECT_EQ(gnio_conn_tls_local_certificate(conn, &der, &len), GTLS_OK);
+    return der ? std::vector<uint8_t>(der, der + len) : std::vector<uint8_t>();
+  };
+  Session s;
+  s.open();
+  EXPECT_EQ(served(s.n.conn), pki().toy);
+  Session other(GNIO_SCRIPT_UNLIMITED, 0, {});
+  ASSERT_EQ(other.n.open(Recorder::handler(), &other.r), GNIO_OK);
+  Client asks("other.test");
+  asks.step(other.n);
+  ASSERT_EQ(start_tls(other.n, other.e), GNIO_OK);
+  exchange(other.n, asks);
+  ASSERT_TRUE(asks.connected());
+  EXPECT_EQ(served(other.n.conn), pki().other);
+  gnio_conn_destroy(other.n.conn);
+  other.n.conn = nullptr;
+
+  ServerConfig unnamed(false);
+  GNIO_TlsSettings next;
+  gnio_tls_settings_default(&next);
+  next.config = &unnamed.cfg;
+  ASSERT_EQ(gnio_tls_endpoint_swap(s.e.ep, &next), GNIO_OK);
+  EXPECT_EQ(served(s.n.conn), pki().toy);
+
+  const unsigned char * der = nullptr;
+  size_t len = 0;
+  EXPECT_EQ(gnio_conn_tls_local_certificate(nullptr, &der, &len),
+      GTLS_ERR_INVALID);
+  gnio_conn_destroy(s.n.conn);
+  s.n.conn = nullptr;
+}
+
 // The outcome of client authentication, which an empty peer chain cannot
 // tell: not asked, asked and declined, or a certificate accepted.
 TEST(TlsWrap, TheClientAuthenticationOutcomeIsPassedThrough) {

@@ -800,6 +800,11 @@ GNIO_API uint16_t gnio_conn_tls_suite(const GNIO_Conn * conn);
 /** @brief The identity served (`gtls_conn_identity()`). */
 GNIO_API GTLS_Result gnio_conn_tls_identity(const GNIO_Conn * conn,
     size_t * index);
+/** @brief The leaf certificate of the identity served on this connection
+ *         (`gtls_conn_local_certificate()`): of the context this connection
+ *         took, whatever the endpoint has been given since. */
+GNIO_API GTLS_Result gnio_conn_tls_local_certificate(const GNIO_Conn * conn,
+    const unsigned char ** der, size_t * len);
 /** @brief The client's certificate chain (`gtls_conn_peer_chain()`). */
 GNIO_API GTLS_Result gnio_conn_tls_peer_chain(const GNIO_Conn * conn,
     GTLS_PeerChain * out);

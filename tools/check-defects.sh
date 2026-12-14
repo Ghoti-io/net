@@ -1929,6 +1929,20 @@ plant conn-client-auth-not-passed src/conn/conn.c testTls_wrap \
   }
   return GTLS_ERR_INVALID;'
 
+# The certificate served is answered empty rather than from the connection,
+# so a request's authority has nothing to be compared with.
+plant conn-local-certificate-not-passed src/conn/conn.c testTls_wrap \
+  'TlsWrap.TheCertificateServedIsReadFromTheConnection' \
+  'assert: tests/unit/test_tls_wrap.cpp: served(s.n.conn) == pki().toy' \
+  '  return c && c->tls ? gtls_conn_local_certificate(c->tls, der, len)
+                     : GTLS_ERR_INVALID;' \
+  '  if (c && c->tls) {
+    *der = NULL;
+    *len = 0;
+    return GTLS_OK;
+  }
+  return GTLS_ERR_INVALID;'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

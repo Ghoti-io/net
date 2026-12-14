@@ -1734,6 +1734,12 @@ GTLS_Result gnio_conn_tls_identity(const GNIO_Conn * c, size_t * index) {
   return c && c->tls ? gtls_conn_identity(c->tls, index) : GTLS_ERR_INVALID;
 }
 
+GTLS_Result gnio_conn_tls_local_certificate(const GNIO_Conn * c,
+    const unsigned char ** der, size_t * len) {
+  return c && c->tls ? gtls_conn_local_certificate(c->tls, der, len)
+                     : GTLS_ERR_INVALID;
+}
+
 GTLS_Result gnio_conn_tls_peer_chain(const GNIO_Conn * c,
     GTLS_PeerChain * out) {
   return c && c->tls ? gtls_conn_peer_chain(c->tls, out) : GTLS_ERR_INVALID;
