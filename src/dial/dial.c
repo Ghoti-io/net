@@ -48,12 +48,7 @@
 #include "../observe/counter_internal.h"
 #include "sort_internal.h"
 
-#include <errno.h>
 #include <string.h>
-
-#ifdef _WIN32
-#include <winsock2.h>
-#endif
 
 /** Addresses of one dial past which more are ignored: a dial's whole time
  *  holds fewer attempts than this at the recommended stagger. */
@@ -278,13 +273,9 @@ const char * gnio_dial_failure_string(GNIO_DialFailure failure) {
 }
 
 static GNIO_DialFailure connect_failure(int os_error) {
-#ifdef _WIN32
-  if (os_error == WSAECONNREFUSED) {
-    return GNIO_DIAL_REFUSED;
-  }
-#endif
-  return os_error == ECONNREFUSED ? GNIO_DIAL_REFUSED
-                                  : GNIO_DIAL_UNREACHABLE;
+  return gcu_socket_error_kind(os_error) == GCU_SOCKET_ERROR_REFUSED
+      ? GNIO_DIAL_REFUSED
+      : GNIO_DIAL_UNREACHABLE;
 }
 
 /* ---- Names ---------------------------------------------------------------- */

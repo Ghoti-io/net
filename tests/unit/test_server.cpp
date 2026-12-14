@@ -1736,8 +1736,8 @@ TEST(ServerProxy, ASourceOneBitOutsideItsPrefixIsRefused) {
   Fixture g;
   g.make();
   g.add_loop();
-  GNIO_AddressPrefix near = prefix("127.0.0.0", 9);
-  GNIO_ListenerConfig lc2 = proxy_config(g, &near);
+  GNIO_AddressPrefix nine = prefix("127.0.0.0", 9);
+  GNIO_ListenerConfig lc2 = proxy_config(g, &nine);
   GCU_Socket_Address b = g.listen(&lc2);
   Client d;
   ASSERT_TRUE(d.connect_to(b));
