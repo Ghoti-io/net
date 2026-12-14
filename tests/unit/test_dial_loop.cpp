@@ -193,6 +193,25 @@ TEST(DialLoop, ADialNothingAnswersEndsAtItsDeadline) {
 }
 #endif // __linux__
 
+TEST(DialLoop, ADialedConnectionsDeadlinePasses) {
+  NEEDS_A_LOOP();
+  Loop loop;
+  EchoServer server(loop);
+  uint16_t port = server.listen("127.0.0.1");
+  ASSERT_NE(port, 0);
+  Dialer dialer(loop);
+  Client c;
+  ASSERT_EQ(dialer.dial(c, address("127.0.0.1", port)), GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return c.calls; }));
+  ASSERT_EQ(c.result, GNIO_OK);
+  ASSERT_EQ(gnio_conn_set_deadline(c.conn,
+                gnio_clock_monotonic_ms(gnio_clock_system()) + 100),
+      GNIO_OK);
+  EXPECT_TRUE(loop.until([&] { return c.ended != GNIO_END_OPEN; }));
+  EXPECT_EQ(c.ended, GNIO_END_DEADLINE);
+  c.destroy();
+}
+
 TEST(DialLoop, ADialedConnectionKnowsWhoItIsWith) {
   NEEDS_A_LOOP();
   Loop loop;

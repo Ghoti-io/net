@@ -1387,6 +1387,22 @@ plant deadline-timer-unset src/dial/dial.c testDial_loop \
   '  uint64_t at = GNIO_NEVER;
 '
 
+# A dialed connection's timer is never started.
+plant dialed-timers-never-start src/server/link.c testDial_loop \
+  'DialLoop.ADialedConnectionsDeadlinePasses' \
+  'assert: tests/unit/test_dial_loop.cpp: Value of: loop.until([&] { return c.ended != GNIO_END_OPEN; })' \
+  'if (want == GNIO_NEVER) {' \
+  'if (want == GNIO_NEVER || link->dialed) {'
+
+# A dialed connection's handshake does not take the dialer's time.
+plant dialer-handshake-time-ignored src/dial/dial.c testDial_tls \
+  'DialTls.TheDialersHandshakeTimeEndsASilentHandshake' \
+  'assert: tests/unit/test_dial_tls.cpp: Expected: (std::chrono::steady_clock::now() - from) < (std::chrono::milliseconds(unasked.handshake_ms / 2))' \
+  'start.handshake_ms = dialer->timeouts.handshake_ms;' \
+  'start.handshake_ms = 0;' \
+  'dialer->timeouts.handshake_ms, dialer->clock);' \
+  '0, dialer->clock);'
+
 # ---- The fiber layer ------------------------------------------------------
 
 # A park or a read is taken on another thread.

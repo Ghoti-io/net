@@ -260,6 +260,45 @@ TEST(DialTls, TheDialedNameIsVerified) {
   EXPECT_EQ(server.asked, "");
 }
 
+// The dialer's handshake time holds its connections' handshakes: here the
+// peer completes the connect and says nothing.
+TEST(DialTls, TheDialersHandshakeTimeEndsASilentHandshake) {
+  NEEDS_A_LOOP();
+  Loop loop;
+  GCU_Socket * listener = nullptr;
+  ASSERT_EQ(gcu_socket_create(&listener, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM,
+                nullptr),
+      GCU_SOCKET_OK);
+  GCU_Socket_Address at = address("127.0.0.1");
+  ASSERT_EQ(gcu_socket_bind(listener, &at), GCU_SOCKET_OK);
+  ASSERT_EQ(gcu_socket_listen(listener, 4), GCU_SOCKET_OK);
+  ASSERT_EQ(gcu_socket_local_address(listener, &at), GCU_SOCKET_OK);
+  {
+    GNIO_DialerConfig config;
+    gnio_dialer_config_default(&config);
+    config.timeouts.handshake_ms = 200;
+    loopfx::Dialer dialer(loop, &config);
+    ClientEndpoint client;
+    TlsClient c;
+    ASSERT_EQ(dial(dialer.d, loop, c, client.ep, nullptr, at.port,
+                  "toy.test"),
+        GNIO_OK);
+    ASSERT_TRUE(loop.until([&] { return c.calls; }));
+    ASSERT_EQ(c.result, GNIO_OK);
+    auto from = std::chrono::steady_clock::now();
+    EXPECT_TRUE(loop.until([&] { return c.ended != GNIO_END_OPEN; }));
+    EXPECT_EQ(c.ended, GNIO_END_HANDSHAKE_DEADLINE);
+    // The dialer's time, not the longer one a connection has unasked.
+    GNIO_Timeouts unasked;
+    gnio_timeouts_default(&unasked);
+    ASSERT_GE(unasked.handshake_ms, 5000u);
+    EXPECT_LT(std::chrono::steady_clock::now() - from,
+        std::chrono::milliseconds(unasked.handshake_ms / 2));
+    c.destroy();
+  }
+  (void)gcu_socket_close(listener);
+}
+
 // A dial by address has no name of its own to verify.
 TEST(DialAddress, TlsWithoutHostIsRefused) {
   NEEDS_A_LOOP();
