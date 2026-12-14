@@ -72,6 +72,10 @@ SEEDS = {
     'progress': opt(progress=[0, 10, 5, 20]) + send(b'NO')
     + op(ADVANCE, 15) + send(b'OP\n') + op(ADVANCE, 40),
     'tiny-budget': opt(hold=3, budget=0) + send(b'NOOP\n'),
+    # One block larger than the whole budget, asked for by a connection that
+    # fits in it.
+    'block-past-budget': opt(hold=0, budget=0, slow_peer=True)
+    + op(WRITE, 64, 0),
     'long-line': opt(hold=1) + send(b'ECHO ' + b'A' * 300 + b'\n'),
     'write-rule': opt(slow_peer=True) + op(WRITE_RULE, 0, 10, 5, 0)
     + op(WRITE, 2, 0) + op(ADVANCE, 15) + op(PEER_READ, 1)

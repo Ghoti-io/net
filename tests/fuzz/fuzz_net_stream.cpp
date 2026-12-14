@@ -7,7 +7,7 @@
  * The first byte is the options byte every harness in the suite starts with:
  *   bits 0-1  hold_bytes        16, 64, 1 KiB, 16 KiB
  *   bits 2-3  max_output_bytes  32, 128, 1 KiB, 64 KiB
- *   bits 4-5  budget            2 KiB, 16 KiB, 128 KiB, 4 MiB
+ *   bits 4-5  budget            4 KiB, 16 KiB, 128 KiB, 4 MiB
  *   bit  6    the peer reads only when told (else it reads everything)
  *   bit  7    a read-progress rule, from the next four bytes
  * Then each byte is an action, some with argument bytes after it:
@@ -76,7 +76,7 @@ struct Input {
 
 const uint64_t kHold[] = {16, 64, 1024, 16384};
 const uint64_t kOutput[] = {32, 128, 1024, 65536};
-const uint64_t kBudget[] = {2048, 16384, 131072, 4u << 20};
+const uint64_t kBudget[] = {4096, 16384, 131072, 4u << 20};
 
 // The allocator under the budget, counting every live block by the size it
 // was asked for: the harness's own measure of what the budget took, so that
@@ -390,6 +390,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     }
   }
   check_freed(w);
+  // Also when no connection was made: its parts are allocations too.
+  if (w.base.peak - w.budget_self > w.limit) {
+    broken("budget exceeded");
+  }
   gnio_script_destroy(w.script);
   gnio_virtual_clock_destroy(w.vc);
   if (gnio_budget_destroy(w.budget) != GNIO_OK) {
