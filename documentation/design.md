@@ -2214,10 +2214,12 @@ rules out:
 | `wrong-family-address-taken` | an address of the other family in an answer is taken | `DialEngine.AnAddressOfAnotherFamilyInAnAnswerIsIgnored` |
 | `rule-3-before-rule-2` | RFC 6724 rule 3 decides before rule 2 | `DialSort.AnEarlierRuleDecidesOverALaterOne` |
 | `rule-8-before-rule-7` | rule 8 decides before rule 7 | `DialSort.AnEarlierRuleDecidesOverALaterOne` |
+| `matrix-loser-socket-kept` | an attempt that connects after another won keeps its socket | `DialEngine.EveryCompletionOrder` |
 | `attempt-oom-read-as-network` | an attempt that fails for memory is told as a network failure | `DialEngine.AnAttemptOutOfMemoryIsNotANetworkFailure` |
 | `on-open-destroy-unheld` | a connection destroyed from its `on_open` is freed before the dial is done with it | `DialLoop.OnOpenMayDestroyTheConnection` |
 | `system-resolver-cancel-does-nothing` | the system resolver's cancel leaves the lookup in its queue | `DialLoop.ACanceledDialGivesUpItsPlaceInTheResolver` |
 | `first-lookup-left-behind` | a second lookup that cannot start leaves the first one running | `DialLoop.ADialWhoseSecondLookupCannotStartLeavesNoneBehind` |
+| `link-attach-failure-ignored` | a connection with no memory for its buffers is handed over | `DialLoop.AConnectionWithNoMemoryForItsBuffersIsNotHandedOver` |
 | `dialer-handshake-counts-missing` | the dialer's statistics leave out its handshakes | `DialTls.TheDialersCountsHoldHandshakesAndBytes` |
 | `dialer-byte-counts-missing` | the dialer's statistics leave out its bytes | `DialTls.TheDialersCountsHoldHandshakesAndBytes` |
 | `not-found-family-fails-dial` | one family with no address ends the lookup | `Resolver.NotFoundForOneFamilyIsAnEmptyAnswer` |
@@ -2252,6 +2254,7 @@ rules out:
 | `fiber-oom-keeps-connection` | bytes there is no memory to keep are dropped and the connection goes on | `Fiber.NoMemoryForWhatArrivesEndsTheConnection` |
 | `rule-ends-not-timeouts` | a stall or rate end is not counted or told as a timeout | `EndHook.ReportsTheStallAndRateRules` |
 | `report-timer-dropped` | the hook's report leaves out which timer ran out | `EndHook.ReportsTheStallAndRateRules` |
+| `resumed-hook-gets-server-name` | the end hook is given the server name of a resumed connection | `Observability.NoSentinelReachesAHookOrCounter` |
 | `fiber-false-wake` | a wake is believed without checking the condition | `Fiber.WakeWithoutTheConditionParksAgain` |
 | `fiber-timer-freed-early` | a woken fiber counts as out of its park, so the record can be freed before its wait returns | `Fiber.ParkRecordOutlivesTheWait` |
 | `fiber-freed-inside-callback` | the adapter is freed under the callbacks still to come | `Fiber.DestroyedInTheStartItIsFreedAfterTheCallbacks` |

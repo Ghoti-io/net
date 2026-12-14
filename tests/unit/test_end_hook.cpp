@@ -250,7 +250,8 @@ TEST(EndHook, CountsAHandshakeThatFailed) {
 
 // The report has no field for what was carried; this holds it to that. The
 // report, the text it points to and the counts are searched for the payload,
-// each way, for a ticket key and for the server name the client sent.
+// each way, for a ticket key, for the server name the client sent and for a
+// resumed connection's pre-shared key.
 TEST(Observability, NoSentinelReachesAHookOrCounter) {
   Observed d;
   Endpoint e;
@@ -290,6 +291,46 @@ TEST(Observability, NoSentinelReachesAHookOrCounter) {
   EXPECT_EQ(static_cast<const void *>(d.reports[0].listener),
       static_cast<const void *>(d.observer.info.listener_name));
 
+  // A resumed connection, keyed by the pre-shared key its ticket stands for.
+  // The client's copy of the session holds that key among its bytes.
+  ASSERT_GT(gtls_conn_session_count(c.conn), 0u);
+  GTLS_Session * session = nullptr;
+  ASSERT_EQ(gtls_conn_session(c.conn, 0, &session), GTLS_OK);
+  size_t len = 0;
+  ASSERT_EQ(gtls_session_serialize(session, nullptr, 0, &len),
+      GTLS_ERR_LIMIT);
+  std::string blob(len, '\0');
+  ASSERT_EQ(gtls_session_serialize(session, &blob[0], len, &len), GTLS_OK);
+  Observed again;
+  Client resumed("toy.test", {}, nullptr, false, session);
+  ASSERT_EQ(resumed.session_result, GTLS_OK);
+  again.open();
+  resumed.step(again.n);
+  ASSERT_EQ(start_tls(again.n, e), GNIO_OK);
+  exchange(again.n, resumed);
+  ASSERT_TRUE(resumed.connected());
+  ASSERT_EQ(gtls_conn_resumed(resumed.conn), 1);
+  ASSERT_EQ(gnio_conn_close(again.n.conn, GNIO_END_LOCAL), GNIO_OK);
+  ASSERT_EQ(again.reports.size(), 1u);
+  seen.assign(reinterpret_cast<const char *>(&again.reports[0]),
+      sizeof again.reports[0]);
+  seen.append(
+      reinterpret_cast<const char *>(&again.counts), sizeof again.counts);
+  seen += again.listeners[0];
+  for (const char * secret : {"SENTINEL", "SSSSSSSS", "toy.test"}) {
+    EXPECT_EQ(seen.find(secret), std::string::npos) << "resumed: " << secret;
+  }
+  // No run of the session's bytes, and so none of the key's; runs that are
+  // mostly zero say nothing.
+  const size_t run = 12;
+  for (size_t i = 0; i + run <= blob.size(); i++) {
+    std::string piece = blob.substr(i, run);
+    if (std::count(piece.begin(), piece.end(), '\0') > 4) {
+      continue;
+    }
+    ASSERT_EQ(seen.find(piece), std::string::npos) << "session byte " << i;
+  }
+  gtls_session_free(session);
 }
 
 int main(int argc, char ** argv) {

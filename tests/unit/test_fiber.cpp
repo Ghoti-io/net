@@ -667,6 +667,53 @@ TEST(Fiber, NoMemoryForWhatArrivesEndsTheConnection) {
   EXPECT_TRUE(r.done);
 }
 
+// Every allocation of an adapter's life, refused in turn.
+TEST(Fiber, EveryAllocationMayFail) {
+  NEEDS_FIBERS();
+  size_t needed = 0;
+  for (size_t n = 0; n <= needed; n++) {
+    SCOPED_TRACE(n);
+    std::string got;
+    GNIO_EndReason ended = GNIO_END_OPEN;
+    Rig r;
+    // The first allocation is the adapter's own.
+    r.memory.refuse_from = n ? n : SIZE_MAX;
+    if (!n) {
+      r.memory.refuse_from = 0;
+      GNIO_FiberConn * none = nullptr;
+      EXPECT_EQ(gnio_fiber_conn_create(&r.memory.a, &r.manual.s,
+                    [](void *, GNIO_FiberConn *) {}, nullptr, &none),
+          GNIO_ERR_OOM);
+      EXPECT_EQ(none, nullptr);
+      // What a run that refuses nothing needs.
+      r.memory.refuse_from = SIZE_MAX;
+    }
+    r.start([&](Rig & r) {
+      while (park(r, GNIO_FIBER_READABLE) == GNIO_FIBER_WAKE_READY) {
+        got += read_some(r.fc);
+        if (got.size() >= 9 || !gnio_fiber_conn_conn(r.fc)) {
+          break;
+        }
+      }
+      ended = gnio_fiber_conn_end_reason(r.fc);
+    });
+    for (const char * piece : {"one", "twotwo", "x"}) {
+      if (!r.done) {
+        r.send(piece);
+      }
+    }
+    if (ended == GNIO_END_OPEN) {
+      EXPECT_EQ(got, "onetwotwo");
+    } else {
+      EXPECT_EQ(ended, GNIO_END_OOM);
+    }
+    if (!n) {
+      needed = r.memory.made - 1;
+      EXPECT_GT(needed, 1u);
+    }
+  }
+}
+
 // A scheduler that moves fibers between threads: the adapter is its
 // connection's thread's, and a park resumed elsewhere says so.
 #ifdef __linux__

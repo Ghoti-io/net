@@ -748,6 +748,211 @@ TEST(DialLoop, OnOpenMayDestroyTheConnection) {
 
 namespace {
 
+// Refuses one allocation, the `fail`th from 0, and counts what is live.
+struct FailsOne {
+  GNIO_Allocator a;
+  long fail = -1;
+  std::atomic<long> made{0};
+  std::atomic<long> live{0};
+  bool take() {
+    return made++ != fail;
+  }
+  FailsOne() {
+    a = *gnio_allocator_default();
+    a.ctx = this;
+    a.malloc_fn = [](void * ctx, size_t n) -> void * {
+      FailsOne * f = static_cast<FailsOne *>(ctx);
+      if (!f->take()) {
+        return nullptr;
+      }
+      f->live++;
+      return std::malloc(n ? n : 1);
+    };
+    a.calloc_fn = [](void * ctx, size_t n, size_t size) -> void * {
+      FailsOne * f = static_cast<FailsOne *>(ctx);
+      if (!f->take()) {
+        return nullptr;
+      }
+      f->live++;
+      return std::calloc(n ? n : 1, size ? size : 1);
+    };
+    a.realloc_fn = [](void * ctx, void * p, size_t n) -> void * {
+      FailsOne * f = static_cast<FailsOne *>(ctx);
+      if (!f->take()) {
+        return nullptr;
+      }
+      if (!p) {
+        f->live++;
+      }
+      return std::realloc(p, n ? n : 1);
+    };
+    a.free_fn = [](void * ctx, void * p) {
+      if (p) {
+        static_cast<FailsOne *>(ctx)->live--;
+        std::free(p);
+      }
+    };
+  }
+};
+
+} // namespace
+
+// Refuses the buffers of a connection held this many bytes.
+const size_t HOLD = 12347;
+void * no_buffers(void *, size_t n) {
+  return n == HOLD ? nullptr : std::malloc(n ? n : 1);
+}
+
+// Dials with no memory for the connection's buffers, and leaves the process:
+// 0 when the dial said so.
+void dial_without_buffers() {
+  Loop loop;
+  EchoServer server(loop);
+  uint16_t port = server.listen("127.0.0.1");
+  GNIO_Allocator memory{nullptr, no_buffers,
+      [](void *, size_t n, size_t z) { return std::calloc(n, z); },
+      [](void *, void * p, size_t n) { return std::realloc(p, n); },
+      [](void *, void * p) { std::free(p); }};
+  GNIO_DialerConfig config;
+  gnio_dialer_config_default(&config);
+  config.allocator = &memory;
+  config.limits.hold_bytes = HOLD;
+  GNIO_Dialer * d = nullptr;
+  if (gnio_dialer_create(&config, &d) != GNIO_OK) {
+    std::_Exit(2);
+  }
+  Client c;
+  GNIO_DialOptions o = c.options();
+  GCU_Socket_Address at = address("127.0.0.1", port);
+  if (gnio_dial_address(d, loop.gcu, &at, 1, &o, &c.dial) != GNIO_OK) {
+    std::_Exit(3);
+  }
+  bool told = loop.until([&] { return c.calls; });
+  std::_Exit(told && c.result == GNIO_ERR_OOM ? 0 : 1);
+}
+
+TEST(DialLoop, AConnectionWithNoMemoryForItsBuffersIsNotHandedOver) {
+  NEEDS_A_LOOP();
+  // In a process of its own: a connection handed over without them crashes.
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(dial_without_buffers(), ::testing::ExitedWithCode(0), "");
+}
+
+// Every allocation of a dial and its connection, refused in turn: the dial
+// says no memory, or the connection it gives works or has ended, and nothing
+// is left allocated.
+TEST(DialLoop, EveryAllocationMayFail) {
+  NEEDS_A_LOOP();
+  for (const bool by_name : {false, true}) {
+    bool reached_the_end = false;
+    for (long n = 0; n < 200 && !reached_the_end; n++) {
+      SCOPED_TRACE((by_name ? "by name " : "by address ") + std::to_string(n));
+      Loop loop;
+      EchoServer server(loop);
+      uint16_t port = server.listen("127.0.0.1");
+      ASSERT_NE(port, 0);
+      FailsOne memory;
+      memory.fail = n;
+      {
+        GNIO_DialerConfig config;
+        gnio_dialer_config_default(&config);
+        config.allocator = &memory.a;
+        GNIO_Dialer * d = nullptr;
+        GNIO_Result made = gnio_dialer_create(&config, &d);
+        if (made != GNIO_OK) {
+          ASSERT_EQ(made, GNIO_ERR_OOM);
+        } else {
+          Client c;
+          GNIO_DialOptions o = c.options();
+          GCU_Socket_Address at = address("127.0.0.1", port);
+          GNIO_Result r = by_name
+              ? gnio_dial_name(d, loop.gcu, "localhost", 9, port, &o, &c.dial)
+              : gnio_dial_address(d, loop.gcu, &at, 1, &o, &c.dial);
+          if (r != GNIO_OK) {
+            EXPECT_EQ(r, GNIO_ERR_OOM);
+          } else {
+            ASSERT_TRUE(loop.until([&] { return c.calls; }));
+            if (c.result != GNIO_OK) {
+              EXPECT_EQ(c.result, GNIO_ERR_OOM) << c.report.failure;
+            } else {
+              GNIO_Result sent = c.send("x");
+              if (sent == GNIO_OK) {
+                EXPECT_TRUE(loop.until([&] {
+                  return !c.read.empty() || c.ended != GNIO_END_OPEN;
+                }));
+              } else if (c.ended == GNIO_END_OPEN) {
+                EXPECT_EQ(sent, GNIO_ERR_OOM);
+              }
+            }
+          }
+          c.destroy();
+          EXPECT_TRUE(loop.until([&] {
+            if (gnio_dialer_destroy(d, nullptr) != GNIO_OK) {
+              return false;
+            }
+            d = nullptr;
+            return true;
+          }));
+        }
+      }
+      reached_the_end = memory.made <= n;
+      // A connection's socket is released on a later turn of the loop.
+      EXPECT_TRUE(loop.until([&] { return memory.live == 0; }))
+          << memory.live;
+      if (::testing::Test::HasFailure()) {
+        return;
+      }
+    }
+    EXPECT_TRUE(reached_the_end);
+  }
+}
+
+// A dialer whose canceled dials' lookups are still in its name server is
+// destroyed without waiting for them.
+TEST(DialLoop, TheDialersResolverIsDestroyedWithLookupsInIt) {
+  NEEDS_A_LOOP();
+  // Static: the queries outlive the dialer.
+  static HeldNames names;
+  names.open = false;
+  names.entered = 0;
+  GCU_Resolver_Config held;
+  gcu_resolver_config_default(&held);
+  held.query = held_query;
+  held.query_data = &names;
+  GNIO_DialerConfig config;
+  gnio_dialer_config_default(&config);
+  config.resolver_config = &held;
+  FailsOne memory;
+  config.allocator = &memory.a;
+  Loop loop;
+  GNIO_Dialer * d = nullptr;
+  ASSERT_EQ(gnio_dialer_create(&config, &d), GNIO_OK);
+  LetGo let{names};
+  Client c[3];
+  for (Client & one : c) {
+    GNIO_DialOptions o = one.options();
+    ASSERT_EQ(gnio_dial_name(d, loop.gcu, "held.test", 9, 80, &o, &one.dial),
+        GNIO_OK);
+  }
+  ASSERT_TRUE(names.one_is_in());
+  for (Client & one : c) {
+    ASSERT_EQ(gnio_dial_cancel(one.dial), GNIO_OK);
+  }
+  // Their timers go on the loop's next turns; their lookups are gone at once.
+  EXPECT_TRUE(loop.until([&] { return !gnio_dialer_outstanding(d); }));
+  EXPECT_EQ(gnio_dialer_destroy(d, nullptr), GNIO_OK);
+  EXPECT_EQ(memory.live, 0);
+  names.let();
+  for (int i = 0; i < 10; i++) {
+    (void)gcu_loop_run_once(loop.gcu, 1);
+  }
+  for (const Client & one : c) {
+    EXPECT_EQ(one.calls, 0);
+  }
+}
+
+namespace {
+
 struct Answering {
   GCU_Resolver_Result result;
   int error;

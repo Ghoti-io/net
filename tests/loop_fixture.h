@@ -157,7 +157,9 @@ struct EchoServer {
       EXPECT_TRUE(loop.until(
           [this] { return gnio_server_outstanding(server) <= 1; }));
       if (loop.gcu) {
-        EXPECT_EQ(gnio_server_detach_loop(attached), GNIO_OK);
+        // Refused until the loop has turned for what stopping canceled.
+        EXPECT_TRUE(loop.until(
+            [this] { return gnio_server_detach_loop(attached) == GNIO_OK; }));
       }
       EXPECT_TRUE(loop.until([this] {
         if (gnio_server_destroy(server, nullptr) != GNIO_OK) {

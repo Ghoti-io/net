@@ -1522,6 +1522,18 @@ plant first-lookup-left-behind src/dial/resolver_system.c testDial_loop \
 ' \
   ''
 
+# A connection with no transport is handed over.
+plant link-attach-failure-ignored src/dial/dial.c testDial_loop \
+  'DialLoop.AConnectionWithNoMemoryForItsBuffersIsNotHandedOver' \
+  'assert: tests/unit/test_dial_loop.cpp: Death test: dial_without_buffers()' \
+  '  if (r != GNIO_OK) {
+    gnio_conn_destroy(conn);
+    finish(d, r, GNIO_DIAL_NONE, NULL, NULL);
+    return;
+  }
+  // Held' \
+  '  // Held'
+
 # A second fiber parks on one adapter.
 plant fiber-second-park-taken src/fiber/fiber.c testFiber \
   'Fiber.ASecondParkIsRefused' \
@@ -1635,6 +1647,16 @@ plant rule-8-before-rule-7 src/dial/sort.c testDial_sort \
   }
   // Rule 9: use the longest matching prefix, within one family.
 '
+
+# A connected loser is not closed, in any completion order that has one.
+plant matrix-loser-socket-kept src/dial/dial.c testDial_engine \
+  'DialEngine.EveryCompletionOrder' \
+  'assert: tests/unit/test_dial_engine.cpp: lost->closes == 1' \
+  '    a->transport.close(a->transport.ctx, false);
+  }
+  a->transport.close = NULL;' \
+  '  }
+  a->transport.close = NULL;'
 
 # A deprecated source is taken for a current one.
 plant source-deprecated-dropped src/dial/dial.c testDial_engine \
@@ -2597,6 +2619,19 @@ plant end-hook-gets-server-name src/conn/conn.c testEnd_hook \
   size_t sni_len = 0;
   if (c->tls && gtls_conn_server_name(c->tls, &sni, &sni_len) == GTLS_OK
       && sni) {
+    r->listener = (const char *)sni;
+  }'
+
+# The same, for a connection resumed with a pre-shared key only.
+plant resumed-hook-gets-server-name src/conn/conn.c testEnd_hook \
+  'Observability.NoSentinelReachesAHookOrCounter' \
+  'assert: tests/unit/test_end_hook.cpp: seen.find(secret) == std::string::npos' \
+  '  r->listener = c->observer.info.listener_name;' \
+  '  r->listener = c->observer.info.listener_name;
+  const unsigned char * sni = NULL;
+  size_t sni_len = 0;
+  if (c->tls && gtls_conn_resumed(c->tls)
+      && gtls_conn_server_name(c->tls, &sni, &sni_len) == GTLS_OK && sni) {
     r->listener = (const char *)sni;
   }'
 

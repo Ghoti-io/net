@@ -42,7 +42,7 @@ const char * const B4 = "192.0.2.2";
 
 // AS_WINNING: the first succeeds as late as the second would, and the second's
 // connection, made at the same instant, is the loser.
-enum class First { AT_ONCE, LATE, HANG, SUCCEEDS };
+enum class First { AT_ONCE, LATE, HANG, SUCCEEDS, BOTH_CONNECT };
 
 struct Order {
   const char * name;
@@ -68,6 +68,19 @@ const Order ORDERS[] = {
       A4},
   {"aaaa-first, s5: hangs", 0, 10, First::HANG, AT6 "0 " AT4 "250", 255, A4},
   {"aaaa-first, s5: succeeds", 0, 10, First::SUCCEEDS, AT6 "0", 30, A6},
+  {"aaaa-first, s5: both connect", 0, 10, First::BOTH_CONNECT,
+      AT6 "0 " AT4 "250", 255, A6},
+  // AAAA first and A after the delay: section 3, the first attempt does not
+  // wait for A, which joins when it comes.
+  {"a-after-delay, s5: fails at once", 0, 100, First::AT_ONCE,
+      AT6 "0 " AT4 "100", 105, A4},
+  {"a-after-delay, s5: fails late", 0, 100, First::LATE, AT6 "0 " AT4 "100",
+      105, A4},
+  {"a-after-delay, s5: hangs", 0, 100, First::HANG, AT6 "0 " AT4 "250", 255,
+      A4},
+  {"a-after-delay, s5: succeeds", 0, 100, First::SUCCEEDS, AT6 "0", 30, A6},
+  {"a-after-delay, s5: both connect", 0, 100, First::BOTH_CONNECT,
+      AT6 "0 " AT4 "250", 255, A6},
   // AAAA inside the Resolution Delay: section 3, start when it comes, IPv6
   // first (section 4).
   {"aaaa-inside-delay, s5: fails at once", 20, 0, First::AT_ONCE,
@@ -78,6 +91,8 @@ const Order ORDERS[] = {
       275, A4},
   {"aaaa-inside-delay, s5: succeeds", 20, 0, First::SUCCEEDS, AT6 "20", 50,
       A6},
+  {"aaaa-inside-delay, s5: both connect", 20, 0, First::BOTH_CONNECT,
+      AT6 "20 " AT4 "270", 275, A6},
   // AAAA after the delay: section 3, IPv4 starts at 50, and the late AAAA
   // is added to the list (section 6).
   {"aaaa-after-delay, s5: fails at once", 100, 0, First::AT_ONCE,
@@ -88,6 +103,8 @@ const Order ORDERS[] = {
       305, A6},
   {"aaaa-after-delay, s5: succeeds", 100, 0, First::SUCCEEDS, AT4 "50", 80,
       A4},
+  {"aaaa-after-delay, s5: both connect", 100, 0, First::BOTH_CONNECT,
+      AT4 "50 " AT6 "300", 305, A4},
 };
 
 } // namespace
@@ -107,6 +124,7 @@ TEST(DialEngine, EveryCompletionOrder) {
       w.v6(row.aaaa_ms, {A6}, true);
     }
     FakeSocket * won = nullptr;
+    FakeSocket * lost = nullptr;
     switch (row.first) {
     case First::AT_ONCE:
       (void)w.plan(first, 0, E_REFUSED);
@@ -119,6 +137,10 @@ TEST(DialEngine, EveryCompletionOrder) {
       break;
     case First::SUCCEEDS:
       won = w.plan(first, 30);
+      break;
+    case First::BOTH_CONNECT:
+      won = w.plan(first, 255);
+      lost = w.plan(second, 5);
       break;
     }
     if (!won) {
@@ -133,6 +155,17 @@ TEST(DialEngine, EveryCompletionOrder) {
     EXPECT_EQ(out->report.duration_ms, row.done_ms);
     EXPECT_EQ(out->peer, row.winner);
     EXPECT_EQ(won->closes, 0) << "the winner's socket is the connection's";
+    if (lost) {
+      EXPECT_EQ(lost->closes, 1) << "the loser's socket is closed";
+      EXPECT_FALSE(lost->abortive);
+    }
+    // Every attempt that did not complete by itself was told to stop, and
+    // has: nothing of the dial is left.
+    for (size_t i = 0; i < gnio_script_connector_attempts(w.sc); i++) {
+      GNIO_ScriptAttempt a = gnio_script_connector_attempt(w.sc, i);
+      EXPECT_NE(a.completed_ms, GNIO_NEVER) << i;
+    }
+    EXPECT_EQ(gnio_dialer_outstanding(w.dialer), 0u);
   }
 }
 
