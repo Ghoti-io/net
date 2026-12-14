@@ -1371,6 +1371,17 @@ plant policy-without-default-taken src/dial/dial.c testDial_engine \
   '  return all || count;
 }'
 
+# Every IPv6 connect fails.
+plant ipv6-never-connects src/dial/connector.c testDial_loop \
+  'DialLoopback.AnIpv6AddressIsConnectedTo' \
+  'assert: tests/unit/test_dial_loop.cpp: c.result == GNIO_OK' \
+  '  GCU_Loop_Result r = gcu_loop_connect(loop, &c->op, c->sock, address);' \
+  '  if (address->family == GCU_SOCKET_IPV6) {
+    finish(c, GNIO_ERR_IO, 0, none);
+    return;
+  }
+  GCU_Loop_Result r = gcu_loop_connect(loop, &c->op, c->sock, address);'
+
 # The loop's timer is never set for the next attempt.
 plant stagger-timer-unset src/dial/dial.c testDial_loop \
   'DialLoop.TheNextAddressIsTriedWhenTheStaggerIsDue' \

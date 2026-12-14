@@ -2194,6 +2194,7 @@ rules out:
 | `scope-ignored` | rule 8 is skipped | `DialSort.SmallerScopeFirst` |
 | `rule-prefix-ignored` | rule 9 is skipped | `DialSort.TheLongestMatchingPrefixComesFirst` |
 | `rule-prefix-unbounded` | rule 9 compares past the source's subnet | `DialSort.TheLongestMatchingPrefixComesFirst` |
+| `ipv6-never-connects` | every connect to an IPv6 address fails | `DialLoopback.AnIpv6AddressIsConnectedTo` |
 | `stagger-timer-unset` | the timer between attempts is never set | `DialLoop.TheNextAddressIsTriedWhenTheStaggerIsDue` |
 | `deadline-timer-unset` | a dial's deadline is never set | `DialLoop.ADialNothingAnswersEndsAtItsDeadline` |
 | `dialed-timers-never-start` | a dialed connection's timer is never started | `DialLoop.ADialedConnectionsDeadlinePasses` |

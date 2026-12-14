@@ -101,6 +101,23 @@ TEST(DialLoopback, LocalhostConnectsToAListenerOnEitherFamily) {
   }
 }
 
+TEST(DialLoopback, AnIpv6AddressIsConnectedTo) {
+  NEEDS_A_LOOP();
+  Loop loop;
+  EchoServer server(loop);
+  uint16_t port = server.listen("::1");
+  ASSERT_NE(port, 0) << "this host has no IPv6 loopback";
+  Dialer dialer(loop);
+  Client c;
+  ASSERT_EQ(dialer.dial(c, address("::1", port)), GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return c.calls; }));
+  ASSERT_EQ(c.result, GNIO_OK) << c.report.os_error;
+  EXPECT_EQ(gnio_conn_info(c.conn)->peer.family, GCU_SOCKET_IPV6);
+  echo_once(loop, c, "over IPv6");
+  EXPECT_EQ(server.accepted, 1u);
+  c.destroy();
+}
+
 #ifdef __linux__
 namespace {
 
