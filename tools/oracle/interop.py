@@ -51,10 +51,10 @@ connection of its own (two, for resumption):
 Each s_client case makes one more: renegotiation, over TLS 1.2, where the
 client, after a line and its echo, is given `R` and so sends a ClientHello on
 the live connection. The server must be told of it exactly once (toyline's
-`renegotiation` line), the client must receive the warning no_renegotiation,
-and, since s_client gives the connection up at that warning with a fatal
-handshake_failure, the connection must end at the server as `TLS failed` with
-alert 40.
+`renegotiation` line) and the client must receive the warning
+no_renegotiation. s_client gives the connection up at that warning with a
+fatal handshake_failure of its own, so the connection must end at the server
+as `TLS failed`, with no alert sent by the server.
 
 Every served check also requires that the client logged the server's
 close_notify on each connection (s_client's -msg trace, sent to stderr with
@@ -154,6 +154,7 @@ END_WAIT = 10
 # s_client alone sends a renegotiation on request: a line `R` on its input.
 RENEGOTIATION = "renegotiation"
 NO_RENEGOTIATION = r"^<<< TLS 1\.2, Alert \[length 0002\], warning no_renegotiation$"
+GIVEN_UP = r"^>>> TLS 1\.2, Alert \[length 0002\], fatal handshake_failure$"
 STEP_WAIT = 15
 DIAL_SERVED = ["name", "dot", "ipv4", "ipv6"]
 DIAL_CHECKS = DIAL_SERVED + ["wrong-name"]
@@ -759,8 +760,10 @@ def judge_renegotiation(runs, ends, told):
         return "no connection ended at the server, or more than one: %s" % ends
     e = parse_end(ends[0])
     # s_client gives the connection up at the warning, with a fatal
-    # handshake_failure.
-    if not e or e["reason"] != "TLS failed" or e["alert"] != 40 or e["version"] != 0x0303:
+    # handshake_failure: its alert, so the server sends none.
+    if not re.search(GIVEN_UP, run["all"], re.M):
+        return "the client did not give the connection up with handshake_failure"
+    if not e or e["reason"] != "TLS failed" or e["alert"] != 0:
         return "the server saw the connection end as %r" % ends[0]
     return None
 
