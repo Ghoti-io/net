@@ -28,6 +28,7 @@
 
 #include <ghoti.io/net/macros.h>
 
+#include <ghoti.io/net/core.h>
 #include <ghoti.io/net/resolve.h>
 
 #include <ghoti.io/cutil/resolver.h>
@@ -171,6 +172,15 @@ GNIO_Result gnio_resolver_system(const GNIO_Allocator * allocator,
   }
   s->alloc = a;
   s->resolver = NULL;
+  GCU_Resolver_Config defaults;
+  if (!config) {
+    // As many lookups of this kind wait as a dialer makes by default.
+    GNIO_Limits limits;
+    gnio_limits_default(&limits);
+    gcu_resolver_config_default(&defaults);
+    defaults.max_queued = (size_t)limits.max_dial_lookups * 2;
+    config = &defaults;
+  }
   GCU_Resolver_Result r = gcu_resolver_create(&s->resolver, config);
   if (r != GCU_RESOLVER_OK) {
     a->free_fn(a->ctx, s);

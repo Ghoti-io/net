@@ -172,6 +172,11 @@ typedef struct GNIO_DialerConfig {
   GNIO_EndHook end_hook;    ///< Called as each dialed connection ends.
   /** NULL to connect sockets; a test's own (script.h). */
   const GNIO_Connector * connector;
+  /** cutil's settings for the system resolver the dialer makes when
+   *  `resolver` is NULL, or NULL for its defaults; not read otherwise.
+   *  `max_queued` is raised so that `max_dial_lookups` lookups, each one of
+   *  IPv6 and one of IPv4, can all wait. */
+  const GCU_Resolver_Config * resolver_config;
 } GNIO_DialerConfig;
 
 /** @brief Counts kept by a dialer; see gnio_dialer_stats(). */
@@ -183,7 +188,9 @@ typedef struct GNIO_DialerStats {
   uint64_t connected;        ///< Dials that gave a connection.
   uint64_t canceled;         ///< Dials canceled.
   uint64_t refused_pressure; ///< Refused because the budget was pressed.
-  uint64_t refused_lookups;  ///< Refused at `max_dial_lookups`.
+  /** Dials by name refused with ::GNIO_ERR_LIMIT: at `max_dial_lookups`, or
+   *  by the resolver's own limit. */
+  uint64_t refused_lookups;
   /** Dials that failed with ::GNIO_ERR_IO, by ::GNIO_DialFailure. */
   uint64_t failures[GNIO_DIAL_FAILURE_COUNT];
   uint64_t handshakes_started;   ///< As in GNIO_ServerStats.
@@ -258,7 +265,8 @@ GNIO_API GNIO_Result gnio_dialer_stats(GNIO_Dialer * dialer,
  * @return ::GNIO_OK, and `on_dialed` follows unless the dial is canceled;
  *         ::GNIO_ERR_INVALID (a bad argument or name; a call from inside
  *         this dialer's resolver); ::GNIO_ERR_UNSUPPORTED (a hop);
- *         ::GNIO_ERR_LIMIT (`max_dial_lookups` in flight);
+ *         ::GNIO_ERR_LIMIT (`max_dial_lookups` in flight, or the resolver at a
+ *         limit of its own);
  *         ::GNIO_ERR_REFUSED (the budget is pressed); ::GNIO_ERR_OOM; what
  *         the resolver's `start` returned.
  */

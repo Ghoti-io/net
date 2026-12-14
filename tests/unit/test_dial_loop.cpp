@@ -18,6 +18,9 @@
 #include <ghoti.io/cutil/resolver.h>
 
 #include <cerrno>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -269,6 +272,94 @@ TEST(DialLoop, ADialWhoseTimerCannotStartIsRefusedByTheCall) {
   if (gnio_dialer_outstanding(dialer.d)) {
     dialer.d = nullptr; // leaked: it cannot be destroyed
   }
+}
+
+namespace {
+
+// A name server that answers nothing until it is let.
+struct HeldNames {
+  std::mutex m;
+  std::condition_variable cv;
+  bool open = false;
+  void let() {
+    std::lock_guard<std::mutex> lock(m);
+    open = true;
+    cv.notify_all();
+  }
+};
+
+GCU_Resolver_Result held_query(void * data, const char *, GCU_Socket_Family,
+    GCU_Socket_Type, GCU_Socket_Address *, size_t, size_t * count,
+    int * error, int * os_error) {
+  HeldNames * h = static_cast<HeldNames *>(data);
+  std::unique_lock<std::mutex> lock(h->m);
+  h->cv.wait(lock, [h] { return h->open; });
+  *count = 0;
+  *error = 0;
+  *os_error = 0;
+  return GCU_RESOLVER_NOT_FOUND;
+}
+
+GNIO_Result full_start(void *, GNIO_Lookup *, GCU_Loop *, const char *, size_t,
+    uint16_t) {
+  return GNIO_ERR_LIMIT;
+}
+
+void full_cancel(void *, GNIO_Lookup *) {}
+
+} // namespace
+
+// Each dial by name is two of cutil's lookups, so its default queue would
+// refuse the 133rd long before the dialer's own limit.
+TEST(DialLoop, TheDialersOwnResolverHoldsEveryLookupItsLimitAllows) {
+  NEEDS_A_LOOP();
+  HeldNames names;
+  GCU_Resolver_Config held;
+  gcu_resolver_config_default(&held);
+  held.query = held_query;
+  held.query_data = &names;
+  GNIO_DialerConfig config;
+  gnio_dialer_config_default(&config);
+  config.resolver_config = &held;
+  size_t limit = static_cast<size_t>(config.limits.max_dial_lookups);
+  std::vector<std::unique_ptr<Client>> clients;
+  Loop loop;
+  Dialer dialer(loop, &config);
+  // Let them answer however the test leaves, so the dialer can be destroyed.
+  struct Let {
+    HeldNames & names;
+    ~Let() {
+      names.let();
+    }
+  } let{names};
+  for (size_t i = 0; i < limit; i++) {
+    clients.emplace_back(new Client);
+    ASSERT_EQ(dialer.dial(*clients.back(), "held.test", 80), GNIO_OK) << i;
+  }
+  Client over;
+  EXPECT_EQ(dialer.dial(over, "held.test", 80), GNIO_ERR_LIMIT);
+  GNIO_DialerStats st;
+  ASSERT_EQ(gnio_dialer_stats(dialer.d, &st), GNIO_OK);
+  EXPECT_EQ(st.refused_lookups, 1u);
+}
+
+TEST(DialLoop, AResolversOwnLimitIsCounted) {
+  NEEDS_A_LOOP();
+  GNIO_Resolver full;
+  std::memset(&full, 0, sizeof full);
+  full.start = full_start;
+  full.cancel = full_cancel;
+  GNIO_DialerConfig config;
+  gnio_dialer_config_default(&config);
+  config.resolver = &full;
+  Loop loop;
+  Dialer dialer(loop, &config);
+  Client c;
+  EXPECT_EQ(dialer.dial(c, "full.test", 80), GNIO_ERR_LIMIT);
+  GNIO_DialerStats st;
+  ASSERT_EQ(gnio_dialer_stats(dialer.d, &st), GNIO_OK);
+  EXPECT_EQ(st.refused_lookups, 1u);
+  EXPECT_EQ(st.lookups_in_flight, 0u);
 }
 
 TEST(DialLoop, APortWithNoListenerIsRefused) {

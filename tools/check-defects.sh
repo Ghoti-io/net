@@ -1268,6 +1268,22 @@ plant fiber-stop-told-again src/fiber/fiber.c testFiber \
   '    if (fc->stopping && !fc->stop_told) {' \
   '    if (fc->stopping) {'
 
+# The dialer's own resolver keeps cutil's queue, which holds half the lookups
+# the limit allows.
+plant dialer-resolver-queue-default src/dial/dial.c testDial_loop \
+  'DialLoop.TheDialersOwnResolverHoldsEveryLookupItsLimitAllows' \
+  'assert: tests/unit/test_dial_loop.cpp: dialer.dial(*clients.back(), "held.test", 80) == GNIO_OK' \
+  '      resolving.max_queued = need;' \
+  '      (void)need;'
+
+# A resolver's refusal at its own limit is not counted.
+plant resolver-limit-uncounted src/dial/dial.c testDial_loop \
+  'DialLoop.AResolversOwnLimitIsCounted' \
+  'assert: tests/unit/test_dial_loop.cpp: st.refused_lookups == 1u' \
+  '    if (r == GNIO_ERR_LIMIT) {
+      COUNT(dialer, refused_lookups);' \
+  '    if (r == GNIO_ERR_LIMIT) {'
+
 # ---- The fiber layer ------------------------------------------------------
 
 # A park or a read is taken on another thread.

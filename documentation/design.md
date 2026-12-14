@@ -234,7 +234,7 @@ does not change shape when the mechanism arrives.
 | `max_output_bytes` | 64 KiB | connections | The output a connection holds for a peer that has not taken it: a hard bound, since a write past it is refused whole. The protocols above write in units far smaller than a flow-control window: a TLS 1.3 record is at most 2^14 + 256 bytes after its 5-byte header (RFC 8446, section 5.2), and an HTTP/2 frame at most 16,384 bytes of payload by default (RFC 9113, section 4.2, `SETTINGS_MAX_FRAME_SIZE`) after its 9-byte header; an HTTP/2 sender writes its window as a series of frames, never at once. The bound must take one whole unit after a drain, about 16.3 KiB; 64 KiB takes three whole TLS records (3 x 16,645 bytes) with room to spare, so a protocol can queue the next record while the last is still being taken, without waiting on `on_drain` for each. Beyond that a larger buffer adds no throughput (the operating system's send buffer is behind it) and only lets a peer that does not read pin more memory. `gnio_conn_output_room` tells a protocol how much the next write may hold |
 | `budget_bytes` | 512 MiB | the budget | Bounds everything a server holds (see *Memory*): room for 10,000 connections' holding buffers (160 MiB) and their TLS state with headroom, while staying well inside a small host's memory |
 | `budget_pressure_permille` | 875 | listeners | The share of the budget at which the server is pressed and refuses new connections (see *Memory*): seven-eighths leaves 64 MiB of the default budget for the connections already admitted to finish their work, which is what frees memory. A share rather than a fixed reserve, so that it scales with any budget: a fixed 64 MiB reserve would leave a budget of 64 MiB or less pressed from the start. 1 to 1000, 0 selecting 875; 1000 is pressed only when full |
-| `max_dial_lookups` | 256 | the dialer | Lookups in flight at once on one dialer. It is cutil's default `max_queued`, so the dialer never queues more than the system resolver would hold, and it is where a resolver that dials by name from its own completions ends (see *Dialing*) |
+| `max_dial_lookups` | 256 | the dialer | Lookups in flight at once on one dialer. A lookup of the system resolver is two of cutil's, so the resolver the dialer makes has its `max_queued` raised to twice this, and every one can wait; it is where a resolver that dials by name from its own completions ends (see *Dialing*) |
 | `first_address_family_count` | 1 | the dialer | RFC 8305, section 4: how many addresses of the first family are tried before the families alternate. 1 gets the other family tried as early as the recommendation allows; section 8 lets an implementation that favors one family set more |
 
 | Field | Default | Read by | Why this number |
@@ -1538,7 +1538,13 @@ the operating system's error from the last attempt that failed.
 **Bounds.** `max_dial_lookups` caps the lookups in flight, and a resolver that
 dials by name on the dialer it serves, from `start`, `cancel` or `destroy`,
 gets `GNIO_ERR_INVALID`; one that does so later, from its own completion, ends
-at the cap. A dialer given a budget refuses new dials with `GNIO_ERR_REFUSED`
+at the cap. The dialer's own system resolver is sized so that the cap is what
+is reached: cutil's defaults, or `resolver_config`, with room for two lookups
+of cutil's per dial. A resolver a caller made may refuse sooner at a limit of
+its own, with `GNIO_ERR_LIMIT`, counted with the cap's refusals. A canceled
+lookup whose system call still runs holds one of cutil's running places until
+it returns, so later lookups wait longer; none is refused for it below the
+cap. A dialer given a budget refuses new dials with `GNIO_ERR_REFUSED`
 while the budget is pressed. It does not set the budget's pressure.
 
 A dialed connection reports its end to the dialer's `end_hook` and counts, as
@@ -2135,6 +2141,8 @@ rules out:
 | `client-status-store-accepted` | a client's endpoint takes a `status_store` | `DialTls.AClientEndpointTakesNoServerSettings` |
 | `dial-endpoint-not-held` | a dial does not hold its endpoint | `DialTls.ADialHoldsItsEndpoint` |
 | `dial-tls-not-started` | a dial with TLS hands over a connection in plaintext | `DialTls.CompletesAgainstAListener` |
+| `dialer-resolver-queue-default` | the dialer's own resolver keeps cutil's queue, which holds half the lookups the limit allows | `DialLoop.TheDialersOwnResolverHoldsEveryLookupItsLimitAllows` |
+| `resolver-limit-uncounted` | a resolver's refusal at its own limit is not counted | `DialLoop.AResolversOwnLimitIsCounted` |
 | `dialed-timer-failure-untold` | a dialed connection whose timer cannot start has its link closed under it | `DialLoop.AConnectionWhoseTimerCannotStartIsEnded` |
 | `dialed-timer-failure-closes-the-link` | the same, from inside a callback of the link | `DialLoop.ATimerThatCannotStartInsideACallbackEndsTheConnection` |
 | `fiber-upgrade-not-told` | a fiber parked for room across a STARTTLS is never woken | `Fiber.ParkedForRoomAcrossAnUpgradeIsWoken` |

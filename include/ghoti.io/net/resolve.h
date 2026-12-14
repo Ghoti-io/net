@@ -130,7 +130,10 @@ GNIO_API void * gnio_lookup_data(const GNIO_Lookup * lookup);
  *
  * @param allocator Allocates the resolver's own records; NULL is
  *        gnio_allocator_default().
- * @param config cutil's resolver settings, or NULL for its defaults. Its
+ * @param config cutil's resolver settings, or NULL for its defaults with
+ *        `max_queued` twice the default `max_dial_lookups`. A lookup here is
+ *        two of cutil's, so a resolver takes half as many as cutil's
+ *        `max_running` and `max_queued` together. Its
  *        allocator must outlive every thread it starts, which a budget's does
  *        not promise.
  * @param out_resolver Receives the resolver; give it to one dialer with

@@ -399,8 +399,22 @@ GNIO_Result gnio_dialer_create(const GNIO_DialerConfig * config,
     d->resolver = *config->resolver;
     d->own_resolver = config->own_resolver;
   } else {
+    GCU_Resolver_Config resolving;
+    if (config->resolver_config) {
+      resolving = *config->resolver_config;
+    } else {
+      gcu_resolver_config_default(&resolving);
+    }
+    // Every lookup the limit allows is two of cutil's, and each must be able
+    // to wait: a canceled one still running holds a running place.
+    size_t need = d->limits.max_dial_lookups > SIZE_MAX / 4
+        ? SIZE_MAX / 2
+        : (size_t)d->limits.max_dial_lookups * 2;
+    if (resolving.max_queued < need) {
+      resolving.max_queued = need;
+    }
     // The default allocator: a lookup canceled may outlive the dialer.
-    made = gnio_resolver_system(NULL, NULL, &d->resolver);
+    made = gnio_resolver_system(NULL, &resolving, &d->resolver);
     d->own_resolver = made == GNIO_OK;
   }
   if (made == GNIO_OK) {
@@ -1312,6 +1326,9 @@ GNIO_Result gnio_dial_name(GNIO_Dialer * dialer, GCU_Loop * loop,
   mark_leave(&m);
   d->busy = 0;
   if (r != GNIO_OK) {
+    if (r == GNIO_ERR_LIMIT) {
+      COUNT(dialer, refused_lookups);
+    }
     if (d->lookup.live) {
       lock(dialer);
       gnio_counter_sub(&dialer->counts.lookups_in_flight, 1);
