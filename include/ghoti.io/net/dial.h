@@ -86,6 +86,10 @@ typedef enum GNIO_DialFailure {
   GNIO_DIAL_UNREACHABLE, ///< No address could be reached.
   GNIO_DIAL_DEADLINE,    ///< The dial's time passed.
   GNIO_DIAL_RESOLVER,    ///< The resolver failed.
+  /** This host could not start the last attempt: it gave no socket
+   *  (descriptors spent, a family it does not have) or would not begin the
+   *  connect. `os_error` says why. */
+  GNIO_DIAL_LOCAL,
   GNIO_DIAL_FAILURE_COUNT ///< Number of values; not itself one.
 } GNIO_DialFailure;
 

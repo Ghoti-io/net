@@ -480,7 +480,9 @@ struct GNIO_Connector {
  *
  * @param attempt The attempt; NULL, or one already completed, does nothing.
  * @param result ::GNIO_OK with a connected transport, which is the dialer's
- *        from here; else ::GNIO_ERR_IO or ::GNIO_ERR_OOM.
+ *        from here; else ::GNIO_ERR_IO (the connect failed),
+ *        ::GNIO_ERR_LIMIT (this host could not start it:
+ *        ::GNIO_DIAL_LOCAL) or ::GNIO_ERR_OOM.
  * @param os_error The system's error for a failure, or 0.
  * @param transport The transport, with ::GNIO_OK; else ignored.
  */

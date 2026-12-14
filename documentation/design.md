@@ -1537,7 +1537,10 @@ and every other attempt are canceled; an attempt that had already connected is
 closed in order. A canceled attempt is held until it completes, so
 `gnio_dialer_destroy` is `GNIO_ERR_REFUSED`, with the number outstanding,
 until every dial and every remnant of one is gone. It is also refused from
-inside an outcome. A failed dial says which of `GNIO_DialFailure` it was, and
+inside an outcome. `GNIO_DIAL_LOCAL` is this host's own failure to start an
+attempt (no socket to be had, say, with every descriptor spent), kept apart from
+`GNIO_DIAL_UNREACHABLE` so that it is not taken for the network's, in the report
+and in the dialer's counts. A failed dial says which of `GNIO_DialFailure` it was, and
 the operating system's error from the last attempt that failed.
 
 **Bounds.** `max_dial_lookups` caps the lookups in flight, and a resolver that
@@ -2121,6 +2124,9 @@ rules out:
 | `dial-made-in-a-tick-runs-in-it` | a dial made from an outcome runs in the tick that made it | `Dial.ADialMadeFromAnOutcomeWaitsForTheNextTick` |
 | `address-bound-shared` | the two families share one bound, so many IPv4 answers drop IPv6 ones | `Dial.EachFamilyHasItsOwnBoundOnAddresses` |
 | `address-bound-off-by-one` | the bound on a family's addresses lets one more in | `Dial.AddressesPastTheBoundAreIgnored` |
+| `socket-error-dropped` | a socket the system would not make is reported without its error | `DialLoop.ASocketTheHostWillNotGiveIsALocalFailure` |
+| `local-failure-reads-unreachable` | a host out of descriptors reads as an unreachable destination | `DialLoop.ASocketTheHostWillNotGiveIsALocalFailure` |
+| `connect-error-dropped` | a failed connect's error is not passed on | `DialLoop.AConnectThatFailsAtOnceSaysWhy` |
 | `pressed-budget-not-refused` | a dial is made on a pressed budget | `Dialer.ADialOnAPressedBudgetIsRefused` |
 | `rule-unusable-ignored` | RFC 6724 rule 1 is skipped | `DialSort.AnUnreachableDestinationComesLast` |
 | `rule-matching-scope-ignored` | rule 2 is skipped | `DialSort.MatchingScopeComesFirst` |

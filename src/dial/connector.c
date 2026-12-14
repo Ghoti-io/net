@@ -31,6 +31,8 @@
 
 #include <ghoti.io/net/script.h>
 
+#include <ghoti.io/cutil/error.h>
+
 #include "../server/dialed.h"
 #include "connector_internal.h"
 
@@ -105,13 +107,17 @@ static void start(void * ctx, GNIO_Attempt * attempt, GCU_Loop * loop,
   GCU_Socket_Result made = gcu_socket_create(
       &c->sock, address->family, GCU_SOCKET_STREAM, s->alloc);
   if (made != GCU_SOCKET_OK) {
-    finish(c, made == GCU_SOCKET_ERR_OOM ? GNIO_ERR_OOM : GNIO_ERR_IO, 0,
+    int why = made == GCU_SOCKET_ERR_OS ? gcu_error_last() : 0;
+    finish(c, made == GCU_SOCKET_ERR_OOM ? GNIO_ERR_OOM : GNIO_ERR_LIMIT, why,
         none);
     return;
   }
   GCU_Loop_Result r = gcu_loop_connect(loop, &c->op, c->sock, address);
+  // A connect() that fails at once is a completion, with its error; this is
+  // the loop declining to take the operation at all.
   if (r != GCU_LOOP_OK) {
-    finish(c, r == GCU_LOOP_ERR_OOM ? GNIO_ERR_OOM : GNIO_ERR_IO, 0, none);
+    int why = r == GCU_LOOP_ERR_OS ? gcu_error_last() : 0;
+    finish(c, r == GCU_LOOP_ERR_OOM ? GNIO_ERR_OOM : GNIO_ERR_LIMIT, why, none);
   }
 }
 

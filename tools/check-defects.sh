@@ -1313,6 +1313,27 @@ plant address-bound-off-by-one src/dial/dial.c testDial_engine \
   '    if (d->count_of[f] >= MAX_ADDRESSES) {' \
   '    if (d->count_of[f] > MAX_ADDRESSES) {'
 
+# A socket the system would not make is reported without its error.
+plant socket-error-dropped src/dial/connector.c testDial_loop \
+  'DialLoop.ASocketTheHostWillNotGiveIsALocalFailure' \
+  'assert: tests/unit/test_dial_loop.cpp: c.report.os_error == 24' \
+  '    int why = made == GCU_SOCKET_ERR_OS ? gcu_error_last() : 0;' \
+  '    int why = 0;'
+
+# A host out of descriptors reads as an unreachable destination.
+plant local-failure-reads-unreachable src/dial/dial.c testDial_loop \
+  'DialLoop.ASocketTheHostWillNotGiveIsALocalFailure' \
+  'assert: tests/unit/test_dial_loop.cpp: c.report.failure == GNIO_DIAL_LOCAL' \
+  '      d->last_failure = a->result == GNIO_ERR_LIMIT' \
+  '      d->last_failure = a->result == GNIO_ERR_OOM'
+
+# A failed connect's error is not passed on.
+plant connect-error-dropped src/dial/connector.c testDial_loop \
+  'DialLoop.AConnectThatFailsAtOnceSaysWhy' \
+  'assert: tests/unit/test_dial_loop.cpp: c.report.os_error == 101' \
+  '        op->result.status == GCU_LOOP_ERR_OS ? op->result.os_error : 0, t);' \
+  '        0, t);'
+
 # ---- The fiber layer ------------------------------------------------------
 
 # A park or a read is taken on another thread.

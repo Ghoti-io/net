@@ -268,6 +268,8 @@ const char * gnio_dial_failure_string(GNIO_DialFailure failure) {
     return "deadline";
   case GNIO_DIAL_RESOLVER:
     return "resolver";
+  case GNIO_DIAL_LOCAL:
+    return "local";
   case GNIO_DIAL_FAILURE_COUNT:
     break;
   }
@@ -861,7 +863,10 @@ static void take_completions(GNIO_Dial * d, uint64_t now) {
       succeed(d, a);
     } else {
       d->last_error = a->os_error;
-      d->last_failure = connect_failure(a->os_error);
+      // GNIO_ERR_LIMIT: this host could not start it.
+      d->last_failure = a->result == GNIO_ERR_LIMIT
+          ? GNIO_DIAL_LOCAL
+          : connect_failure(a->os_error);
       d->last_result = a->result;
       // RFC 8305, section 5: the next attempt starts sooner when this one,
       // the latest, fails.

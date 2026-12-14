@@ -28,6 +28,7 @@
 #include <winsock2.h>
 #define E_REFUSED WSAECONNREFUSED
 #else
+#include <sys/resource.h>
 #define E_REFUSED ECONNREFUSED
 #endif
 
@@ -374,6 +375,50 @@ TEST(DialLoop, APortWithNoListenerIsRefused) {
   EXPECT_EQ(c.report.os_error, E_REFUSED);
   EXPECT_EQ(c.conn, nullptr);
 }
+
+#ifndef _WIN32
+// With every descriptor spent there is no socket to connect: the dial says it
+// was this host, and why, not that the address could not be reached.
+TEST(DialLoop, ASocketTheHostWillNotGiveIsALocalFailure) {
+  NEEDS_A_LOOP();
+  Loop loop;
+  Dialer dialer(loop);
+  Client c;
+  struct Limit {
+    rlimit before{};
+    bool held = false;
+    ~Limit() {
+      if (held) {
+        (void)setrlimit(RLIMIT_NOFILE, &before);
+      }
+    }
+  } limit;
+  ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &limit.before), 0);
+  ASSERT_EQ(dialer.dial(c, address("127.0.0.1", 9)), GNIO_OK);
+  rlimit none = limit.before;
+  none.rlim_cur = 0; // no new descriptor; the open ones stay
+  ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &none), 0);
+  limit.held = true;
+  ASSERT_TRUE(loop.until([&] { return c.calls; }));
+  EXPECT_EQ(c.result, GNIO_ERR_IO);
+  EXPECT_EQ(c.report.failure, GNIO_DIAL_LOCAL);
+  EXPECT_EQ(c.report.os_error, EMFILE);
+  EXPECT_STREQ(gnio_dial_failure_string(c.report.failure), "local");
+}
+
+// A connect() that fails before it has begun carries its error too.
+TEST(DialLoop, AConnectThatFailsAtOnceSaysWhy) {
+  NEEDS_A_LOOP();
+  Loop loop;
+  Dialer dialer(loop);
+  Client c;
+  // TCP to the limited broadcast address is refused inside connect().
+  ASSERT_EQ(dialer.dial(c, address("255.255.255.255", 9)), GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return c.calls; }));
+  EXPECT_EQ(c.report.failure, GNIO_DIAL_UNREACHABLE);
+  EXPECT_EQ(c.report.os_error, ENETUNREACH);
+}
+#endif
 
 TEST(DialLoop, ADialThroughSocketsNeedsALoop) {
   NEEDS_A_LOOP();
