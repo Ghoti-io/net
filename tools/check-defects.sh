@@ -2962,9 +2962,9 @@ plant losers-left-open src/dial/dial.c testDial_engine \
   'assert: tests/unit/test_dial_engine.cpp: ghotiio_net_0_gnio_script_connector_attempt(w.sc, i).canceled_ms == World::START + 505' \
   '  cancel_lookup(d);
   cancel_attempts(d);
-  GNIO_DialReport report;' \
+  if (result' \
   '  cancel_lookup(d);
-  GNIO_DialReport report;'
+  if (result'
 
 # The interleave starts with IPv4.
 plant ipv4-first-when-ipv6-answered-first src/dial/dial.c testDial_engine \
