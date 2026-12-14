@@ -804,6 +804,13 @@ static void succeed(GNIO_Dial * d, GNIO_Attempt * a) {
   } else {
     (void)gnio_conn_start(conn);
   }
+  if (d->canceled) {
+    // From one of the connection's own callbacks. A cancel is final:
+    // on_dialed is never called, and the connection goes with the dial.
+    gnio_conn_destroy(conn);
+    gnio_conn_unhold(conn);
+    return;
+  }
   GCU_Socket_Address peer = a->address;
   finish(d, GNIO_OK, GNIO_DIAL_NONE, conn, &peer);
   gnio_conn_unhold(conn);

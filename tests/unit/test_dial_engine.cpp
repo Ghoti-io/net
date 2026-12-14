@@ -472,6 +472,38 @@ TEST(DialAddress, RacesInTheCallersOrder) {
   EXPECT_EQ(w.resolver().starts, 0u);
 }
 
+// Canceled from the connection's own on_open, before on_dialed has been
+// called: it never is.
+TEST(Dial, CancelFromOnOpenTellsNothing) {
+  struct Seen {
+    GNIO_Dial * dial = nullptr;
+    GNIO_Result canceled = GNIO_RESULT_COUNT;
+    GNIO_EndReason ended = GNIO_END_OPEN;
+  } seen;
+  World w;
+  FakeSocket * s = w.plan(A4, 5);
+  ASSERT_EQ(w.create(), GNIO_OK);
+  GNIO_DialOptions o = w.options();
+  dialfx::Outcome * out = &w.outcomes.back();
+  o.ctx = &seen;
+  o.handler.on_open = [](GNIO_Conn *, void * ctx) {
+    Seen * seen = static_cast<Seen *>(ctx);
+    seen->canceled = gnio_dial_cancel(seen->dial);
+  };
+  o.handler.on_end = [](GNIO_Conn *, void * ctx, GNIO_EndReason reason) {
+    static_cast<Seen *>(ctx)->ended = reason;
+  };
+  GCU_Socket_Address a = at(A4);
+  ASSERT_EQ(gnio_dial_address(w.dialer, nullptr, &a, 1, &o, &seen.dial),
+      GNIO_OK);
+  w.run(100);
+  EXPECT_EQ(seen.canceled, GNIO_OK);
+  EXPECT_EQ(out->calls, 0);
+  EXPECT_EQ(seen.ended, GNIO_END_LOCAL);
+  EXPECT_EQ(s->closes, 1);
+  EXPECT_EQ(gnio_dialer_outstanding(w.dialer), 0u);
+}
+
 TEST(Dial, CancelStopsEverythingAndTellsNothing) {
   World w;
   w.v6(0, {A6, B6});

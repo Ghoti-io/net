@@ -288,7 +288,10 @@ GNIO_API GNIO_Result gnio_dial_address(GNIO_Dialer * dialer, GCU_Loop * loop,
  *
  * Its lookups are canceled and its attempts are asked to stop; a socket is
  * closed once its attempt has completed, and until then the dialer counts
- * the dial as outstanding.
+ * the dial as outstanding. A cancel from a callback of the dial's own
+ * connection, which can come before `on_dialed` (`on_open` of a dial without
+ * TLS), is as final: the connection is destroyed, its protocol having
+ * `on_end` with ::GNIO_END_LOCAL.
  *
  * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL, a dial already canceled,
  *         or one whose outcome has been told.

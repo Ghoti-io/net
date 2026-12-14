@@ -1473,8 +1473,10 @@ image's compiler, and is recorded with the commit it ran on.
 `GNIO_Dialer` (`dial.h`) connects by name or by address and hands over a
 started `GNIO_Conn`. A dial that cannot start says why at once; one that
 starts has one outcome, told to its `on_dialed` on the loop's thread and never
-from inside the call that made it, unless the dial is canceled first. After
-the outcome there is nothing to cancel.
+from inside the call that made it, unless the dial is canceled first. A
+cancel before `on_dialed` is final wherever it is made from, the connection's
+own `on_open` included, which for a dial without TLS comes first: the
+connection is destroyed. After the outcome there is nothing to cancel.
 
 **Seams.** The dialer reaches the network through two interfaces: a
 `GNIO_Resolver` (`resolve.h`), which answers one address family at a time, and
@@ -2088,6 +2090,7 @@ rules out:
 | `destroy-ignores-remnants` | a dialer is destroyed while a canceled attempt is completing | `Dialer.DestroyIsRefusedWhileALoserIsClosing` |
 | `destroy-in-outcome` | a dialer is destroyed from inside the outcome it is telling | `Dialer.DestroyInsideTheOutcomeIsRefused` |
 | `cancel-after-outcome` | a dial is canceled after its outcome | `Dial.CancelAfterTheOutcomeIsInvalid` |
+| `cancel-from-on-open-told` | a dial canceled from its connection's `on_open` is told its outcome anyway | `Dial.CancelFromOnOpenTellsNothing` |
 | `pressed-budget-not-refused` | a dial is made on a pressed budget | `Dialer.ADialOnAPressedBudgetIsRefused` |
 | `rule-unusable-ignored` | RFC 6724 rule 1 is skipped | `DialSort.AnUnreachableDestinationComesLast` |
 | `rule-matching-scope-ignored` | rule 2 is skipped | `DialSort.MatchingScopeComesFirst` |

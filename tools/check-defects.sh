@@ -2402,6 +2402,15 @@ plant cancel-after-outcome src/dial/dial.c testDial_engine \
   '  if (!d || d->done || d->canceled) {' \
   '  if (!d || d->canceled) {'
 
+# A dial canceled from its connection's on_open is told its outcome anyway.
+plant cancel-from-on-open-told src/dial/dial.c testDial_engine \
+  'Dial.CancelFromOnOpenTellsNothing' \
+  'assert: tests/unit/test_dial_engine.cpp: out->calls == 0' \
+  '  if (d->canceled) {
+    // From one of' \
+  '  if (false) {
+    // From one of'
+
 # A dial is made on a pressed budget.
 plant pressed-budget-not-refused src/dial/dial.c testDial_engine \
   'Dialer.ADialOnAPressedBudgetIsRefused' \
