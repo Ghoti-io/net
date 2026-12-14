@@ -993,7 +993,7 @@ plant drain-time-ignored src/server/server.c testServer \
 # A hand-off reaching its loop after the stop is taken and served.
 plant handoff-after-stop-taken src/server/link.c testServer \
   'ServerHandOff.AHandOffArrivingAfterTheStopIsRefused' \
-  'assert: tests/unit/test_server.cpp: Value of: eventually([&] { return stats_of(f.s).connections == 1; })' \
+  'assert: tests/unit/test_server.cpp: st.refused_stopping == 1u' \
   '  bool stopping = link->loop->stopping;
   if (!stopping) {' \
   '  bool stopping = false;
