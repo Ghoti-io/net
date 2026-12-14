@@ -747,7 +747,8 @@ GNIO_API GNIO_EndReason gnio_conn_end_reason(const GNIO_Conn * conn);
  * server's takes no `host`, a client's requires one (a dial with TLS does
  * this itself). An upgrade as a client refuses the server's plaintext past
  * its go-ahead the same way (RFC 3207, section 4.2: what was learned before
- * TLS is discarded). A client does not resume a session.
+ * TLS is discarded). A client does not resume a session
+ * yet: resumption is planned with connection pooling.
  *
  * May call the protocol back.
  *

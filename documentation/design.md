@@ -1019,8 +1019,9 @@ when the server's bytes run past its go-ahead, as a server refuses a
 client's (RFC 3207, section 4.2), and nothing of them reaches `tls`. A client
 handshake is not counted against a loop's handshake cap, which bounds what
 peers can make this process do. A client's settings name no ticket keys and
-leave `strict_server_name` AUTO, it takes no `status_store`, and it does not
-resume sessions.
+leave `strict_server_name` AUTO, and it takes no `status_store`. A client does
+not resume sessions yet: resumption is planned with connection pooling, which
+will hold them.
 
 **Starting it.** `gnio_conn_start_tls(conn, endpoint, start)` takes a
 reference to the endpoint's current context and starts a `tls` connection
@@ -1519,8 +1520,9 @@ then the families alternate, starting with IPv6 when the first of the sorted
 list is IPv6 (RFC 8305, section 4). Rules 2 to 5, 7 and 9 need to know both
 sources, and decide nothing when either is unknown. Rule 9 compares no further
 than the source's prefix, and says nothing for IPv4 when that prefix is
-unknown. Where the rules tie, the order the resolver gave stands. A dial by
-address keeps the caller's order. No more than 128 addresses of each family are
+unknown. Where the rules tie, IPv6 goes ahead of IPv4, and within a
+family the order the resolver gave stands. A dial by address keeps the caller's
+order and is not sorted. No more than 128 addresses of each family are
 taken for one dial: the bound is per family so that many of one never crowd out
 the other.
 

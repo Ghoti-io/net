@@ -124,7 +124,7 @@ struct Rig {
                   gnio_virtual_clock_clock(vc), &h, ctx, &conn),
         GNIO_OK);
     conn_ = conn;
-    // Cancelled when the fiber destroyed the adapter as it started.
+    // Canceled when the fiber destroyed the adapter as it started.
     GNIO_Result started = gnio_conn_start(conn);
     ASSERT_TRUE(started == GNIO_OK || (done && started == GNIO_ERR_CANCELLED))
         << started;
