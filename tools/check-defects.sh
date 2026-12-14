@@ -1403,6 +1403,15 @@ plant dialer-handshake-time-ignored src/dial/dial.c testDial_tls \
   'dialer->timeouts.handshake_ms, dialer->clock);' \
   '0, dialer->clock);'
 
+# A client's context is built without the revocation store.
+plant client-revocation-store-withheld src/tls/endpoint.c testDial_tls \
+  'DialTls.AClientContextHasTheRevocationStore' \
+  'assert: tests/unit/test_dial_tls.cpp: revocation == store' \
+  '  bool checks_peer = !server
+      || ' \
+  '  bool checks_peer = false
+      || '
+
 # ---- The fiber layer ------------------------------------------------------
 
 # A park or a read is taken on another thread.

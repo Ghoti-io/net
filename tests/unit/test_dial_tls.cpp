@@ -260,6 +260,27 @@ TEST(DialTls, TheDialedNameIsVerified) {
   EXPECT_EQ(server.asked, "");
 }
 
+// A client checks its server's chain, so the revocation store is given to
+// `tls` in a client's context.
+TEST(DialTls, AClientContextHasTheRevocationStore) {
+  GCERT_RevocationStore * store = nullptr;
+  ASSERT_EQ(gcert_revstore_new(nullptr, nullptr, &store), GCERT_OK);
+  GNIO_TlsRef * ref = nullptr;
+  ASSERT_EQ(gnio_tls_ref_create(nullptr, store, nullptr, nullptr, &ref),
+      GNIO_OK);
+  {
+    ClientEndpoint client(false);
+    client.ec.revocation_store = ref;
+    ASSERT_EQ(client.make(), GNIO_OK);
+    const void * status = nullptr;
+    const void * revocation = nullptr;
+    gnio_tls_endpoint_built_stores(client.ep, &status, &revocation);
+    EXPECT_EQ(revocation, store);
+    ASSERT_EQ(gnio_tls_ref_release(ref), GNIO_OK);
+  }
+  gcert_revstore_free(store);
+}
+
 // The dialer's handshake time holds its connections' handshakes: here the
 // peer completes the connect and says nothing.
 TEST(DialTls, TheDialersHandshakeTimeEndsASilentHandshake) {
