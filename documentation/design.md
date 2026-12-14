@@ -909,7 +909,9 @@ service is not passed sockets this way, and the call is
 
 **PROXY listeners.** A listener with `proxy_protocol` takes a connection
 only from a source on its list (prefixes; an IPv4 prefix also matches the
-IPv4-mapped form). The header is required: the first bytes are read, under
+IPv4-mapped form). The rule is public as `gnio_prefix_match`, so that a
+protocol which decides for itself whether a peer is a trusted proxy applies
+the one the caps and the PROXY sources do. The header is required: the first bytes are read, under
 `proxy_header_ms`, into a buffer that grows to a version 2 header's stated
 length (at most 16 + 65,535 bytes), and bytes that are not a valid header
 close the connection (`refused_header`). They are never taken for a client
@@ -1700,6 +1702,8 @@ rules out:
 | `shed-counted-after-reset` | a shed connection is counted after its reset | the same |
 | `shed-inheritable` | a shed descriptor is accepted without close-on-exec | the same |
 | `proxy-from-unlisted-source` | a source list's prefix is compared only to its last whole byte, so a source one bit outside a /9 is taken | `ServerProxy.ASourceOneBitOutsideItsPrefixIsRefused` |
+| `prefix-mapped-not-matched` | an IPv4 prefix no longer matches the IPv4-mapped form of its addresses | `PrefixMatch.AnIPv4PrefixMatchesItsAddressesAndTheirMappedForm` |
+| `prefix-length-unchecked` | a prefix longer than its family's addresses compares the bytes past them | `PrefixMatch.WhatCannotBeAPrefixMatchesNothing` |
 | `proxy-unnamed-client-per-address` | a header naming no client is counted against the proxy's address under the per-address cap | `ServerProxy.HeadersNamingNoClientAreCountedAgainstTheProxy` |
 | `proxy-sniffed` | bytes that are not a PROXY header are taken for a client that sent none | `ServerProxy.ANoHeaderConnectionIsRefusedNotGuessed` |
 | `timer-leaked-per-connection` | a closed connection's timer is left running, and holds its state until it fires | `ServerTimers.AnEndedConnectionLeavesNoTimer` |

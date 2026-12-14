@@ -236,11 +236,6 @@ GNIO_INTERNAL_API GNIO_AcceptError gnio_accept_classify_posix(int error);
  *  on every platform, so that its table is tested everywhere. */
 GNIO_INTERNAL_API GNIO_AcceptError gnio_accept_classify_winsock(int error);
 
-/** Whether @p a lies in one of @p list's prefixes (IPv4-mapped addresses
- *  matching IPv4 prefixes). */
-GNIO_INTERNAL_API bool gnio_prefix_match(const GNIO_AddressPrefix * list,
-    size_t count, const GCU_Socket_Address * a);
-
 /** A loop's link list changed, or its listeners did: see whether a stopping
  *  loop has drained. On the loop's thread. */
 GNIO_INTERNAL_API void gnio_loop_check_drained(GNIO_Loop * loop);

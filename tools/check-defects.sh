@@ -738,6 +738,21 @@ plant proxy-from-unlisted-source src/server/server.c testServer \
   '  unsigned rest = bits % 8;
   if (rest < 8) {'
 
+# An IPv4 prefix no longer matches the IPv4-mapped form of its addresses, so
+# a proxy reaching a dual-stack listener over IPv4 is not on its own list.
+plant prefix-mapped-not-matched src/server/server.c testCaps \
+  'PrefixMatch.AnIPv4PrefixMatchesItsAddressesAndTheirMappedForm' \
+  'assert: tests/unit/test_caps.cpp: Value of: in(p, "::ffff:192.0.2.200")' \
+  '  if (a->family == GCU_SOCKET_IPV6 && memcmp(a->bytes, mapped, 12) == 0) {' \
+  '  if (false && memcmp(a->bytes, mapped, 12) == 0) {'
+
+# A caller's prefix longer than an address compares bytes past it.
+plant prefix-length-unchecked src/server/server.c testCaps \
+  'PrefixMatch.WhatCannotBeAPrefixMatchesNothing' \
+  'assert: tests/unit/test_caps.cpp: Value of: ghotiio_net_0_gnio_prefix_match(&too_long, 1, &a)' \
+  '    if (p->bits > prefix_width(p)) {' \
+  '    if (p->bits > 4096) {'
+
 # A header naming no client (UNKNOWN, LOCAL, a Unix-socket address) is
 # counted against the proxy's address under the per-address cap, so a proxy
 # sending more than 256 such connections is refused.

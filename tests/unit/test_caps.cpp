@@ -213,3 +213,70 @@ int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }
+
+namespace {
+
+GNIO_AddressPrefix prefix(const char * text, unsigned bits) {
+  GNIO_AddressPrefix p = {};
+  EXPECT_EQ(gcu_socket_address_parse(&p.address, text, 0), GCU_SOCKET_OK);
+  p.bits = bits;
+  return p;
+}
+
+bool in(const GNIO_AddressPrefix & p, const char * text) {
+  GCU_Socket_Address a = {};
+  EXPECT_EQ(gcu_socket_address_parse(&a, text, 1234), GCU_SOCKET_OK);
+  return gnio_prefix_match(&p, 1, &a);
+}
+
+} // namespace
+
+TEST(PrefixMatch, AnIPv4PrefixMatchesItsAddressesAndTheirMappedForm) {
+  GNIO_AddressPrefix p = prefix("192.0.2.0", 24);
+  EXPECT_TRUE(in(p, "192.0.2.200"));
+  EXPECT_TRUE(in(p, "::ffff:192.0.2.200"));
+  EXPECT_FALSE(in(p, "192.0.3.1"));
+  EXPECT_FALSE(in(p, "::ffff:192.0.3.1"));
+  EXPECT_FALSE(in(p, "2001:db8::c000:2c8"));
+}
+
+TEST(PrefixMatch, TheLengthIsComparedToTheBit) {
+  GNIO_AddressPrefix nine = prefix("10.128.0.0", 9);
+  EXPECT_TRUE(in(nine, "10.255.255.255"));
+  EXPECT_FALSE(in(nine, "10.127.0.1"));
+  EXPECT_TRUE(in(prefix("192.0.2.1", 32), "192.0.2.1"));
+  EXPECT_FALSE(in(prefix("192.0.2.1", 32), "192.0.2.2"));
+  EXPECT_TRUE(in(prefix("2001:db8::", 33), "2001:db8:7fff::1"));
+  EXPECT_FALSE(in(prefix("2001:db8::", 33), "2001:db8:8000::1"));
+  EXPECT_TRUE(in(prefix("::1", 128), "::1"));
+  EXPECT_FALSE(in(prefix("::1", 128), "::2"));
+}
+
+TEST(PrefixMatch, AnIPv6PrefixDoesNotMatchAnIPv4Address) {
+  EXPECT_FALSE(in(prefix("::", 0), "192.0.2.1"));
+  EXPECT_TRUE(in(prefix("::", 0), "::ffff:192.0.2.1"));
+  EXPECT_TRUE(in(prefix("0.0.0.0", 0), "192.0.2.1"));
+  EXPECT_FALSE(in(prefix("0.0.0.0", 0), "2001:db8::1"));
+}
+
+TEST(PrefixMatch, AnyOfTheListMatches) {
+  GNIO_AddressPrefix list[2] = {prefix("10.0.0.0", 8), prefix("2001:db8::", 32)};
+  GCU_Socket_Address a = {};
+  ASSERT_EQ(gcu_socket_address_parse(&a, "2001:db8::9", 0), GCU_SOCKET_OK);
+  EXPECT_TRUE(gnio_prefix_match(list, 2, &a));
+  EXPECT_FALSE(gnio_prefix_match(list, 1, &a));
+}
+
+TEST(PrefixMatch, WhatCannotBeAPrefixMatchesNothing) {
+  GCU_Socket_Address a = {};
+  ASSERT_EQ(gcu_socket_address_parse(&a, "::1", 0), GCU_SOCKET_OK);
+  GNIO_AddressPrefix too_long = prefix("::1", 160);
+  EXPECT_FALSE(gnio_prefix_match(&too_long, 1, &a));
+  GNIO_AddressPrefix none = prefix("::1", 0);
+  none.address.family = static_cast<GCU_Socket_Family>(99);
+  EXPECT_FALSE(gnio_prefix_match(&none, 1, &a));
+  EXPECT_FALSE(gnio_prefix_match(nullptr, 1, &a));
+  EXPECT_FALSE(gnio_prefix_match(nullptr, 0, &a));
+  GNIO_AddressPrefix all = prefix("::", 0);
+  EXPECT_FALSE(gnio_prefix_match(&all, 1, nullptr));
+}

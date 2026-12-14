@@ -214,6 +214,13 @@ static bool v4_bytes(const GCU_Socket_Address * a, uint8_t out[4]) {
   return false;
 }
 
+/* How many bits an address of the prefix's family has; 0 for no family. */
+static unsigned prefix_width(const GNIO_AddressPrefix * p) {
+  return p->address.family == GCU_SOCKET_IPV4 ? 32
+      : p->address.family == GCU_SOCKET_IPV6  ? 128
+                                              : 0;
+}
+
 static bool bits_equal(const uint8_t * a, const uint8_t * b, unsigned bits) {
   unsigned whole = bits / 8;
   if (memcmp(a, b, whole) != 0) {
@@ -229,8 +236,14 @@ static bool bits_equal(const uint8_t * a, const uint8_t * b, unsigned bits) {
 
 bool gnio_prefix_match(const GNIO_AddressPrefix * list, size_t count,
     const GCU_Socket_Address * a) {
+  if (!list || !a) {
+    return false;
+  }
   for (size_t i = 0; i < count; i++) {
     const GNIO_AddressPrefix * p = &list[i];
+    if (p->bits > prefix_width(p)) {
+      continue;
+    }
     if (p->address.family == GCU_SOCKET_IPV4) {
       uint8_t v4[4];
       if (v4_bytes(a, v4) && bits_equal(v4, p->address.bytes, p->bits)) {
@@ -250,9 +263,7 @@ static bool prefixes_valid(const GNIO_AddressPrefix * list, size_t count) {
     return false;
   }
   for (size_t i = 0; i < count; i++) {
-    unsigned max = list[i].address.family == GCU_SOCKET_IPV4 ? 32
-        : list[i].address.family == GCU_SOCKET_IPV6         ? 128
-                                                            : 0;
+    unsigned max = prefix_width(&list[i]);
     if (max == 0 || list[i].bits > max) {
       return false;
     }

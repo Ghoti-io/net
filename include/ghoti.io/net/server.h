@@ -88,6 +88,23 @@ typedef struct GNIO_AddressPrefix {
   unsigned bits;              ///< 0 to 32 for IPv4, 0 to 128 for IPv6.
 } GNIO_AddressPrefix;
 
+/**
+ * @brief Whether an address lies in one of a list of prefixes: the rule a
+ *        server applies to `proxy_sources` and `forwarders`.
+ *
+ * An IPv4 prefix matches an IPv4 address and its IPv4-mapped IPv6 form. An
+ * IPv6 prefix matches only an address of the IPv6 family. Neither the port
+ * nor the zone is compared. A prefix that cannot be one (no family, or more
+ * bits than the family's addresses have) matches nothing.
+ *
+ * @param list The prefixes. May be NULL when @p count is 0.
+ * @param count How many.
+ * @param address The address. NULL matches nothing.
+ * @return Whether any prefix holds the address.
+ */
+GNIO_API bool gnio_prefix_match(const GNIO_AddressPrefix * list, size_t count,
+    const GCU_Socket_Address * address);
+
 /** @brief Who a connection is with, as `on_accept` and gnio_conn_info()
  *         report it. */
 typedef struct GNIO_ConnInfo {
