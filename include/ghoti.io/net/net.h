@@ -35,6 +35,7 @@
 #include <ghoti.io/net/conn.h>
 #include <ghoti.io/net/core.h>
 #include <ghoti.io/net/dial.h>
+#include <ghoti.io/net/fiber.h>
 #include <ghoti.io/net/inherit.h>
 #include <ghoti.io/net/libver.h>
 #include <ghoti.io/net/observe.h>

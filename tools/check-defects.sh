@@ -1219,6 +1219,71 @@ plant dial-tls-not-started src/dial/dial.c testDial_tls \
   '  if (false) {
     // The handshake follows'
 
+# ---- The fiber layer ------------------------------------------------------
+
+# A park or a read is taken on another thread.
+plant fiber-resumed-off-thread src/fiber/fiber.c testFiber \
+  'Fiber.ParkOffTheLoopThreadIsRefused' \
+  'assert: tests/unit/test_fiber.cpp: parked == GNIO_ERR_INVALID' \
+  '  return fc->seen && gcu_thread_get_current_id() == fc->thread;' \
+  '  return fc->seen;'
+
+# An adapter is destroyed with a fiber parked on it.
+plant fiber-destroy-parked src/fiber/fiber.c testFiber \
+  'Fiber.DestroyWhileParkedIsRefused' \
+  'assert: tests/unit/test_fiber.cpp: refused == GNIO_ERR_REFUSED' \
+  '  if (fc->parked) {
+    return GNIO_ERR_REFUSED;
+  }' \
+  ''
+
+# A wake is believed without looking.
+plant fiber-false-wake src/fiber/fiber.c testFiber \
+  'Fiber.WakeWithoutTheConditionParksAgain' \
+  'assert: tests/unit/test_fiber.cpp: Value of: returned' \
+  '    if (r != GNIO_OK) {
+      return r;
+    }' \
+  '    if (r != GNIO_OK) {
+      return r;
+    }
+    *out_why = GNIO_FIBER_WAKE_READY;
+    return GNIO_OK;'
+
+# The park is counted over as soon as it is woken, and its record with the
+# adapter can be freed before the fiber has left it.
+plant fiber-timer-freed-early src/fiber/fiber.c testFiber \
+  'Fiber.ParkRecordOutlivesTheWait' \
+  'assert: tests/unit/test_fiber.cpp: refused == GNIO_ERR_REFUSED' \
+  '    fc->woken = true;' \
+  '    fc->woken = true;
+    fc->parked = false;'
+
+# The adapter is freed under the callbacks still to come.
+plant fiber-freed-inside-callback src/fiber/fiber.c testFiber \
+  'Fiber.DestroyedInTheStartItIsFreedAfterTheCallbacks' \
+  'assert: tests/unit/test_fiber.cpp: Value of: freed_at_once' \
+  '    gnio_conn_destroy(fc->conn);
+  } else if (!fc->calling) {' \
+  '    gnio_conn_destroy(fc->conn);
+    free_adapter(fc);
+  } else if (!fc->calling) {'
+
+# What arrives is buffered without bound.
+plant fiber-unbounded src/fiber/fiber.c testFiber \
+  'Fiber.WhatIsBufferedIsBounded' \
+  'assert: tests/unit/test_fiber.cpp: sizes == std::vector<size_t>(4, 8)' \
+  '  } else if (fc->held >= fc->bound && !fc->paused) {' \
+  '  } else if (false) {'
+
+# The loop's scheduler leaves a woken fiber to its deadline.
+plant fiber-loop-wake-ignored src/fiber/scheduler_loop.c testFiber \
+  'Fiber.TheLoopSchedulerResumesOnBytesAndTheDeadline' \
+  'assert: tests/unit/test_fiber.cpp: Value of: loop.until([&] { return v.done; })' \
+  '  (void)gcu_loop_timer_cancel(ctx, &park->timer);' \
+  '  (void)ctx;
+  (void)park;'
+
 # ---- TLS (each with the test that catches it) ------------------------------
 
 # An upgrade carries on with bytes that came after the command.

@@ -1685,6 +1685,14 @@ const GNIO_ConnInfo * gnio_conn_observed_info(const GNIO_Conn * c) {
   return c && c->observer.dialed ? &c->observer.info : NULL;
 }
 
+const GNIO_Clock * gnio_conn_clock(const GNIO_Conn * c) {
+  return &c->clock;
+}
+
+size_t gnio_conn_hold_bytes(const GNIO_Conn * c) {
+  return c->hold_cap;
+}
+
 void gnio_conn_hold(GNIO_Conn * c) {
   enter(c);
 }

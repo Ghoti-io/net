@@ -12,8 +12,8 @@ suite](https://github.com/Ghoti-io/suite).
 
 **In progress.** Built so far: the limits, the memory budget, the clocks,
 connections with their streams, the scripted transport a protocol is tested
-on, listening, dialing by name or address, and TLS in both roles. Fibers,
-connection pooling and dialing through a proxy are not implemented yet. No interface is stable until the
+on, listening, dialing by name or address, TLS in both roles, and fibers.
+Connection pooling and dialing through a proxy are not implemented yet. No interface is stable until the
 suite's first release.
 
 ## Scope
@@ -174,6 +174,9 @@ drive.
   a connector: by default the system's resolver (`gnio_resolver_system`) and
   sockets on the event loop, or the scripted ones of `script.h`; with TLS from
   the first byte on request. `examples/dial.c` shows it.
+- `fiber.h`: `GNIO_FiberConn`, a connection used from a fiber that parks
+  until it is readable or writable or a deadline passes, under the caller's
+  scheduler or the one over a cutil loop.
 - `inherit.h`: `gnio_inherited_from_environment`, the listening sockets a
   service manager passed (`LISTEN_FDS`, `LISTEN_FDNAMES`), taken only when
   `LISTEN_PID` (and, on Linux, `LISTEN_PIDFDID`) names this process.

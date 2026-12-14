@@ -88,6 +88,12 @@ GNIO_INTERNAL_API void gnio_conn_set_observer(GNIO_Conn * conn,
 GNIO_INTERNAL_API const GNIO_ConnInfo * gnio_conn_observed_info(
     const GNIO_Conn * conn);
 
+/** The clock the connection was made with. */
+GNIO_INTERNAL_API const GNIO_Clock * gnio_conn_clock(const GNIO_Conn * conn);
+
+/** Its `hold_bytes`. */
+GNIO_INTERNAL_API size_t gnio_conn_hold_bytes(const GNIO_Conn * conn);
+
 /** Keep @p conn from being freed until gnio_conn_unhold(), though its
  *  protocol destroys it. */
 GNIO_INTERNAL_API void gnio_conn_hold(GNIO_Conn * conn);

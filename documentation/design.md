@@ -3,8 +3,8 @@
 **Status:** in progress. Streams, memory, deadlines, the test seam, the
 server (listening, the hand-off to event loops, the caps, the PROXY protocol,
 stop and destroy), TLS in both roles and dialing by name or address are
-built; *What exists* lists them. Everything else here (hops, pooling and
-fibers) is design, built in later stages.
+built, and so are fibers; *What exists* lists them. Everything else here
+(hops and pooling) is design, built in later stages.
 
 ## Purpose
 
@@ -1557,6 +1557,54 @@ one). A dial by address has no name, so TLS needs `tls_host`. The endpoint's
 role is checked at the call: a server's is `GNIO_ERR_INVALID` for a dial, and
 a client's for a listener.
 
+## Fibers
+
+`fiber.h` lets code written as one sequence wait on a connection by parking a
+fiber instead of returning from a callback. A `GNIO_FiberConn` is the
+connection's protocol: it is given as the handler of `gnio_conn_create`, of a
+dial or of an `on_accept`, and at the first callback it calls the caller's
+start function, which creates a fiber and switches to it. That callback is
+`on_open`, or `on_end` for a handshake that failed, so a start always comes
+and always finds what happened.
+
+**The scheduler is the caller's.** `GNIO_FiberScheduler` is two functions,
+`park` (suspend the running fiber until woken or a delay passes) and `wake`.
+The library knows nothing else about fibers, so the adapter builds where
+cutil has none. `wake` is called from inside a callback of the connection and
+must not switch to the fiber before it returns: the connection's callbacks do
+not nest. It is called at most once per park, and `park` may also return
+early, because **the condition is checked again after every resume**: a
+fiber is never told a connection is readable or writable when it is not.
+
+`gnio_fiber_scheduler_loop` is the scheduler over a cutil loop: a park is a
+loop timer the fiber waits on with `gcu_loop_fiber_wait`, and a wake cancels
+it. The record of a park lives in the `GNIO_FiberConn` and must stay valid
+until that wait returns, which is why a fiber woken but not yet resumed still
+counts as parked and `gnio_fiber_conn_destroy` is `GNIO_ERR_REFUSED`. Where
+cutil has no fibers or no loop it is `GNIO_ERR_UNSUPPORTED`.
+
+**What holds.** `GNIO_FIBER_READABLE`: bytes are buffered, or the peer's end
+of stream has come, or the connection has ended. `GNIO_FIBER_WRITABLE`:
+`gnio_conn_output_room` is above zero, or the connection has ended. A park
+also ends at its deadline, a time on the connection's clock. The wake reason
+says which: ready, deadline or ended.
+
+**The buffer.** Bytes arrive in callbacks and are read by the fiber later, so
+they are copied. At `GNIO_Limits.hold_bytes` buffered the adapter pauses
+reading, and resumes once a read brings it below: a peer is held back by a
+fiber that does not read, as by a protocol that pauses. One delivery may pass
+the bound.
+
+**One thread.** cutil's fibers do not move between threads, and a connection's
+callbacks run on one. The adapter records it at the first callback; a park or
+a read on another thread is `GNIO_ERR_INVALID` and touches nothing.
+
+**Ownership.** From its first callback the connection is the adapter's: it is
+destroyed when it ends, and by `gnio_fiber_conn_destroy`, which ends it first
+if need be. The adapter outlives it, so what was read before the end can
+still be taken. Destroyed from inside the start function, the adapter is freed
+once the connection's last callback has returned.
+
 ## Observability
 
 A server keeps counts and reports each connection's end. Both say what
@@ -2065,6 +2113,13 @@ rules out:
 | `client-status-store-accepted` | a client's endpoint takes a `status_store` | `DialTls.AClientEndpointTakesNoServerSettings` |
 | `dial-endpoint-not-held` | a dial does not hold its endpoint | `DialTls.ADialHoldsItsEndpoint` |
 | `dial-tls-not-started` | a dial with TLS hands over a connection in plaintext | `DialTls.CompletesAgainstAListener` |
+| `fiber-resumed-off-thread` | a park or a read is taken on another thread | `Fiber.ParkOffTheLoopThreadIsRefused` |
+| `fiber-destroy-parked` | an adapter is destroyed with a fiber parked on it | `Fiber.DestroyWhileParkedIsRefused` |
+| `fiber-false-wake` | a wake is believed without checking the condition | `Fiber.WakeWithoutTheConditionParksAgain` |
+| `fiber-timer-freed-early` | a woken fiber counts as out of its park, so the record can be freed before its wait returns | `Fiber.ParkRecordOutlivesTheWait` |
+| `fiber-freed-inside-callback` | the adapter is freed under the callbacks still to come | `Fiber.DestroyedInTheStartItIsFreedAfterTheCallbacks` |
+| `fiber-unbounded` | what arrives is buffered without bound | `Fiber.WhatIsBufferedIsBounded` |
+| `fiber-loop-wake-ignored` | the loop's scheduler leaves a woken fiber to its deadline | `Fiber.TheLoopSchedulerResumesOnBytesAndTheDeadline` |
 
 ## Sources
 
