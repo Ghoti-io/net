@@ -825,13 +825,23 @@ static GNIO_Result listener_prepare(GNIO_Server * s,
   return GNIO_OK;
 }
 
+static void close_native(GCU_Socket_Native native) {
+#ifdef _WIN32
+  (void)closesocket(native);
+#else
+  (void)close(native);
+#endif
+}
+
 /*
  * Give a prepared listener its socket, already listening, and start
- * accepting on the first loop that can. On failure the listener is freed and
- * the socket is the caller's still.
+ * accepting on the first loop that can. @p replaced, when not NULL, is the
+ * caller's handle to the same socket, closed once nothing can fail. On
+ * failure the listener is freed and the socket is the caller's still.
  */
 static GNIO_Result listener_start(GNIO_Server * s, GNIO_Listener * l,
-    GCU_Socket * sock, GNIO_Listener ** out) {
+    GCU_Socket * sock, const GCU_Socket_Native * replaced,
+    GNIO_Listener ** out) {
   l->sock = sock;
   (void)gcu_socket_local_address(sock, &l->address);
   lock(s);
@@ -864,9 +874,17 @@ static GNIO_Result listener_start(GNIO_Server * s, GNIO_Listener * l,
   }
   *tail = l;
   s->listener_count++;
-  unlock(s);
+  // Both before the lock is let go, which closing the listener takes: its
+  // on_closed finds them done, however soon it comes.
   if (out) {
     *out = l;
+  }
+  if (replaced) {
+    close_native(*replaced);
+  }
+  unlock(s);
+  if (s->listen_returning) {
+    s->listen_returning(s);
   }
   return GNIO_OK;
 }
@@ -919,7 +937,7 @@ GNIO_Result gnio_server_listen(GNIO_Server * s,
     r = listener_prepare(s, c, &l);
   }
   if (r == GNIO_OK) {
-    r = listener_start(s, l, sock, out);
+    r = listener_start(s, l, sock, NULL, out);
   }
   if (r != GNIO_OK) {
     (void)gcu_socket_close(sock);
@@ -988,14 +1006,6 @@ static GNIO_Result duplicate_native(GCU_Socket_Native native,
   return GNIO_OK;
 }
 
-static void close_native(GCU_Socket_Native native) {
-#ifdef _WIN32
-  (void)closesocket(native);
-#else
-  (void)close(native);
-#endif
-}
-
 GNIO_Result gnio_server_adopt_listener(GNIO_Server * s,
     GCU_Socket_Native native, GCU_Socket_Family family,
     const GNIO_ListenerConfig * c, GNIO_Listener ** out) {
@@ -1034,13 +1044,13 @@ GNIO_Result gnio_server_adopt_listener(GNIO_Server * s,
     free_listener(s, l);
     return r;
   }
-  r = listener_start(s, l, sock, out);
+  // The caller's handle goes with the start: the socket is the server's then,
+  // through its copy.
+  r = listener_start(s, l, sock, &native, out);
   if (r != GNIO_OK) {
     (void)gcu_socket_close(sock); // the copy
-    return r;
   }
-  close_native(native); // the server's now, through its copy
-  return GNIO_OK;
+  return r;
 }
 
 GNIO_Result gnio_listener_address(const GNIO_Listener * l,

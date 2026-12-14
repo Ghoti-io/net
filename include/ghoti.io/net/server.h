@@ -161,6 +161,11 @@ typedef GNIO_Result (*GNIO_AcceptCallback)(void * ctx,
  * ::GNIO_ERR_REFUSED until it has returned, so every listener's call has
  * returned once a destroy succeeds. `listener` itself stays valid until then.
  *
+ * The call may come before the listen that made the listener has returned
+ * (on another thread, or for a listener whose first accept fails), but never
+ * before that listen has written `out_listener` and, for
+ * gnio_server_adopt_listener(), closed the caller's handle.
+ *
  * @param ctx `GNIO_ListenerConfig.ctx`.
  * @param listener The listener.
  */

@@ -3660,6 +3660,72 @@ TEST(ListenerClosed, ListeningAgainFromALoopsDestroyUsesAnotherLoop) {
   EXPECT_EQ(f.peer(0)->info.loop, other->loop);
 }
 
+namespace {
+
+// A listen held between the start of its listener and its return until that
+// listener, whose first accept fails, has been told as closed.
+Fixture * g_returning;
+
+void until_told(GNIO_Server *) {
+  EXPECT_TRUE(eventually([] { return g_returning->closed_calls.load() >= 1; }));
+}
+
+void told_before_the_return(Fixture & f) {
+  f.make();
+  f.add_loop();
+  g_returning = &f;
+  f.s->listen_returning = until_told;
+  f.s->accept_start = failing_accept;
+#ifdef _WIN32
+  g_accept_errno = 10038; // WSAENOTSOCK
+#else
+  g_accept_errno = EBADF;
+#endif
+  g_accept_fail = 1;
+}
+
+} // namespace
+
+TEST(ListenerClosed, NotToldBeforeListenHasGivenTheListener) {
+  std::atomic<bool> given{false};
+  GNIO_Listener * l = nullptr;
+  Fixture f;
+  told_before_the_return(f);
+  f.on_closed_hook = [&](GNIO_Listener * closed) { given = l == closed; };
+  GNIO_ListenerConfig c = f.listener_config();
+  GCU_Socket_Address at;
+  ASSERT_EQ(gcu_socket_address_parse(&at, "127.0.0.1", 0), GCU_SOCKET_OK);
+  ASSERT_EQ(gnio_server_listen(f.s, &at, &c, &l), GNIO_OK);
+  EXPECT_TRUE(given.load());
+}
+
+TEST(ListenerClosed, NotToldBeforeAdoptHasClosedTheHandle) {
+  std::atomic<int> open_when_told{-1};
+  std::atomic<bool> given{false};
+  GNIO_Listener * l = nullptr;
+  Fixture f;
+  told_before_the_return(f);
+  ClientSocket fd = native_listener(AF_INET, true);
+  ASSERT_NE(fd, CLIENT_INVALID);
+  GCU_Socket_Native native = static_cast<GCU_Socket_Native>(fd);
+  auto open_still = [native] {
+    sockaddr_storage name;
+    socklen_t length = sizeof name;
+    return getsockname(native, reinterpret_cast<sockaddr *>(&name), &length)
+        == 0;
+  };
+  ASSERT_TRUE(open_still());
+  f.on_closed_hook = [&](GNIO_Listener * closed) {
+    open_when_told = open_still() ? 1 : 0;
+    given = l == closed;
+  };
+  GNIO_ListenerConfig c = f.listener_config();
+  ASSERT_EQ(gnio_server_adopt_listener(f.s, native, GCU_SOCKET_IPV4, &c, &l),
+      GNIO_OK);
+  EXPECT_EQ(open_when_told.load(), 0);
+  EXPECT_TRUE(given.load());
+}
+
 // A connection's link can be freed while a callback of the connection is still
 // running: here its loop is destroyed from inside on_end, itself run by a call
 // made outside the loop's run. The listener is told once that call is over.

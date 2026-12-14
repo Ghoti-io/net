@@ -825,10 +825,12 @@ plant adopt-closes-callers-socket src/server/server.c testServer \
   'ServerAdopt.ARefusalLeavesTheSocketOpenAndTheCallers' \
   'assert: tests/unit/test_server.cpp: Value of: still_open(fd)' \
   '    (void)gcu_socket_close(sock); // the copy
-    return r;' \
+  }
+  return r;' \
   '    (void)gcu_socket_close(sock); // the copy
     close_native(native);
-    return r;'
+  }
+  return r;'
 
 # Inherited descriptors.
 
@@ -1784,6 +1786,44 @@ plant listener-start-tries-one-loop src/server/server.c testServer \
     }
     r = GNIO_ERR_IO;
     break;'
+
+# The caller's variable is written once the listener may already be closed.
+plant listener-given-after-the-unlock src/server/server.c testServer \
+  'ListenerClosed.NotToldBeforeListenHasGivenTheListener' \
+  'assert: tests/unit/test_server.cpp: Value of: given.load()' \
+  '  if (out) {
+    *out = l;
+  }
+  if (replaced) {' \
+  '  if (replaced) {' \
+  '    s->listen_returning(s);
+  }
+  return GNIO_OK;' \
+  '    s->listen_returning(s);
+  }
+  if (out) {
+    *out = l;
+  }
+  return GNIO_OK;'
+
+# The caller's handle is closed once the listener may already be.
+plant adopted-handle-closed-after-the-unlock src/server/server.c testServer \
+  'ListenerClosed.NotToldBeforeAdoptHasClosedTheHandle' \
+  'assert: tests/unit/test_server.cpp: open_when_told.load() == 0' \
+  '  if (replaced) {
+    close_native(*replaced);
+  }
+  unlock(s);' \
+  '  unlock(s);' \
+  '    s->listen_returning(s);
+  }
+  return GNIO_OK;' \
+  '    s->listen_returning(s);
+  }
+  if (replaced) {
+    close_native(*replaced);
+  }
+  return GNIO_OK;'
 
 # ---- The fiber layer ------------------------------------------------------
 

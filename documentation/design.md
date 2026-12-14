@@ -895,7 +895,8 @@ post that starts the listener can still fail after the adoption (no loop
 attached, a stop begun, every loop being destroyed). The start goes to the
 first loop that takes it, since a loop being destroyed refuses it before the
 server has learned that it is going. Only once the
-listener has started is the caller's handle closed; the server holds the
+listener has started is the caller's handle closed (before `on_closed` can
+come, as `out_listener` is written before it can); the server holds the
 socket through its copy. A listener is closed by the
 stop (or by a fatal accept error) once nothing of it is in flight, and stays
 in the server's list until the server is destroyed, so that a connection may
@@ -2044,6 +2045,8 @@ rules out:
 | `listener-closed-inside-a-callback` | a connection does not keep its listener waiting until its own callbacks are over | `ListenerClosed.ToldAfterEveryCallbackOfItsConnections` |
 | `listener-closed-before-failed-event` | a failed listener is told as closed before it is reported failed | `ListenerClosed.ToldAfterTheListenerFailed` |
 | `listener-start-tries-one-loop` | a loop being destroyed refuses a listener's start and no other loop is tried | `ListenerClosed.ListeningAgainFromALoopsDestroyUsesAnotherLoop` |
+| `listener-given-after-the-unlock` | `out_listener` is written after the listener may have been told as closed | `ListenerClosed.NotToldBeforeListenHasGivenTheListener` |
+| `adopted-handle-closed-after-the-unlock` | the caller's handle is closed after the listener may have been told as closed | `ListenerClosed.NotToldBeforeAdoptHasClosedTheHandle` |
 | `stop-waits-on-connection` | the drain time passes and no connection is ended | `ServerStop.TheDrainTimeEndsEveryConnection` |
 | `drain-time-ignored` | the drain timer is started at 0 ms, so a stop ends every connection at once | `ServerStop.ADrainStillServesAndEndsAtItsTime` |
 | `handoff-after-stop-taken` | a hand-off reaching its loop after the stop is taken and served | `ServerHandOff.AHandOffArrivingAfterTheStopIsRefused` |

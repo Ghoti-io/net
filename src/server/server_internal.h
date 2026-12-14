@@ -174,6 +174,10 @@ struct GNIO_Server {
   // How a connection shed from the backlog is reset and closed, after it
   // was counted: gnio_server_shed_close(); a test wraps it to see the order.
   void (*shed_close)(GNIO_Server * server, intptr_t handle);
+  // Called, when not NULL, by a listen that has started its listener, after
+  // letting go of the lock and before returning; a test waits there for what
+  // the listener's loop does meanwhile.
+  void (*listen_returning)(GNIO_Server * server);
 };
 
 /* ---- The link (link.c) -------------------------------------------------- */
