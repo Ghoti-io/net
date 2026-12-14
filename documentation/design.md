@@ -1506,8 +1506,9 @@ listeners' connections use, but the connection over it is the caller's:
 loop. A dialer may allocate from a server's budget; that server then cannot be
 destroyed until the dialer is and every dialed connection has been destroyed.
 
-**Names.** A name is 1 to 253 bytes after one trailing dot is dropped, every
-byte visible ASCII: an internationalized name is dialed as its A-labels
+**Names.** A name is 1 to 253 bytes after one trailing dot is dropped, with no
+empty label, every byte visible ASCII (the name given to TLS is held to the
+same, and is the form a pool key keeps): an internationalized name is dialed as its A-labels
 (RFC 5890, section 2.3.2.1), and converting it is the caller's. An IPv4
 literal, or an IPv6 literal in brackets, is dialed without asking the
 resolver; an IPv6 literal without brackets is invalid, since a port could not
@@ -2127,6 +2128,8 @@ rules out:
 | `socket-error-dropped` | a socket the system would not make is reported without its error | `DialLoop.ASocketTheHostWillNotGiveIsALocalFailure` |
 | `local-failure-reads-unreachable` | a host out of descriptors reads as an unreachable destination | `DialLoop.ASocketTheHostWillNotGiveIsALocalFailure` |
 | `connect-error-dropped` | a failed connect's error is not passed on | `DialLoop.AConnectThatFailsAtOnceSaysWhy` |
+| `empty-label-dialed` | a name with an empty label is dialed | `DialOptions.ANameWithAnEmptyLabelIsRefused` |
+| `pool-key-tls-name-raw` | a pool key keeps the TLS name as written, its trailing dot with it | `PoolKey.HoldsTheNameTlsIsGiven` |
 | `pressed-budget-not-refused` | a dial is made on a pressed budget | `Dialer.ADialOnAPressedBudgetIsRefused` |
 | `rule-unusable-ignored` | RFC 6724 rule 1 is skipped | `DialSort.AnUnreachableDestinationComesLast` |
 | `rule-matching-scope-ignored` | rule 2 is skipped | `DialSort.MatchingScopeComesFirst` |

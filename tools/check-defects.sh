@@ -1334,6 +1334,20 @@ plant connect-error-dropped src/dial/connector.c testDial_loop \
   '        op->result.status == GCU_LOOP_ERR_OS ? op->result.os_error : 0, t);' \
   '        0, t);'
 
+# A name with an empty label is dialed.
+plant empty-label-dialed src/dial/dial.c testDial_engine \
+  'DialOptions.ANameWithAnEmptyLabelIsRefused' \
+  'assert: tests/unit/test_dial_engine.cpp: ghotiio_net_0_gnio_dial_name(w.dialer, nullptr, name, std::strlen(name), 80, &o, nullptr) == GNIO_ERR_INVALID' \
+  '  return memchr(text, '\'':'\'', len) || !labels_ok(name, len) ? GNIO_ERR_INVALID' \
+  '  return memchr(text, '\'':'\'', len) ? GNIO_ERR_INVALID'
+
+# A pool key keeps the TLS name as written, its trailing dot with it.
+plant pool-key-tls-name-raw src/dial/dial.c testDial_engine \
+  'PoolKey.HoldsTheNameTlsIsGiven' \
+  'assert: tests/unit/test_dial_engine.cpp: b.tls_host == "sni.example"' \
+  '    lower_copy(out_key->tls_host, tls_host, tls_len);' \
+  '    lower_copy(out_key->tls_host, options->tls_host, options->tls_host_len);'
+
 # ---- The fiber layer ------------------------------------------------------
 
 # A park or a read is taken on another thread.

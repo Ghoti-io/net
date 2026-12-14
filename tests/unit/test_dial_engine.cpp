@@ -920,6 +920,41 @@ TEST(DialOptions, ADialNeedsItsCallbacks) {
       GNIO_ERR_INVALID);
 }
 
+TEST(DialOptions, ANameWithAnEmptyLabelIsRefused) {
+  World w;
+  ASSERT_EQ(w.create(), GNIO_OK);
+  GNIO_DialOptions o = w.options();
+  for (const char * name : {"a..", ".a", "a..b", "..", "."}) {
+    EXPECT_EQ(gnio_dial_name(w.dialer, nullptr, name, std::strlen(name), 80,
+                  &o, nullptr),
+        GNIO_ERR_INVALID)
+        << name;
+  }
+  EXPECT_EQ(gnio_dialer_outstanding(w.dialer), 0u);
+}
+
+// A key holds the name TLS would be given: the trailing dot is not part of it,
+// and what a dial would refuse has no key.
+TEST(PoolKey, HoldsTheNameTlsIsGiven) {
+  int place = 0;
+  GNIO_DialOptions o{};
+  o.tls = reinterpret_cast<GNIO_TlsEndpoint *>(&place); // only compared
+  GNIO_PoolKey a;
+  GNIO_PoolKey b;
+  auto key = [&](const std::string & host, GNIO_PoolKey * out) {
+    o.tls_host = host.data();
+    o.tls_host_len = host.size();
+    return gnio_dial_pool_key("https", "example.com", 11, 443, &o, out);
+  };
+  ASSERT_EQ(key("sni.example", &a), GNIO_OK);
+  ASSERT_EQ(key("SNI.example.", &b), GNIO_OK);
+  EXPECT_STREQ(b.tls_host, "sni.example");
+  EXPECT_TRUE(gnio_pool_key_equal(&a, &b));
+  EXPECT_EQ(key(std::string("sni.example\0.other", 18), &b),
+      GNIO_ERR_INVALID);
+  EXPECT_EQ(key("sni.example..", &b), GNIO_ERR_INVALID);
+}
+
 TEST(PoolKey, NamesTheSamePlaceByTheSameMeans) {
   GNIO_DialOptions o{};
   GNIO_PoolKey a;

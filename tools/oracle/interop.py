@@ -270,8 +270,10 @@ PLANTS = {
         [("  if (len && name[len - 1] == '.') {\n    len--;",
           "  if (false) {\n    len--;"),
          ("  if (len && host[len - 1] == '.') {\n    len--;\n  }\n"
-          "  if (len < 1 || len > MAX_NAME || host[len - 1] == '.') {",
-          "  if (len < 1 || len > MAX_NAME) {"),
+          "  if (len < 1 || len > MAX_NAME || !labels_ok(host, len)) {",
+          "  if (len < 1 || len > MAX_NAME || !labels_ok(host, len)) {"),
+         ("(i == 0 || i == len - 1 || name[i - 1] == '.')",
+          "(i == 0 || name[i - 1] == '.')"),
          ("  if (!host || !len || len > 253 || host[len - 1] == '.') {",
           "  if (!host || !len || len > 253) {", "src/conn/conn.c")],
         every(DIAL_CASES, ["dot"], r"server name|not echoed")),

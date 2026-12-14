@@ -294,6 +294,17 @@ typedef struct Name {
   size_t host_len;
 } Name;
 
+/* Whether no label of a name, its one trailing dot already dropped, is
+ * empty. */
+static bool labels_ok(const char * name, size_t len) {
+  for (size_t i = 0; i < len; i++) {
+    if (name[i] == '.' && (i == 0 || i == len - 1 || name[i - 1] == '.')) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static GNIO_Result parse_name(const char * name, size_t len, uint16_t port,
     Name * out) {
   memset(out, 0, sizeof *out);
@@ -341,7 +352,8 @@ static GNIO_Result parse_name(const char * name, size_t len, uint16_t port,
     return GNIO_OK;
   }
   // A colon is in no host name, and an IPv6 literal is written in brackets.
-  return memchr(text, ':', len) ? GNIO_ERR_INVALID : GNIO_OK;
+  return memchr(text, ':', len) || !labels_ok(name, len) ? GNIO_ERR_INVALID
+                                                          : GNIO_OK;
 }
 
 /* ---- The dialer ----------------------------------------------------------- */
@@ -1181,7 +1193,7 @@ static bool tls_name(const char * host, size_t len, char * out,
   if (len && host[len - 1] == '.') {
     len--;
   }
-  if (len < 1 || len > MAX_NAME || host[len - 1] == '.') {
+  if (len < 1 || len > MAX_NAME || !labels_ok(host, len)) {
     return false; // one dot is dropped, and `tls` takes none
   }
   for (size_t i = 0; i < len; i++) {
@@ -1489,9 +1501,13 @@ GNIO_Result gnio_dial_pool_key(const char * scheme, const char * name,
   if (r != GNIO_OK) {
     return r;
   }
-  const char * host = options->tls_host ? options->tls_host : n.host;
-  size_t host_len = options->tls_host ? options->tls_host_len : n.host_len;
-  if (options->tls && (!host_len || host_len > MAX_NAME)) {
+  // The name TLS would be given, as a dial would give it.
+  char tls_host[MAX_NAME + 1];
+  size_t tls_len = 0;
+  if (options->tls
+      && !tls_name(options->tls_host ? options->tls_host : n.host,
+          options->tls_host ? options->tls_host_len : n.host_len, tls_host,
+          &tls_len)) {
     return GNIO_ERR_INVALID;
   }
   out_key->scheme = scheme;
@@ -1499,7 +1515,7 @@ GNIO_Result gnio_dial_pool_key(const char * scheme, const char * name,
   out_key->tls = options->tls;
   lower_copy(out_key->host, name, n.len);
   if (options->tls) {
-    lower_copy(out_key->tls_host, host, host_len);
+    lower_copy(out_key->tls_host, tls_host, tls_len);
   }
   return GNIO_OK;
 }

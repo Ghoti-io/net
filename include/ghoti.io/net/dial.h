@@ -329,7 +329,9 @@ typedef struct GNIO_PoolKey {
   char host[254];       ///< The dialed name, lower case, as dialed.
   uint16_t port;        ///< The port.
   const GNIO_TlsEndpoint * tls; ///< The endpoint, or NULL.
-  char tls_host[254];   ///< The TLS host, lower case; empty without TLS.
+  /** The name TLS is given, lower case, without a trailing dot; empty
+   *  without TLS. */
+  char tls_host[254];
   size_t hop_count;     ///< 0.
 } GNIO_PoolKey;
 
