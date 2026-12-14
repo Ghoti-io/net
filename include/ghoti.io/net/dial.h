@@ -37,7 +37,7 @@
  * was already ending for another reason. It stays the caller's, and
  * gnio_conn_destroy() on it is safe afterwards. So that the destroy reaches
  * it, such a connection keeps a timer in flight on its loop until it ends,
- * deadline or none: gcu_loop_run() does not run out of work while one is open.
+ * deadline or none, which gcu_loop_pending() counts.
  *
  * A dialer given a connector of the caller's own (script.h, for tests) may
  * dial with no loop: the caller then drives time through
