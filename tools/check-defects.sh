@@ -1348,6 +1348,29 @@ plant pool-key-tls-name-raw src/dial/dial.c testDial_engine \
   '    lower_copy(out_key->tls_host, tls_host, tls_len);' \
   '    lower_copy(out_key->tls_host, options->tls_host, options->tls_host_len);'
 
+# The caller's policy table is kept and not used.
+plant policy-table-unused src/dial/dial.c testDial_engine \
+  'DialOptions.ACallersPolicyTableOrdersTheAddresses' \
+  'assert: tests/unit/test_dial_engine.cpp: w.attempts() == "192.0.2.1@0 2001:db8::1@250 198.51.100.1@500"' \
+  '  gnio_dial_sort(d->dialer->policy, d->dialer->policy_count, d->entries, all,' \
+  '  gnio_dial_sort(NULL, 0, d->entries, all,'
+
+# An IPv4 row is read as a prefix of the unmapped address.
+plant policy-ipv4-row-unmapped src/dial/sort.c testDial_engine \
+  'DialOptions.ACallersPolicyTableOrdersTheAddresses' \
+  'assert: tests/unit/test_dial_engine.cpp: w.attempts() == "192.0.2.1@0 2001:db8::1@250 198.51.100.1@500"' \
+  '    bits += 96; // of the mapped form' \
+  '    bits += 0;'
+
+# A table that leaves some address without a row is taken.
+plant policy-without-default-taken src/dial/dial.c testDial_engine \
+  'DialOptions.APolicyTableThatCannotBeUsedIsRefused' \
+  'assert: tests/unit/test_dial_engine.cpp: w.create() == GNIO_ERR_INVALID' \
+  '  return all;
+}' \
+  '  return all || count;
+}'
+
 # ---- The fiber layer ------------------------------------------------------
 
 # A park or a read is taken on another thread.

@@ -1524,6 +1524,13 @@ address keeps the caller's order. No more than 128 addresses of each family are
 taken for one dial: the bound is per family so that many of one never crowd out
 the other.
 
+**The policy table** (section 2.1) is `GNIO_DialerConfig.policy`, or the
+RFC's default, which `gnio_address_policy_default` gives to start a changed one
+from. It is copied, and must have a `::/0` row, so that no address is left
+without a precedence and label. Zone indexes on rows, which the RFC leaves
+optional, are not kept, and no rows are added from the host's own addresses,
+which it also leaves optional.
+
 **What each system tells.** Rules 3 (avoid deprecated addresses), 4 (prefer
 home addresses) and 7 (prefer native transport) need state only the system has,
 asked through cutil's `gcu_socket_source_addresses`:
@@ -2157,6 +2164,9 @@ rules out:
 | `socket-error-dropped` | a socket the system would not make is reported without its error | `DialLoop.ASocketTheHostWillNotGiveIsALocalFailure` |
 | `local-failure-reads-unreachable` | a host out of descriptors reads as an unreachable destination | `DialLoop.ASocketTheHostWillNotGiveIsALocalFailure` |
 | `connect-error-dropped` | a failed connect's error is not passed on | `DialLoop.AConnectThatFailsAtOnceSaysWhy` |
+| `policy-table-unused` | the caller's policy table is kept and not used | `DialOptions.ACallersPolicyTableOrdersTheAddresses` |
+| `policy-ipv4-row-unmapped` | an IPv4 row of a policy table is read as a prefix of the unmapped address | `DialOptions.ACallersPolicyTableOrdersTheAddresses` |
+| `policy-without-default-taken` | a policy table that leaves some address without a row is taken | `DialOptions.APolicyTableThatCannotBeUsedIsRefused` |
 | `empty-label-dialed` | a name with an empty label is dialed | `DialOptions.ANameWithAnEmptyLabelIsRefused` |
 | `pool-key-tls-name-raw` | a pool key keeps the TLS name as written, its trailing dot with it | `PoolKey.HoldsTheNameTlsIsGiven` |
 | `pressed-budget-not-refused` | a dial is made on a pressed budget | `Dialer.ADialOnAPressedBudgetIsRefused` |

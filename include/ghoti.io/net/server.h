@@ -80,16 +80,6 @@ typedef struct GNIO_Loop GNIO_Loop;
 typedef struct GNIO_Listener GNIO_Listener;
 
 /**
- * @brief An address prefix: `bits` leading bits of `address` (its port is
- *        ignored). An IPv4 prefix also matches the IPv4-mapped IPv6 form of
- *        its addresses.
- */
-typedef struct GNIO_AddressPrefix {
-  GCU_Socket_Address address; ///< The family and the leading bits.
-  unsigned bits;              ///< 0 to 32 for IPv4, 0 to 128 for IPv6.
-} GNIO_AddressPrefix;
-
-/**
  * @brief Whether an address lies in one of a list of prefixes: the rule a
  *        server applies to `proxy_sources` and `forwarders`.
  *

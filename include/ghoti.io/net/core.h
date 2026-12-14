@@ -29,11 +29,22 @@
 
 #include <ghoti.io/net/macros.h>
 
+#include <ghoti.io/cutil/socket.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/**
+ * @brief An address prefix: `bits` leading bits of `address` (its port is
+ *        ignored). An IPv4 prefix also matches the IPv4-mapped IPv6 form of
+ *        its addresses.
+ */
+typedef struct GNIO_AddressPrefix {
+  GCU_Socket_Address address; ///< The family and the leading bits.
+  unsigned bits;              ///< 0 to 32 for IPv4, 0 to 128 for IPv6.
+} GNIO_AddressPrefix;
 
 /**
  * @brief Result of an operation.

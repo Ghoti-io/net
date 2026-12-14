@@ -168,6 +168,8 @@ struct GNIO_Dialer {
   const GNIO_Clock * clock;
   GNIO_Resolver resolver;
   bool own_resolver;
+  GNIO_PolicyRow * policy; // the caller's table, or NULL for the default
+  size_t policy_count;
   GNIO_Connector connector;
   bool system_connector; // `connector` is this dialer's own
   GCU_MUTEX_T lock;
@@ -367,6 +369,23 @@ void gnio_dialer_config_default(GNIO_DialerConfig * config) {
   gnio_timeouts_default(&config->timeouts);
 }
 
+/* A caller's policy table is usable: every row in range, and one that every
+ * address lies in. */
+static bool policy_ok(const GNIO_AddressPolicy * policy, size_t count) {
+  if (!policy) {
+    return true;
+  }
+  bool all = false;
+  for (size_t i = 0; i < count; i++) {
+    GNIO_PolicyRow row;
+    if (!gnio_dial_policy_row(&policy[i], &row)) {
+      return false;
+    }
+    all = all || row.bits == 0;
+  }
+  return all;
+}
+
 static bool settings_ok(const GNIO_Limits * l, const GNIO_Timeouts * t) {
   return l->hold_bytes && l->max_output_bytes && l->max_dial_lookups
       && l->first_address_family_count && t->dial_ms
@@ -381,7 +400,8 @@ GNIO_Result gnio_dialer_create(const GNIO_DialerConfig * config,
     return GNIO_ERR_INVALID;
   }
   *out_dialer = NULL;
-  if (!config || !settings_ok(&config->limits, &config->timeouts)) {
+  if (!config || !settings_ok(&config->limits, &config->timeouts)
+      || !policy_ok(config->policy, config->policy_count)) {
     return GNIO_ERR_INVALID;
   }
   if (!GCU_LOOP_SUPPORTED && (!config->resolver || !config->connector)) {
@@ -411,7 +431,23 @@ GNIO_Result gnio_dialer_create(const GNIO_DialerConfig * config,
   d->end_hook = config->end_hook;
   d->clock = config->clock ? config->clock : gnio_clock_system();
   GNIO_Result made = GNIO_OK;
-  if (config->resolver) {
+  if (config->policy) {
+    d->policy = config->policy_count <= SIZE_MAX / sizeof *d->policy
+        ? dalloc(alloc, config->policy_count * sizeof *d->policy)
+        : NULL;
+    if (d->policy) {
+      for (size_t i = 0; i < config->policy_count; i++) {
+        // policy_ok() has seen that each row converts.
+        (void)gnio_dial_policy_row(&config->policy[i], &d->policy[i]);
+      }
+      d->policy_count = config->policy_count;
+    } else {
+      made = GNIO_ERR_OOM;
+    }
+  }
+  if (made != GNIO_OK) {
+    // Nothing more is made.
+  } else if (config->resolver) {
     d->resolver = *config->resolver;
     d->own_resolver = config->own_resolver;
   } else {
@@ -446,6 +482,7 @@ GNIO_Result gnio_dialer_create(const GNIO_DialerConfig * config,
     }
   }
   if (made != GNIO_OK) {
+    dfree(alloc, d->policy);
     GCU_MUTEX_DESTROY(d->lock);
     dfree(alloc, shared);
     dfree(alloc, d);
@@ -479,6 +516,7 @@ GNIO_Result gnio_dialer_destroy(GNIO_Dialer * d, size_t * out_outstanding) {
   if (d->system_connector) {
     gnio_connector_system_destroy(&d->connector);
   }
+  dfree(d->alloc, d->policy);
   GCU_MUTEX_DESTROY(d->lock);
   const GNIO_Allocator * alloc = d->alloc;
   shared_release(d->shared);
@@ -652,7 +690,8 @@ static void order_untried(GNIO_Dial * d) {
     return;
   }
   ask_sources(d);
-  gnio_dial_sort(d->entries, all, d->count);
+  gnio_dial_sort(d->dialer->policy, d->dialer->policy_count, d->entries, all,
+      d->count);
   // The two families' untried addresses, each in the sorted order.
   uint16_t queue[2][MAX_ADDRESSES];
   size_t len[2] = {0, 0};

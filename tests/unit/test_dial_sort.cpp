@@ -63,7 +63,7 @@ std::vector<std::string> sorted(const std::vector<Dest> & dests) {
     entries.push_back(e);
     order.push_back(static_cast<uint16_t>(i));
   }
-  gnio_dial_sort(entries.data(), order.data(), order.size());
+  gnio_dial_sort(nullptr, 0, entries.data(), order.data(), order.size());
   std::vector<std::string> out;
   for (uint16_t i : order) {
     out.push_back(dests[i].to);
@@ -100,11 +100,22 @@ TEST(DialSort, ThePolicyTableOfSection21) {
     {"3ffe::1", 1, 12},
     {"fe80::1", 40, 1},
   };
+  std::vector<GNIO_AddressPolicy> table(gnio_address_policy_default(nullptr, 0));
+  ASSERT_EQ(table.size(), 9u);
+  ASSERT_EQ(gnio_address_policy_default(table.data(), table.size()), 9u);
+  std::vector<GNIO_PolicyRow> given(table.size());
+  for (size_t i = 0; i < table.size(); i++) {
+    ASSERT_TRUE(gnio_dial_policy_row(&table[i], &given[i]));
+  }
   for (const Row & r : rows) {
     GCU_Socket_Address a = at(r.a);
     unsigned p = 99;
     unsigned l = 99;
-    gnio_dial_policy(&a, &p, &l);
+    gnio_dial_policy(nullptr, 0, &a, &p, &l);
+    EXPECT_EQ(p, r.precedence) << r.a;
+    EXPECT_EQ(l, r.label) << r.a;
+    // The table a caller is given to change is the same one.
+    gnio_dial_policy(given.data(), given.size(), &a, &p, &l);
     EXPECT_EQ(p, r.precedence) << r.a;
     EXPECT_EQ(l, r.label) << r.a;
   }

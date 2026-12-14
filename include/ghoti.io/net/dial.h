@@ -149,6 +149,30 @@ typedef struct GNIO_DialOptions {
   void * user;              ///< Passed to `on_dialed`.
 } GNIO_DialOptions;
 
+/**
+ * @brief One row of the policy table of RFC 6724, section 2.1. An address has
+ *        the precedence and label of the row with the longest prefix it lies
+ *        in (the first such row, of several alike). An IPv4 address is looked
+ *        up as its IPv4-mapped form (section 3.2), and an IPv4 prefix means
+ *        the mapped prefix.
+ */
+typedef struct GNIO_AddressPolicy {
+  GNIO_AddressPrefix prefix; ///< The addresses the row is for.
+  uint32_t precedence;       ///< Rule 6: a higher one is tried first.
+  uint32_t label;            ///< Rule 5: matched against the source's.
+} GNIO_AddressPolicy;
+
+/**
+ * @brief The default policy table of RFC 6724, section 2.1, to start a
+ *        changed one from.
+ *
+ * @param out Receives up to @p capacity rows; may be NULL with 0.
+ * @param capacity The room in @p out.
+ * @return How many rows the table has.
+ */
+GNIO_API size_t gnio_address_policy_default(GNIO_AddressPolicy * out,
+    size_t capacity);
+
 /** @brief A dialer's settings. */
 typedef struct GNIO_DialerConfig {
   /** The resolver; NULL for the system's, which the dialer owns. */
@@ -182,6 +206,12 @@ typedef struct GNIO_DialerConfig {
    *  `max_queued` is raised so that `max_dial_lookups` lookups, each one of
    *  IPv6 and one of IPv4, can all wait. */
   const GCU_Resolver_Config * resolver_config;
+  /** The policy table a name's addresses are ordered by (RFC 6724, section
+   *  2.1), `policy_count` rows, or NULL for the default. Copied. It must
+   *  have a row of no bits for IPv6 (`::/0`), so that every address has a
+   *  row. */
+  const GNIO_AddressPolicy * policy;
+  size_t policy_count;
 } GNIO_DialerConfig;
 
 /** @brief Counts kept by a dialer; see gnio_dialer_stats(). */
@@ -220,7 +250,8 @@ GNIO_API void gnio_dialer_config_default(GNIO_DialerConfig * config);
  *         `connection_attempt_delay_ms` outside 10 to 2000,
  *         `first_address_family_count` 0, `resolution_delay_ms` above
  *         `dial_ms`, `dial_ms` 0, `hold_bytes` or `max_output_bytes`
- *         0, `max_dial_lookups` 0); ::GNIO_ERR_UNSUPPORTED (no resolver
+ *         0, `max_dial_lookups` 0, a `policy` with no `::/0` row or a row whose
+ *         family or `bits` is out of range); ::GNIO_ERR_UNSUPPORTED (no resolver
  *         or connector was given and this build has no loop); ::GNIO_ERR_OOM.
  */
 GNIO_API GNIO_Result gnio_dialer_create(const GNIO_DialerConfig * config,

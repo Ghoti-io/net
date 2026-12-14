@@ -63,12 +63,7 @@ static unsigned common_bits(const uint8_t * a, const uint8_t * b) {
 }
 
 /* RFC 6724, section 2.1: the default policy table. */
-static const struct {
-  uint8_t prefix[16];
-  uint8_t bits;
-  uint8_t precedence;
-  uint8_t label;
-} POLICY[] = {
+static const GNIO_PolicyRow POLICY[] = {
   {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, 128, 50, 0},
   {{0}, 0, 40, 1},
   {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff}, 96, 35, 4},
@@ -80,21 +75,59 @@ static const struct {
   {{0x3f, 0xfe}, 16, 1, 12},
 };
 
-void gnio_dial_policy(const GCU_Socket_Address * a, unsigned * precedence,
-    unsigned * label) {
+#define POLICY_ROWS (sizeof POLICY / sizeof POLICY[0])
+
+size_t gnio_address_policy_default(GNIO_AddressPolicy * out, size_t capacity) {
+  for (size_t i = 0; out && i < capacity && i < POLICY_ROWS; i++) {
+    memset(&out[i], 0, sizeof out[i]);
+    out[i].prefix.address.size = sizeof out[i].prefix.address;
+    out[i].prefix.address.family = GCU_SOCKET_IPV6;
+    memcpy(out[i].prefix.address.bytes, POLICY[i].prefix, 16);
+    out[i].prefix.bits = POLICY[i].bits;
+    out[i].precedence = POLICY[i].precedence;
+    out[i].label = POLICY[i].label;
+  }
+  return POLICY_ROWS;
+}
+
+bool gnio_dial_policy_row(const GNIO_AddressPolicy * from,
+    GNIO_PolicyRow * out) {
+  const GCU_Socket_Address * a = &from->prefix.address;
+  unsigned bits = from->prefix.bits;
+  if (a->family == GCU_SOCKET_IPV4) {
+    if (bits > 32) {
+      return false;
+    }
+    bits += 96; // of the mapped form
+  } else if (a->family != GCU_SOCKET_IPV6 || bits > 128) {
+    return false;
+  }
+  as_v6(a, out->prefix);
+  out->bits = (uint8_t)bits;
+  out->precedence = from->precedence;
+  out->label = from->label;
+  return true;
+}
+
+void gnio_dial_policy(const GNIO_PolicyRow * table, size_t rows,
+    const GCU_Socket_Address * a, unsigned * precedence, unsigned * label) {
+  if (!table) {
+    table = POLICY;
+    rows = POLICY_ROWS;
+  }
   uint8_t v[16];
   as_v6(a, v);
   size_t best = 0;
   int best_bits = -1;
-  for (size_t i = 0; i < sizeof POLICY / sizeof POLICY[0]; i++) {
-    if (common_bits(v, POLICY[i].prefix) >= POLICY[i].bits
-        && (int)POLICY[i].bits > best_bits) {
+  for (size_t i = 0; i < rows; i++) {
+    if (common_bits(v, table[i].prefix) >= table[i].bits
+        && (int)table[i].bits > best_bits) {
       best = i;
-      best_bits = POLICY[i].bits;
+      best_bits = table[i].bits;
     }
   }
-  *precedence = POLICY[best].precedence;
-  *label = POLICY[best].label;
+  *precedence = table[best].precedence;
+  *label = table[best].label;
 }
 
 unsigned gnio_dial_scope(const GCU_Socket_Address * a) {
@@ -152,7 +185,8 @@ static int matching_prefix(const GNIO_SortEntry * e) {
   return (int)(n < limit ? n : limit);
 }
 
-int gnio_dial_compare(const GNIO_SortEntry * a, const GNIO_SortEntry * b) {
+int gnio_dial_compare(const GNIO_PolicyRow * table, size_t rows,
+    const GNIO_SortEntry * a, const GNIO_SortEntry * b) {
   int r;
   // Rule 1: avoid unusable destinations.
   r = prefer(!(a->source.known && !a->source.available),
@@ -165,8 +199,8 @@ int gnio_dial_compare(const GNIO_SortEntry * a, const GNIO_SortEntry * b) {
   unsigned label_a;
   unsigned prec_b;
   unsigned label_b;
-  gnio_dial_policy(&a->destination, &prec_a, &label_a);
-  gnio_dial_policy(&b->destination, &prec_b, &label_b);
+  gnio_dial_policy(table, rows, &a->destination, &prec_a, &label_a);
+  gnio_dial_policy(table, rows, &b->destination, &prec_b, &label_b);
   if (sources) {
     // Rule 2: prefer matching scope.
     r = prefer(
@@ -200,8 +234,8 @@ int gnio_dial_compare(const GNIO_SortEntry * a, const GNIO_SortEntry * b) {
     unsigned sp;
     unsigned sl_a;
     unsigned sl_b;
-    gnio_dial_policy(&a->source.address, &sp, &sl_a);
-    gnio_dial_policy(&b->source.address, &sp, &sl_b);
+    gnio_dial_policy(table, rows, &a->source.address, &sp, &sl_a);
+    gnio_dial_policy(table, rows, &b->source.address, &sp, &sl_b);
     r = prefer(sl_a == label_a, sl_b == label_b);
     if (r) {
       return r;
@@ -235,8 +269,8 @@ int gnio_dial_compare(const GNIO_SortEntry * a, const GNIO_SortEntry * b) {
   return 0;
 }
 
-void gnio_dial_sort(const GNIO_SortEntry * entries, uint16_t * order,
-    size_t count) {
+void gnio_dial_sort(const GNIO_PolicyRow * table, size_t rows,
+    const GNIO_SortEntry * entries, uint16_t * order, size_t count) {
   // Rule 10 is the insertion's stability over the order given. Insertion
   // rather than qsort: the rules that apply to one family only do not make a
   // total order, and the result must not depend on the platform's sort.
@@ -245,7 +279,7 @@ void gnio_dial_sort(const GNIO_SortEntry * entries, uint16_t * order,
     size_t j = i;
     while (j > 0) {
       const GNIO_SortEntry * p = &entries[order[j - 1]];
-      int r = gnio_dial_compare(&entries[x], p);
+      int r = gnio_dial_compare(table, rows, &entries[x], p);
       if (r > 0 || (r == 0 && entries[x].order > p->order)) {
         break;
       }

@@ -40,6 +40,7 @@
 
 /* Public types. GCU_* names are cutil's, and cutil has already renamed them. */
 #define GNIO_AcceptCallback GHOTIIO_NET(GNIO_AcceptCallback)
+#define GNIO_AddressPolicy GHOTIIO_NET(GNIO_AddressPolicy)
 #define GNIO_AddressPrefix GHOTIIO_NET(GNIO_AddressPrefix)
 #define GNIO_Allocator GHOTIIO_NET(GNIO_Allocator)
 #define GNIO_Budget GHOTIIO_NET(GNIO_Budget)
@@ -92,6 +93,7 @@
 #define gnio_timeout_string GHOTIIO_NET(gnio_timeout_string)
 
 /* Public functions. */
+#define gnio_address_policy_default GHOTIIO_NET(gnio_address_policy_default)
 #define gnio_allocator_default GHOTIIO_NET(gnio_allocator_default)
 #define gnio_budget_allocator GHOTIIO_NET(gnio_budget_allocator)
 #define gnio_budget_create GHOTIIO_NET(gnio_budget_create)

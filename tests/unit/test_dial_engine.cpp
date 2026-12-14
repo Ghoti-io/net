@@ -955,6 +955,57 @@ TEST(PoolKey, HoldsTheNameTlsIsGiven) {
   EXPECT_EQ(key("sni.example..", &b), GNIO_ERR_INVALID);
 }
 
+// The caller's policy table orders a name's addresses: here one IPv4 prefix is
+// preferred to everything. The table is copied.
+TEST(DialOptions, ACallersPolicyTableOrdersTheAddresses) {
+  World w;
+  w.config.timeouts.dial_ms = 2000;
+  std::vector<GNIO_AddressPolicy> table(
+      gnio_address_policy_default(nullptr, 0) + 1);
+  gnio_address_policy_default(table.data(), table.size() - 1);
+  GNIO_AddressPolicy & mine = table.back();
+  mine.prefix.address = at("192.0.2.0");
+  mine.prefix.bits = 24;
+  mine.precedence = 100;
+  mine.label = 4;
+  w.config.policy = table.data();
+  w.config.policy_count = table.size();
+  // IPv4 answers first, so that both are in hand before anything is tried.
+  w.v4(0, {"198.51.100.1", "192.0.2.1"});
+  w.v6(0, {"2001:db8::1"}, true);
+  ASSERT_EQ(w.create(), GNIO_OK);
+  std::memset(table.data(), 0, table.size() * sizeof table[0]);
+  Outcome * out = w.dial("policy.test");
+  w.run(3000);
+  ASSERT_EQ(out->calls, 1);
+  EXPECT_EQ(w.attempts(), "192.0.2.1@0 2001:db8::1@250 198.51.100.1@500");
+}
+
+TEST(DialOptions, APolicyTableThatCannotBeUsedIsRefused) {
+  World w;
+  std::vector<GNIO_AddressPolicy> table(gnio_address_policy_default(nullptr, 0));
+  gnio_address_policy_default(table.data(), table.size());
+  w.config.policy = table.data();
+  w.config.policy_count = table.size();
+  // No row every address lies in: the second is ::/0.
+  std::vector<GNIO_AddressPolicy> some = table;
+  some.erase(some.begin() + 1);
+  w.config.policy = some.data();
+  w.config.policy_count = some.size();
+  EXPECT_EQ(w.create(), GNIO_ERR_INVALID);
+  w.config.policy_count = 0;
+  EXPECT_EQ(w.create(), GNIO_ERR_INVALID);
+  w.config.policy = table.data();
+  w.config.policy_count = table.size();
+  table[0].prefix.bits = 129;
+  EXPECT_EQ(w.create(), GNIO_ERR_INVALID);
+  table[0].prefix.address = at("192.0.2.0");
+  table[0].prefix.bits = 33;
+  EXPECT_EQ(w.create(), GNIO_ERR_INVALID);
+  table[0].prefix.bits = 32;
+  EXPECT_EQ(w.create(), GNIO_OK);
+}
+
 TEST(PoolKey, NamesTheSamePlaceByTheSameMeans) {
   GNIO_DialOptions o{};
   GNIO_PoolKey a;
