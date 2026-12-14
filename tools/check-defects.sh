@@ -1414,6 +1414,15 @@ plant dialer-handshake-time-ignored src/dial/dial.c testDial_tls \
   'dialer->timeouts.handshake_ms, dialer->clock);' \
   '0, dialer->clock);'
 
+# A dial by name verifies the dialed name whatever host is given.
+plant tls-host-override-ignored src/dial/dial.c testDial_tls \
+  'DialTls.AGivenTlsHostIsTheNameVerified' \
+  'assert: tests/unit/test_dial_tls.cpp: Value of: c.open' \
+  '          || !tls_name(options->tls_host ? options->tls_host : n.host,
+              options->tls_host ? options->tls_host_len : n.host_len,' \
+  '          || !tls_name(n.host,
+              n.host_len,'
+
 # The system connector is not asked for source addresses.
 plant system-sources-never-asked src/dial/connector.c testDial_loop \
   'DialLoop.AnAddressWithNoSourceIsTriedLast' \

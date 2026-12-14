@@ -281,6 +281,26 @@ TEST(DialTls, AClientContextHasTheRevocationStore) {
   gcert_revstore_free(store);
 }
 
+// The host given is the name `tls` verifies, in place of the dialed one.
+TEST(DialTls, AGivenTlsHostIsTheNameVerified) {
+  NEEDS_A_LOOP();
+  Loop loop;
+  TlsServer server(loop);
+  TlsDialer dialer(loop);
+  ClientEndpoint client;
+  TlsClient c;
+  ASSERT_EQ(dial(dialer.get(), loop, c, client.ep, "127.0.0.1", server.port,
+                "toy.test"),
+      GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return c.calls; }));
+  ASSERT_EQ(c.result, GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return c.open || c.ended != GNIO_END_OPEN; }));
+  ASSERT_TRUE(c.open) << gnio_end_reason_string(c.ended);
+  ASSERT_TRUE(loop.until([&] { return !server.asked.empty(); }));
+  EXPECT_EQ(server.asked, "toy.test");
+  c.destroy();
+}
+
 // The dialer's handshake time holds its connections' handshakes: here the
 // peer completes the connect and says nothing.
 TEST(DialTls, TheDialersHandshakeTimeEndsASilentHandshake) {

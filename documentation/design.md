@@ -2200,6 +2200,7 @@ rules out:
 | `dialed-timers-never-start` | a dialed connection's timer is never started | `DialLoop.ADialedConnectionsDeadlinePasses` |
 | `dialer-handshake-time-ignored` | a dialed connection's handshake takes no time limit from the dialer | `DialTls.TheDialersHandshakeTimeEndsASilentHandshake` |
 | `client-revocation-store-withheld` | a client's context has no revocation store | `DialTls.AClientContextHasTheRevocationStore` |
+| `tls-host-override-ignored` | the TLS host given for a dial by name is not used | `DialTls.AGivenTlsHostIsTheNameVerified` |
 | `system-sources-never-asked` | the system is never asked for source addresses | `DialLoop.AnAddressWithNoSourceIsTriedLast` |
 | `source-deprecated-dropped` | a deprecated source is taken for a current one | `DialEngine.EachAttributeOfASourceReachesTheSort` |
 | `source-tunnel-dropped` | a route through a tunnel is taken for a native one | `DialEngine.EachAttributeOfASourceReachesTheSort` |
