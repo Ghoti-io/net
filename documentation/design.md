@@ -695,7 +695,8 @@ attaches loops it runs itself (`gnio_server_attach_loop`), or has the server
 run them (`gnio_server_run_threads`: each thread creates its loop with the
 budget's allocator, runs it until the server's stop has drained it, destroys
 it and detaches it; `gnio_server_join` waits for them). The first loop
-attached also accepts, for every listener; each connection it accepts is
+attached that is not being destroyed also accepts, for each listener started
+then; each connection it accepts is
 handed to the loop with the fewest connections (open or on their way there),
 the lowest in order of attaching on a tie, by posting a record to that loop
 (`gcu_loop_post`, the one call any thread may make). The accepting loop never
@@ -891,7 +892,9 @@ handle is still the caller's, open and unchanged: the server adopts a copy of
 it (`F_DUPFD_CLOEXEC`; on Windows `WSADuplicateSocketW` into this process),
 since cutil cannot give an adopted socket back without closing it and the
 post that starts the listener can still fail after the adoption (no loop
-attached, a stop begun, the accepting loop being destroyed). Only once the
+attached, a stop begun, every loop being destroyed). The start goes to the
+first loop that takes it, since a loop being destroyed refuses it before the
+server has learned that it is going. Only once the
 listener has started is the caller's handle closed; the server holds the
 socket through its copy. A listener is closed by the
 stop (or by a fatal accept error) once nothing of it is in flight, and stays
@@ -2040,6 +2043,7 @@ rules out:
 | `listener-closed-before-handoff` | a connection on its way to a loop does not keep its listener waiting | `ListenerClosed.WaitsForAConnectionNoLoopHasTakenYet` |
 | `listener-closed-inside-a-callback` | a connection does not keep its listener waiting until its own callbacks are over | `ListenerClosed.ToldAfterEveryCallbackOfItsConnections` |
 | `listener-closed-before-failed-event` | a failed listener is told as closed before it is reported failed | `ListenerClosed.ToldAfterTheListenerFailed` |
+| `listener-start-tries-one-loop` | a loop being destroyed refuses a listener's start and no other loop is tried | `ListenerClosed.ListeningAgainFromALoopsDestroyUsesAnotherLoop` |
 | `stop-waits-on-connection` | the drain time passes and no connection is ended | `ServerStop.TheDrainTimeEndsEveryConnection` |
 | `drain-time-ignored` | the drain timer is started at 0 ms, so a stop ends every connection at once | `ServerStop.ADrainStillServesAndEndsAtItsTime` |
 | `handoff-after-stop-taken` | a hand-off reaching its loop after the stop is taken and served | `ServerHandOff.AHandOffArrivingAfterTheStopIsRefused` |

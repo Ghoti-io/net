@@ -827,30 +827,36 @@ static GNIO_Result listener_prepare(GNIO_Server * s,
 
 /*
  * Give a prepared listener its socket, already listening, and start
- * accepting on the first loop. On failure the listener is freed and the
- * socket is the caller's still.
+ * accepting on the first loop that can. On failure the listener is freed and
+ * the socket is the caller's still.
  */
 static GNIO_Result listener_start(GNIO_Server * s, GNIO_Listener * l,
     GCU_Socket * sock, GNIO_Listener ** out) {
   l->sock = sock;
   (void)gcu_socket_local_address(sock, &l->address);
   lock(s);
-  GNIO_Loop * first = s->loops; // the first attached, not gone, accepts
-  while (first && first->gone) {
-    first = first->next;
+  // The first loop attached that takes the start accepts. A loop being
+  // destroyed refuses it before the server has learned that it is going, so
+  // the next is tried. Posted under the lock, so that a stop, which also takes
+  // it, either sees this listener in the list or finds the server already
+  // stopping here.
+  GNIO_Result r = GNIO_ERR_INVALID; // no loop to try
+  for (GNIO_Loop * loop = s->stopping ? NULL : s->loops; loop;
+      loop = loop->next) {
+    if (loop->gone) {
+      continue;
+    }
+    l->loop = loop;
+    if (gcu_loop_post(loop->gcu, &l->start_op) == GCU_LOOP_OK) {
+      r = GNIO_OK;
+      break;
+    }
+    r = GNIO_ERR_IO;
   }
-  if (s->stopping || !first) {
+  if (r != GNIO_OK) {
     unlock(s);
     free_listener(s, l);
-    return GNIO_ERR_INVALID;
-  }
-  l->loop = first;
-  // Posted under the lock, so that a stop, which also takes it, either sees
-  // this listener in the list or finds the server already stopping here.
-  if (gcu_loop_post(l->loop->gcu, &l->start_op) != GCU_LOOP_OK) {
-    unlock(s);
-    free_listener(s, l);
-    return GNIO_ERR_IO;
+    return r;
   }
   GNIO_Listener ** tail = &s->listeners;
   while (*tail) {

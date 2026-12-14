@@ -3626,6 +3626,40 @@ TEST(ListenerClosed, ToldWhenTheAcceptingLoopIsDestroyed) {
   EXPECT_EQ(f.closed_calls.load(), 1);
 }
 
+// Listening again from on_closed while the accepting loop is being destroyed:
+// that loop refuses the start before the server knows it is going, and the
+// next one accepts.
+TEST(ListenerClosed, ListeningAgainFromALoopsDestroyUsesAnotherLoop) {
+  Fixture f;
+  f.make();
+  GCU_Loop * gcu = nullptr;
+  ASSERT_EQ(gcu_loop_create(&gcu, nullptr), GCU_LOOP_OK);
+  GNIO_Loop * loop = nullptr;
+  ASSERT_EQ(gnio_server_attach_loop(f.s, gcu, &loop), GNIO_OK);
+  TestLoop * other = f.add_loop();
+  (void)f.listen(); // on the first loop, which this thread never runs
+  GNIO_ListenerConfig c = f.listener_config();
+  std::atomic<int> again{-1};
+  GNIO_Listener * second = nullptr;
+  f.on_closed_hook = [&](GNIO_Listener *) {
+    if (again >= 0) {
+      return; // the second listener's, at the end
+    }
+    GCU_Socket_Address at;
+    ASSERT_EQ(gcu_socket_address_parse(&at, "127.0.0.1", 0), GCU_SOCKET_OK);
+    again = gnio_server_listen(f.s, &at, &c, &second);
+  };
+  ASSERT_EQ(gcu_loop_destroy(gcu), GCU_LOOP_OK);
+  ASSERT_EQ(again.load(), GNIO_OK);
+  EXPECT_EQ(gnio_server_detach_loop(loop), GNIO_OK);
+  GCU_Socket_Address bound;
+  ASSERT_EQ(gnio_listener_address(second, &bound), GNIO_OK);
+  Client client;
+  ASSERT_TRUE(client.connect_to(bound));
+  expect_echo(client, "served");
+  EXPECT_EQ(f.peer(0)->info.loop, other->loop);
+}
+
 // A connection's link can be freed while a callback of the connection is still
 // running: here its loop is destroyed from inside on_end, itself run by a call
 // made outside the loop's run. The listener is told once that call is over.

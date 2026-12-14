@@ -25,10 +25,11 @@
  * listeners, the caps on what it accepts, and stopping it.
  *
  * A server owns a memory budget, a set of cutil event loops (each run by one
- * thread), and listeners. Each listener accepts on the first loop attached,
- * and hands every connection it accepts to the least-loaded loop, which
- * then owns it for its whole life: a socket is used by one loop only, and is
- * not touched before the loop it is handed to takes it. On that loop the
+ * thread), and listeners. Each listener accepts on the first loop attached
+ * that is not being destroyed, and hands every connection it accepts to the
+ * least-loaded loop, which then owns it for its whole life: a socket is used
+ * by one loop only, and is not touched before the loop it is handed to takes
+ * it. On that loop the
  * listener's `on_accept` chooses the protocol, and a ::GNIO_Conn runs it
  * over the socket.
  *

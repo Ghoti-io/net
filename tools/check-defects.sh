@@ -1773,6 +1773,18 @@ plant listener-closed-before-failed-event src/server/server.c testServer \
   '    event(l->server, GNIO_SERVER_EVENT_LISTENER_FAILED, l, os_error, 0);
   }'
 
+# A loop that refuses the start ends the listen, though another would take it.
+plant listener-start-tries-one-loop src/server/server.c testServer \
+  'ListenerClosed.ListeningAgainFromALoopsDestroyUsesAnotherLoop' \
+  'assert: tests/unit/test_server.cpp: again.load() == GNIO_OK' \
+  '      break;
+    }
+    r = GNIO_ERR_IO;' \
+  '      break;
+    }
+    r = GNIO_ERR_IO;
+    break;'
+
 # ---- The fiber layer ------------------------------------------------------
 
 # A park or a read is taken on another thread.
