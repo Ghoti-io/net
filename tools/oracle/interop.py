@@ -957,7 +957,10 @@ class PeerServer:
                    "-rev", "-tlsextdebug"]
             ready, done = r"^ACCEPT", r"^CONNECTION CLOSED"
         else:
-            cmd = ["gnutls-serv", "--echo", "-p", str(self.port),
+            # Line-buffered too: its report of a connection goes to stdout and
+            # "Processing" to stderr, so a buffered report could come after
+            # the line that says the connection is done.
+            cmd = ["stdbuf", "-oL", "-eL", "gnutls-serv", "--echo", "-p", str(self.port),
                    "--x509certfile", "/pki/leaf.pem", "--x509keyfile", "/pki/leaf.key",
                    "--alpn", "toy"]
             ready, done = r"listening on IPv6 .*done", r"Processing \d+ bytes command"
