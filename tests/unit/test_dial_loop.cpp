@@ -707,6 +707,20 @@ TEST(DialLoop, AnAddressWithNoSourceIsTriedLast) {
   table[rows].label = 4;
   config.policy = table;
   config.policy_count = rows + 1;
+#ifdef _WIN32
+  // The test rests on the system having no source for the broadcast address.
+  // Windows has none for a socket without SO_BROADCAST: connect() fails with
+  // WSAEACCES. Wine lets the connect through, so there the address cannot be
+  // one without a source.
+  GCU_Socket_Address broadcast = address("255.255.255.255", 9);
+  GCU_Socket_Source source;
+  ASSERT_EQ(gcu_socket_source_addresses(&broadcast, 1, &source), GCU_SOCKET_OK);
+  if (source.available && GetProcAddress(GetModuleHandleA("ntdll.dll"),
+                              "wine_get_version")) {
+    GTEST_SKIP() << "Wine connects a datagram socket to the broadcast address "
+                    "without SO_BROADCAST, which Windows refuses";
+  }
+#endif
   Dialer dialer(loop, &config);
   Client c;
   ASSERT_EQ(dialer.dial(c, "two.test", port), GNIO_OK);
@@ -1243,13 +1257,28 @@ TEST(DialLoop, LoserSocketClosesOnlyAfterItsCompletion) {
     (void)gcu_socket_close(socket);
   };
   Client c;
-  ASSERT_EQ(dialer.dial(c, address("127.0.0.1", port)), GNIO_OK);
+#ifdef _WIN32
+  // Windows may have finished a loopback connect before a cancel reaches it
+  // (CancelIoEx: the operation can still complete normally), and the socket is
+  // then the connection's, not the connector's to close. So dial where nothing
+  // answers: 192.0.2.0/24 is reserved for documentation (RFC 5737).
+  const GCU_Socket_Address to = address("192.0.2.1", 9);
+#else
+  const GCU_Socket_Address to = address("127.0.0.1", port);
+#endif
+  ASSERT_EQ(dialer.dial(c, to), GNIO_OK);
   // Cancel with the connect in flight.
   ASSERT_TRUE(loop.until([&] {
     GNIO_DialerStats st;
     (void)gnio_dialer_stats(dialer.d, &st);
     return st.attempts == 1;
   }));
+#ifdef _WIN32
+  if (c.calls) {
+    GTEST_SKIP() << "no connect could be left in flight: this host refused the "
+                    "documentation address at once";
+  }
+#endif
   ASSERT_EQ(c.calls, 0);
   ASSERT_EQ(gnio_dial_cancel(c.dial), GNIO_OK);
   ASSERT_TRUE(loop.until(

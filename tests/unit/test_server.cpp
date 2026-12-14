@@ -109,6 +109,20 @@ GNIO_ServerStats stats_of(GNIO_Server * s) {
   return st;
 }
 
+// Before a test's own socket() call. Winsock refuses every call until
+// WSAStartup has run (WSANOTINITIALISED), and the library runs it only when it
+// first makes a socket or an address, which a test that starts with a socket
+// of its own has not asked it to.
+void raw_sockets_ready() {
+#ifdef _WIN32
+  static const bool up = [] {
+    WSADATA data;
+    return WSAStartup(MAKEWORD(2, 2), &data) == 0;
+  }();
+  EXPECT_TRUE(up);
+#endif
+}
+
 GCU_Socket_Address addr(const char * text, uint16_t port = 0) {
   GCU_Socket_Address a;
   EXPECT_EQ(gcu_socket_address_parse(&a, text, port), GCU_SOCKET_OK) << text;
@@ -2375,6 +2389,7 @@ namespace {
 // A socket made outside cutil, as a parent process would make one. On
 // Windows socket() makes an overlapped socket, which the loop can drive.
 ClientSocket native_listener(int family, bool listening) {
+  raw_sockets_ready();
   ClientSocket fd = socket(family, SOCK_STREAM, 0);
   if (fd == CLIENT_INVALID) {
     return CLIENT_INVALID;
@@ -2715,6 +2730,7 @@ TEST(ServerProxy, AVersion2HeaderLongerThanTheBufferIsTaken) {
 // only an end of stream, so a loaded machine, where the reset often wins,
 // once read a refusal as an orderly end. Here the reset is made to win.
 TEST(ServerLimits, AResetBeforeTheClientSendsIsAReset) {
+  raw_sockets_ready();
   ClientSocket l = socket(AF_INET, SOCK_STREAM, 0);
   ASSERT_NE(l, CLIENT_INVALID);
   struct sockaddr_in sin;
