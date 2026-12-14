@@ -211,10 +211,6 @@ GNIO_INTERNAL_API GCU_Loop_Result gnio_link_post(GNIO_Link * link);
  *  no protocol yet. On the loop's thread. */
 GNIO_INTERNAL_API void gnio_link_stop(GNIO_Link * link);
 
-/** End @p link's connection if it has no operation whose completion could
- *  end it: its loop is being destroyed. True when it did. */
-GNIO_INTERNAL_API bool gnio_link_abandon(GNIO_Link * link);
-
 /** The drain time is over: end the link. On the loop's thread. */
 GNIO_INTERNAL_API void gnio_link_end(GNIO_Link * link);
 

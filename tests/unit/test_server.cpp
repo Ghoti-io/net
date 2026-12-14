@@ -392,12 +392,15 @@ struct Fixture {
   std::string destroy_on;        // on_data destroys the connection on this
   std::string pause_on;          // on_data pauses reading on this
   std::atomic<int> paused{0};    // ...and has
+  size_t write_on_pause = 0;     // ...writing this much
   std::atomic<int> stopped_calls{0}; // on_stopped calls
   std::chrono::steady_clock::time_point stopped_at; // the last (m)
   uint64_t staged_linger_ms = 5000; // ...with this time bound
   // Called on the loop's thread with each event, before it is recorded.
   std::function<void(const GNIO_ServerEvent &)> on_event_hook;
   std::atomic<int> closed_calls{0}; // on_closed calls
+  // Called by each connection's on_end, before it is recorded.
+  std::function<void()> on_end_hook;
   // Called by each on_closed.
   std::function<void(GNIO_Listener *)> on_closed_hook;
 
@@ -556,8 +559,12 @@ struct Fixture {
           && std::string(reinterpret_cast<const char *>(d), n)
               == p->f->pause_on) {
         (void)gnio_conn_pause_read(c);
+        if (p->f->write_on_pause) {
+          std::vector<uint8_t> much(p->f->write_on_pause, 'w');
+          EXPECT_EQ(gnio_conn_write(c, much.data(), much.size()), GNIO_OK);
+        }
         p->f->paused++;
-        return; // nothing read and nothing written from now on
+        return; // nothing read from now on
       }
       if (!p->f->staged_reply.empty()) {
         const std::string & r = p->f->staged_reply;
@@ -578,6 +585,9 @@ struct Fixture {
     };
     h->on_end = [](GNIO_Conn *, void * ctx, GNIO_EndReason why) {
       Peer * p = static_cast<Peer *>(ctx);
+      if (p->f->on_end_hook) {
+        p->f->on_end_hook();
+      }
       {
         std::lock_guard<std::mutex> lk(p->f->m);
         p->end = why;
@@ -3388,6 +3398,47 @@ TEST(ServerTls, AStoppedServersEndpointCanGoFirst) {
   e.ep = nullptr;
 }
 
+// The same with one write holding all the output, in flight and the peer
+// taking none of it. Where a loop delivers a canceled timer before a canceled
+// write (Windows), the write's completion has nothing more to try and tells
+// the connection nothing.
+TEST(ServerStop, ALoopsDestroyEndsAConnectionWithAWriteTheSystemHolds) {
+  GNIO_ServerConfig cfg;
+  gnio_server_config_default(&cfg);
+  // A write goes to the system hold_bytes at a time: all of it at once.
+  const size_t much = 32 << 20; // more than the system buffers
+  cfg.limits.hold_bytes = much;
+  cfg.limits.max_output_bytes = much;
+  Fixture f;
+  f.pause_on = "hush";
+  f.write_on_pause = much;
+  f.make(&cfg);
+  TestLoop * t = f.add_loop();
+  GCU_Socket_Address a = f.listen();
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  ASSERT_TRUE(c.send_text("hush"));
+  ASSERT_TRUE(eventually([&] { return f.paused.load() == 1; }));
+  ASSERT_TRUE(c.send_text(std::string(much, 'x')));
+  size_t was = 0;
+  ASSERT_TRUE(eventually([&] {
+    size_t held = 0;
+    size_t queued = 0;
+    t->on_thread([&] {
+      held = gnio_conn_held(f.peer(0)->conn);
+      queued = gnio_conn_output_buffered(f.peer(0)->conn);
+    });
+    // Full, and the output no longer moving.
+    bool still = queued == was;
+    was = queued;
+    std::this_thread::sleep_for(50ms);
+    return held == much && still;
+  }));
+  t->end();
+  EXPECT_TRUE(f.wait_ended(0, 0ms)) << "the connection never ended";
+  EXPECT_EQ(f.peer(0)->end, GNIO_END_IO);
+}
+
 // A connection with reading paused, its holding buffer full, nothing to write
 // and no deadline has no operation for its loop's destroy to cancel. It is
 // ended with the loop all the same, and the loop can be detached.
@@ -3575,51 +3626,44 @@ TEST(ListenerClosed, ToldWhenTheAcceptingLoopIsDestroyed) {
   EXPECT_EQ(f.closed_calls.load(), 1);
 }
 
-// A connection with nothing in flight, closed by the caller as its loop is
-// destroyed (from the completion of an operation of the caller's own), has its
-// link freed within that call, the loop starting nothing more: the listener is
-// told once the call is over. The listener is closed by a stop first, so that
-// nothing else is left to wait for.
+// A connection's link can be freed while a callback of the connection is still
+// running: here its loop is destroyed from inside on_end, itself run by a call
+// made outside the loop's run. The listener is told once that call is over.
 TEST(ListenerClosed, ToldAfterEveryCallbackOfItsConnections) {
-  std::atomic<int> ended_first{-1};
-  GNIO_ServerConfig cfg;
-  gnio_server_config_default(&cfg);
-  cfg.limits.hold_bytes = 16; // soon full, and the holding read with it
   Fixture f;
-  f.pause_on = "hush";
-  f.make(&cfg);
-  TestLoop * t = f.add_loop();
-  GCU_Socket_Address a = f.listen();
-  f.on_closed_hook = [&](GNIO_Listener *) {
-    ended_first = f.peer(0)->ended ? 1 : 0;
+  f.make();
+  GCU_Loop * gcu = nullptr;
+  ASSERT_EQ(gcu_loop_create(&gcu, nullptr), GCU_LOOP_OK);
+  GNIO_Loop * loop = nullptr;
+  ASSERT_EQ(gnio_server_attach_loop(f.s, gcu, &loop), GNIO_OK);
+  auto run_until = [&](const std::function<bool()> & done) {
+    for (int i = 0; i < 500 && !done(); i++) {
+      (void)gcu_loop_run_once(gcu, 10);
+    }
+    return done();
   };
+  GCU_Socket_Address a = f.listen();
   Client c;
   ASSERT_TRUE(c.connect_to(a));
-  ASSERT_TRUE(c.send_text("hush"));
-  ASSERT_TRUE(eventually([&] { return f.paused.load() == 1; }));
-  ASSERT_TRUE(c.send_text(std::string(64, 'x')));
-  ASSERT_TRUE(eventually([&] {
-    size_t held = 0;
-    t->on_thread([&] { held = gnio_conn_held(f.peer(0)->conn); });
-    return held == 16;
-  }));
+  ASSERT_TRUE(run_until(
+      [&] { return f.accepted() == 1 && f.peer(0)->conn != nullptr; }));
+  // Closed by a stop, so that only the connection is waited for.
   ASSERT_EQ(gnio_server_stop(f.s, 60000), GNIO_OK);
-  ASSERT_TRUE(eventually([&] {
+  ASSERT_TRUE(run_until([&] {
     Client refusedly;
     return !refusedly.connect_to(a);
   }));
-  EXPECT_EQ(f.closed_calls.load(), 0);
-  GCU_Loop_Op last;
-  gcu_loop_op_init(&last, [](GCU_Loop_Op *, void * ud) {
-    (void)gnio_conn_close(static_cast<Peer *>(ud)->conn, GNIO_END_LOCAL);
-  }, f.peer(0));
-  t->on_thread([&] {
-    ASSERT_EQ(gcu_loop_timer_start(t->gcu, &last, 3600000), GCU_LOOP_OK);
-  });
-  t->end();
+  int inside = -1;
+  f.on_end_hook = [&] {
+    EXPECT_EQ(gcu_loop_destroy(gcu), GCU_LOOP_OK);
+    inside = f.closed_calls.load();
+  };
+  // The connection went with its loop, inside the call.
+  EXPECT_EQ(gnio_conn_close(f.peer(0)->conn, GNIO_END_LOCAL),
+      GNIO_ERR_CANCELLED);
+  EXPECT_EQ(inside, 0) << "told while a callback of its connection ran";
   EXPECT_EQ(f.closed_calls.load(), 1);
-  EXPECT_EQ(ended_first.load(), 1);
-  EXPECT_EQ(f.peer(0)->end, GNIO_END_LOCAL) << "not ended by the caller";
+  EXPECT_EQ(gnio_server_detach_loop(loop), GNIO_OK);
 }
 
 int main(int argc, char ** argv) {

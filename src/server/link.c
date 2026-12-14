@@ -35,10 +35,12 @@
  * that carried it there is run. A link is freed when the outermost of its
  * own completions (or the server's stop work on it) returns, once it is
  * closed and nothing of it is in flight; a link closed from outside those
- * frees itself from a timer or a posted record of its own. Only when its
- * loop is being destroyed, and starts nothing more, does a close from
- * outside free it at once (its connection is then freed when the call into
- * it returns, which reports ::GNIO_ERR_CANCELLED).
+ * frees itself from a timer or a posted record of its own. A link whose
+ * connection runs keeps a timer in flight, which is how its loop's destroy
+ * reaches it whatever else it has there. A link with nothing left to
+ * complete, on a loop that starts nothing more, is freed at once (its
+ * connection is then freed when the call into it returns, which reports
+ * ::GNIO_ERR_CANCELLED).
  */
 
 #include <ghoti.io/net/macros.h>
@@ -252,18 +254,31 @@ static void link_exit(GNIO_Link * link) {
 /* ---- The timer ----------------------------------------------------------- */
 
 /*
+ * A link whose connection runs always has a timer in flight, at the
+ * connection's next wakeup or, when there is none, at a time that never
+ * comes. A loop's destroy says nothing of itself; it cancels what is in
+ * flight, and this timer is what it can be relied on to find: a connection
+ * may have no read or write in flight, and the completion of one that does
+ * need not tell the connection anything, in whatever order the loop delivers
+ * them. The timer's completion finds that no timer can be started, and ends
+ * the connection.
+ */
+
+/*
  * A timer could not be started. Without one the connection's deadlines could
- * never fire, so it ends rather than outlive them. @p in_call says this may
- * be inside a call into the connection whose caller goes on using it.
+ * never fire and its loop's destroy could pass it by, so it ends rather than
+ * outlive either. @p in_call says this may be inside a call into the
+ * connection whose caller goes on using it.
  *
- * A dialed connection is the caller's: it is ended through the connection,
- * which tells its protocol and closes the transport. Closing the link alone
- * would leave the connection open over a transport that had let go of it. A
- * server's link closes, and releases the connection as it is freed.
+ * A connection that runs is ended through the connection, which tells its
+ * protocol and closes the transport: a dialed one is the caller's, and
+ * closing the link alone would leave it open over a transport that had let go
+ * of it; a server's link closes as its transport is, and releases the
+ * connection as it is freed.
  */
 static void timer_failed(GNIO_Link * link, GCU_Loop_Result why,
     bool in_call) {
-  if (!link->dialed) {
+  if (link->phase == PHASE_PROXY) {
     if (link->depth > 0) {
       link_close(link, true);
     } else if (!gcu_loop_op_is_pending(&link->post_op)) {
@@ -280,9 +295,9 @@ static void timer_failed(GNIO_Link * link, GCU_Loop_Result why,
   (void)gnio_conn_close(link->conn, link->end_as);
 }
 
-/* Keep the timer at the next time the link needs to act: the PROXY header's
- * deadline, or the connection's next wakeup. A timer set later than needed
- * is cancelled, and its completion sets it again. */
+/* Keep the timer in flight, and at the next time the link needs to act: the
+ * PROXY header's deadline, or the connection's next wakeup. A timer set later
+ * than needed is cancelled, and its completion sets it again. */
 static void sync_timer(GNIO_Link * link, bool in_call) {
   uint64_t want = GNIO_NEVER;
   if (link->phase == PHASE_PROXY) {
@@ -293,12 +308,9 @@ static void sync_timer(GNIO_Link * link, bool in_call) {
     return; // closing: the timer is the link's own
   }
   if (gcu_loop_op_is_pending(&link->timer_op)) {
-    if (want < link->timer_at || want == GNIO_NEVER) {
+    if (want < link->timer_at) {
       (void)gcu_loop_timer_cancel(link->gcu, &link->timer_op);
     }
-    return;
-  }
-  if (want == GNIO_NEVER) {
     return;
   }
   uint64_t now = link->phase == PHASE_RUNNING
@@ -632,8 +644,9 @@ static void begin_protocol(GNIO_Link * link) {
   o.hook = s->config.end_hook;
   o.since_ms = link->accepted_ms;
   o.info = link->info;
-  // The connection's own reference: a link may be freed from inside a call
-  // into its connection, whose callbacks go on after it.
+  // The connection's own reference: a link may be freed while a callback of
+  // its connection runs (its loop destroyed from inside one), and on_closed
+  // waits for the callback to return.
   gnio_server_listener_hold(link->listener);
   o.release = connection_gone;
   o.owner = link->listener;
@@ -749,7 +762,7 @@ static void proxy_bytes(GNIO_Link * link) {
 static void deferred_done(GCU_Loop_Op * op, void * ud) {
   GNIO_Link * link = ud;
   link_enter(link);
-  if (link->dialed && link->phase == PHASE_RUNNING) {
+  if (link->phase == PHASE_RUNNING) {
     (void)gnio_conn_close(link->conn, link->end_as);
   } else if (op->result.status == GCU_LOOP_OK
       || link->phase != PHASE_CLOSING) {
@@ -886,17 +899,6 @@ void gnio_link_stop(GNIO_Link * link) {
     }
   }
   link_exit(link);
-}
-
-bool gnio_link_abandon(GNIO_Link * link) {
-  if (link->phase != PHASE_RUNNING || busy(link)) {
-    return false;
-  }
-  link_enter(link);
-  // As a read cancelled by the loop's destroy ends it.
-  (void)gnio_conn_close(link->conn, GNIO_END_IO);
-  link_exit(link);
-  return true;
 }
 
 void gnio_link_end(GNIO_Link * link) {

@@ -31,6 +31,14 @@
  * destroyed under a dial made on it: cancel the dials first, and run the loop
  * until gnio_dialer_outstanding() no longer counts them.
  *
+ * A connection `on_dialed` has given may be on a loop that is destroyed. The
+ * destroy ends it, whatever it was reading or writing: its `on_end` is called
+ * from inside gcu_loop_destroy(), with ::GNIO_END_IO unless the connection
+ * was already ending for another reason. It stays the caller's, and
+ * gnio_conn_destroy() on it is safe afterwards. So that the destroy reaches
+ * it, such a connection keeps a timer in flight on its loop until it ends,
+ * deadline or none: gcu_loop_run() does not run out of work while one is open.
+ *
  * A dialer given a connector of the caller's own (script.h, for tests) may
  * dial with no loop: the caller then drives time through
  * gnio_dialer_next_wakeup() and gnio_dialer_tick().

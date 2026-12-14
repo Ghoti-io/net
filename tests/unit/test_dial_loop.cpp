@@ -312,13 +312,10 @@ static void ends_when_its_timer_cannot_start(bool inside_a_callback) {
     inside_memory = &memory;
     inside_loop = &loop;
     if (inside_a_callback) {
-      // The deadline is set from on_data, and the timer started on the way
-      // out of the link's own callback.
-      o.handler.on_data = [](GNIO_Conn * conn, void *, const uint8_t *,
-                              size_t) {
+      // The connection's first timer is started on the way out of the call
+      // that starts it, on_open's.
+      o.handler.on_open = [](GNIO_Conn *, void *) {
         inside_memory->exhaust(*inside_loop);
-        (void)gnio_conn_set_deadline(conn,
-            gnio_clock_monotonic_ms(gnio_clock_system()) + 60000);
       };
     }
     GCU_Socket_Address a = address("127.0.0.1", port);
@@ -329,12 +326,12 @@ static void ends_when_its_timer_cannot_start(bool inside_a_callback) {
     for (int i = 0; i < 5; i++) {
       (void)gcu_loop_run_once(loop.gcu, 1); // the dial's own timers go
     }
-    if (inside_a_callback) {
-      ASSERT_EQ(c.send("x"), GNIO_OK);
-    } else {
-      memory.exhaust(loop);
+    if (!inside_a_callback) {
+      // A deadline sooner than the timer in flight cancels it, to start it
+      // again from its completion: fill its place first.
       (void)gnio_conn_set_deadline(c.conn,
           gnio_clock_monotonic_ms(gnio_clock_system()) + 60000);
+      memory.exhaust(loop);
     }
     EXPECT_TRUE(loop.until([&] { return c.ended != GNIO_END_OPEN; }));
     EXPECT_EQ(c.ended, GNIO_END_OOM);
@@ -348,6 +345,154 @@ static void ends_when_its_timer_cannot_start(bool inside_a_callback) {
     }
     c.destroy();
   }
+}
+
+namespace {
+
+// What a dialed connection is doing when its loop is destroyed.
+enum class Doing { NOTHING, HOLDING, WRITING };
+
+// The far end of a dial: a server on a loop of its own, so that destroying
+// the dialer's loop leaves it be.
+struct Far {
+  Doing doing;
+  Loop loop;
+  GNIO_Server * server = nullptr;
+  GNIO_Loop * attached = nullptr;
+  GNIO_Conn * conn = nullptr;
+
+  explicit Far(Doing d) : doing(d) {
+    GNIO_ServerConfig cfg;
+    gnio_server_config_default(&cfg);
+    cfg.limits.hold_bytes = 16;
+    EXPECT_EQ(gnio_server_create(&cfg, &server), GNIO_OK);
+    EXPECT_EQ(gnio_server_attach_loop(server, loop.gcu, &attached), GNIO_OK);
+  }
+  uint16_t listen() {
+    GNIO_ListenerConfig c;
+    std::memset(&c, 0, sizeof c);
+    c.ctx = this;
+    c.on_accept = [](void * ctx, const GNIO_ConnInfo *, GNIO_ConnHandler * h,
+                      void ** out) {
+      *out = ctx;
+      h->on_open = [](GNIO_Conn * conn, void * ctx) {
+        Far * f = static_cast<Far *>(ctx);
+        f->conn = conn;
+        if (f->doing == Doing::NOTHING) {
+          (void)gnio_conn_shutdown_write(conn); // the dialed end reads an end
+        } else if (f->doing == Doing::HOLDING) {
+          std::string more(64, 'x');
+          (void)gnio_conn_write(conn,
+              reinterpret_cast<const uint8_t *>(more.data()), more.size());
+        } else {
+          (void)gnio_conn_pause_read(conn); // takes nothing
+        }
+      };
+      h->on_data = [](GNIO_Conn *, void *, const uint8_t *, size_t) {};
+      h->on_end = [](GNIO_Conn * conn, void * ctx, GNIO_EndReason) {
+        static_cast<Far *>(ctx)->conn = nullptr;
+        gnio_conn_destroy(conn);
+      };
+      return GNIO_OK;
+    };
+    GCU_Socket_Address a = address("127.0.0.1");
+    GNIO_Listener * l = nullptr;
+    EXPECT_EQ(gnio_server_listen(server, &a, &c, &l), GNIO_OK);
+    GCU_Socket_Address bound;
+    EXPECT_EQ(gnio_listener_address(l, &bound), GNIO_OK);
+    return bound.port;
+  }
+  void turn() {
+    (void)gcu_loop_run_once(loop.gcu, 1);
+  }
+  ~Far() {
+    EXPECT_EQ(gnio_server_stop(server, 0), GNIO_OK);
+    loop.destroy();
+    EXPECT_EQ(gnio_server_detach_loop(attached), GNIO_OK);
+    EXPECT_EQ(gnio_server_destroy(server, nullptr), GNIO_OK);
+  }
+};
+
+void destroy_the_loop_under_a_dialed_connection(Doing doing) {
+  Far remote(doing);
+  uint16_t port = remote.listen();
+  Loop loop;
+  GNIO_DialerConfig cfg;
+  gnio_dialer_config_default(&cfg);
+  // A write goes to the system hold_bytes at a time: the whole of this one,
+  // so that nothing is left to try once it is in flight.
+  cfg.limits.hold_bytes = doing == Doing::WRITING ? 32 << 20 : 16;
+  cfg.limits.max_output_bytes = 32 << 20;
+  Client c;
+  bool eof = false;
+  {
+    Dialer dialer(loop, &cfg);
+    GNIO_DialOptions o = c.options();
+    o.handler.on_read_eof = [](GNIO_Conn * conn, void * ctx) {
+      (void)conn;
+      static_cast<Client *>(ctx)->read = "eof";
+    };
+    GCU_Socket_Address at = address("127.0.0.1", port);
+    ASSERT_EQ(gnio_dial_address(dialer.d, loop.gcu, &at, 1, &o, &c.dial),
+        GNIO_OK);
+    ASSERT_TRUE(loop.until([&] {
+      remote.turn();
+      return c.calls && remote.conn;
+    }));
+    ASSERT_EQ(c.result, GNIO_OK);
+  }
+  if (doing == Doing::HOLDING) {
+    ASSERT_EQ(gnio_conn_pause_read(c.conn), GNIO_OK);
+  } else if (doing == Doing::WRITING) {
+    std::string much(32 << 20, 'w'); // more than the system buffers
+    ASSERT_EQ(c.send(much), GNIO_OK);
+  }
+  size_t was = 0;
+  int still = 0;
+  ASSERT_TRUE(loop.until([&] {
+    remote.turn();
+    if (doing == Doing::NOTHING) {
+      eof = c.read == "eof";
+      return eof;
+    }
+    if (doing == Doing::HOLDING) {
+      return gnio_conn_held(c.conn) == 16;
+    }
+    size_t queued = gnio_conn_output_buffered(c.conn);
+    still = queued == was ? still + 1 : 0;
+    was = queued;
+    return still > 20; // the output no longer moving
+  }));
+  for (int i = 0; i < 5; i++) {
+    (void)gcu_loop_run_once(loop.gcu, 1);
+    remote.turn();
+  }
+  loop.destroy();
+  EXPECT_EQ(c.ended, GNIO_END_IO) << "the loop took the connection with it";
+  if (c.ended == GNIO_END_OPEN) {
+    c.conn = nullptr; // its transport is gone
+  }
+  c.destroy();
+}
+
+} // namespace
+
+// A dialed connection is the caller's, and its loop's destroy ends it,
+// whatever it is doing: reading nothing with nothing to write, holding a full
+// buffer, or with a write the system holds.
+TEST(DialLoop, DestroyingTheLoopEndsAnIdleDialedConnection) {
+  NEEDS_A_LOOP();
+  destroy_the_loop_under_a_dialed_connection(Doing::NOTHING);
+}
+
+TEST(DialLoop, DestroyingTheLoopEndsAPausedDialedConnection) {
+  NEEDS_A_LOOP();
+  destroy_the_loop_under_a_dialed_connection(Doing::HOLDING);
+}
+
+TEST(DialLoop, DestroyingTheLoopEndsADialedConnectionWithAWriteHeld) {
+  NEEDS_A_LOOP();
+  destroy_the_loop_under_a_dialed_connection(Doing::WRITING);
 }
 
 TEST(DialLoop, AConnectionWhoseTimerCannotStartIsEnded) {

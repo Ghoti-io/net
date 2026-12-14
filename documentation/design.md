@@ -713,10 +713,9 @@ the server's lock, and every post to a loop (a hand-off, a listener's start,
 a stop) is made under that lock and skips a loop that is gone. A loop
 destroyed while attached is therefore never chosen again, what was queued to
 it is cancelled with it, and the other loops go on; the gone loop counts as
-drained once its destroy has delivered everything. The
-cancellations end what has an operation in flight; a connection with none
-(reading paused and its holding buffer full, nothing to write, no deadline)
-is ended by the watch's completion, with the reason a cancelled read gives. A loop is detached on its
+drained once its destroy has delivered everything. A loop's
+destroy ends every connection on it, with `GNIO_END_IO` unless what was
+cancelled first says more (see *Listening*, the socket transport). A loop is detached on its
 thread or after its destroy: after, it is freed at once; before, the timer is
 cancelled and the loop freed when that completion arrives (its next
 iteration, or its destroy), and until then `gnio_server_destroy` counts it.
@@ -751,9 +750,9 @@ loop may not yet have been offered to `on_accept`. `on_closed` says when:
 once, after the listener closed and the last of those connections was freed.
 The listener counts what keeps it waiting: itself while open, each link from
 the accept to its freeing, and each connection until its own memory is freed,
-which can outlast its link when a loop's destroy ends a connection from
-inside a call into it. The connections' count is what keeps the telling out
-of their own callbacks. The call is made with no lock held, on the loop
+which outlasts its link when a loop is destroyed from inside a callback of
+the connection. The connections' count is what keeps the telling out of
+their own callbacks. The call is made with no lock held, on the loop
 thread that gave up the last of them, so it may listen or stop. A failed
 listener is told after its `GNIO_SERVER_EVENT_LISTENER_FAILED`. The server
 counts a listener as outstanding until the call has returned, so
@@ -958,17 +957,24 @@ never left with a connection that could not be made. The socket transport
 under it keeps one read and one write in flight at most, each with a buffer
 of `hold_bytes` (the write's no larger than `max_output_bytes`), reports the
 write in flight as `unsent` so the FIN follows its last byte, and keeps one
-timer at the connection's next wakeup (`gnio_conn_next_wakeup`), which the
-connection tells it of whenever that may have moved. A connection the server
+timer in flight for as long as the connection runs: at the connection's next
+wakeup (`gnio_conn_next_wakeup`), which the connection tells it of whenever
+that may have moved, or at a time that never comes. A connection the server
 made belongs to the server: `gnio_conn_destroy` on it closes it, and the
 server frees it, with its socket, once nothing of the socket is in flight.
 The transport's close cancels its read, write and timer, and the state is
 freed from the last of their completions, never from inside a call into the
 connection; one closed with nothing in flight frees itself from a timer of
-its own. A dialed connection whose timer cannot be started (no memory, or a
-loop being destroyed) has no way to keep its deadlines: it is ended through
-the connection, so its protocol has `on_end`, with `GNIO_END_OOM` or
-`GNIO_END_IO`. `gnio_conn_info` reports who a connection is with.
+its own. A connection whose timer cannot be started (no memory, or a loop
+being destroyed) has no way to keep its deadlines: it is ended through the
+connection, so its protocol has `on_end`, with `GNIO_END_OOM` or
+`GNIO_END_IO`. That is also how a loop's destroy is learned of, and why the
+timer is there with no deadline to keep: a connection can have no read or
+write in flight (reading paused with the holding buffer full, or an end read
+and nothing to write), the completion of the one it has can leave it nothing
+to do (a write that held all the output), and the order completions are
+delivered in differs between systems. The timer's cancellation does not
+depend on any of them. It holds for a dialed connection as for a server's. `gnio_conn_info` reports who a connection is with.
 
 **TLS handshakes in progress** are counted per loop, against
 `max_handshakes_per_loop`; a connection asks before it starts one, and a
@@ -2026,8 +2032,9 @@ rules out:
 | `proxy-v2-buffer-not-grown` | a version 2 header longer than the read buffer is never given room, and is refused | `ServerProxy.AVersion2HeaderLongerThanTheBufferIsTaken` |
 | `adopt-takes-a-non-listener` | an adopted socket is taken whether it listens or not | `ServerAdopt.ANonListenerOrABadConfigurationIsRefusedAndLeftOpen` |
 | `adopt-closes-callers-socket` | a listener that cannot start closes the handle the caller passed to adopt, which the caller still owns | `ServerAdopt.ARefusalLeavesTheSocketOpenAndTheCallers` |
-| `idle-link-left-on-gone-loop` | a connection with nothing in flight is not ended with its loop | `ServerStop.ALoopsDestroyEndsAConnectionWithNothingInFlight` |
-| `idle-links-only-one-ended` | only the first such connection is ended | `ServerStop.ALoopsDestroyEndsAConnectionWithNothingInFlight` |
+| `server-link-idle-untimed` | a server's connection with no deadline has no timer, and nothing ends it with its loop | `ServerStop.ALoopsDestroyEndsAConnectionWithNothingInFlight` |
+| `dialed-link-idle-untimed` | the same for a dialed connection | `DialLoop.DestroyingTheLoopEndsAnIdleDialedConnection` |
+| `server-timer-loss-releases` | a server's connection that loses its timer is released instead of ended for the loss | `ServerStop.ALoopsDestroyEndsAConnectionWithNothingInFlight` |
 | `listener-closed-never-told` | `on_closed` is never called | `ListenerClosed.ToldOnceWhenAStopClosesIt` |
 | `listener-closed-not-outstanding` | the server does not count a listener whose `on_closed` is running | `ListenerClosed.ToldOnceWhenAStopClosesIt` |
 | `listener-closed-before-handoff` | a connection on its way to a loop does not keep its listener waiting | `ListenerClosed.WaitsForAConnectionNoLoopHasTakenYet` |
@@ -2272,8 +2279,8 @@ rules out:
 | `dialer-resolver-queue-default` | the dialer's own resolver keeps cutil's queue, which holds half the lookups the limit allows | `DialLoop.TheDialersOwnResolverHoldsEveryLookupItsLimitAllows` |
 | `resolver-limit-uncounted` | a resolver's refusal at its own limit is not counted | `DialLoop.AResolversOwnLimitIsCounted` |
 | `script-answers-outlive-failed-start` | a scripted start that runs out of memory part way leaves answers naming the lookup the dialer frees | `Resolver.AScriptedStartThatFailsLeavesNothingDue` |
-| `dialed-timer-failure-untold` | a dialed connection whose timer cannot start has its link closed under it | `DialLoop.AConnectionWhoseTimerCannotStartIsEnded` |
-| `dialed-timer-failure-closes-the-link` | the same, from inside a callback of the link | `DialLoop.ATimerThatCannotStartInsideACallbackEndsTheConnection` |
+| `dialed-timer-failure-untold` | a dialed connection whose timer cannot start inside a call into it is never ended | `DialLoop.ATimerThatCannotStartInsideACallbackEndsTheConnection` |
+| `dialed-timer-failure-closes-the-link` | a dialed connection whose timer cannot start again has its link closed under it | `DialLoop.AConnectionWhoseTimerCannotStartIsEnded` |
 | `fiber-upgrade-not-told` | a fiber parked for room across a STARTTLS is never woken | `Fiber.ParkedForRoomAcrossAnUpgradeIsWoken` |
 | `fiber-stop-not-told` | a parked fiber hears of a server's stop only when the drain time ends | `Fiber.AStopWakesTheWaitingPark` |
 | `fiber-stop-told-again` | every park after a stop says so, and none waits | `Fiber.AServersStopIsSaidOnce` |

@@ -794,7 +794,10 @@ plant timer-leaked-per-connection src/server/link.c testServer \
     (void)gcu_loop_timer_cancel(gcu, &link->timer_op);
   }
   if (link->depth > 0 || busy(link)) {' \
-  '  if (link->depth > 0 || busy(link)) {'
+  '  if (gcu_loop_op_is_pending(&link->timer_op) && link->timer_at == GNIO_NEVER) {
+    (void)gcu_loop_timer_cancel(gcu, &link->timer_op);
+  }
+  if (link->depth > 0 || busy(link)) {'
 
 # The drain time passes and nothing is ended: the stop waits on the
 # connection.
@@ -1221,17 +1224,19 @@ plant dial-tls-not-started src/dial/dial.c testDial_tls \
   '  if (false) {
     // The handshake follows'
 
-# A dialed connection whose timer cannot start outside a callback of its own
-# has its link closed under it, and is never told.
+# A dialed connection whose timer cannot start inside a call into it is left
+# for the posted record, which does nothing: it is never told.
 plant dialed-timer-failure-untold src/server/link.c testDial_loop \
-  'DialLoop.AConnectionWhoseTimerCannotStartIsEnded' \
-  'assert: tests/unit/test_dial_loop.cpp: Value of: loop.until([&] { return c.ended != GNIO_END_OPEN; })' \
-  '  if (link->dialed && link->phase == PHASE_RUNNING) {' \
-  '  if (false) {'
-
-# The same from inside a callback of the link.
-plant dialed-timer-failure-closes-the-link src/server/link.c testDial_loop \
   'DialLoop.ATimerThatCannotStartInsideACallbackEndsTheConnection' \
+  'assert: tests/unit/test_dial_loop.cpp: Value of: loop.until([&] { return c.ended != GNIO_END_OPEN; })' \
+  '  if (link->phase == PHASE_RUNNING) {
+    (void)gnio_conn_close(link->conn, link->end_as);' \
+  '  if (false) {
+    (void)gnio_conn_close(link->conn, link->end_as);'
+
+# Outside one, the link is closed under the connection instead.
+plant dialed-timer-failure-closes-the-link src/server/link.c testDial_loop \
+  'DialLoop.AConnectionWhoseTimerCannotStartIsEnded' \
   'assert: tests/unit/test_dial_loop.cpp: Value of: loop.until([&] { return c.ended != GNIO_END_OPEN; })' \
   '  // Last: the link may be freed inside.
   (void)gnio_conn_close(link->conn, link->end_as);' \
@@ -1402,8 +1407,13 @@ plant deadline-timer-unset src/dial/dial.c testDial_loop \
 plant dialed-timers-never-start src/server/link.c testDial_loop \
   'DialLoop.ADialedConnectionsDeadlinePasses' \
   'assert: tests/unit/test_dial_loop.cpp: Value of: loop.until([&] { return c.ended != GNIO_END_OPEN; })' \
-  'if (want == GNIO_NEVER) {' \
-  'if (want == GNIO_NEVER || link->dialed) {'
+  '  if (gcu_loop_op_is_pending(&link->timer_op)) {
+    if (want < link->timer_at) {' \
+  '  if (link->dialed) {
+    return;
+  }
+  if (gcu_loop_op_is_pending(&link->timer_op)) {
+    if (want < link->timer_at) {'
 
 # A dialed connection's handshake does not take the dialer's time.
 plant dialer-handshake-time-ignored src/dial/dial.c testDial_tls \
@@ -1679,21 +1689,35 @@ plant source-prefix-dropped src/dial/dial.c testDial_engine \
   '        s->prefix_length = from[i].prefix_length;' \
   '        s->prefix_length = 0;'
 
-# A connection with nothing in flight is left over a loop that is gone.
-plant idle-link-left-on-gone-loop src/server/server.c testServer \
+# A connection with no deadline has no timer: a loop's destroy finds nothing
+# of one that reads and writes nothing.
+plant server-link-idle-untimed src/server/link.c testServer \
   'ServerStop.ALoopsDestroyEndsAConnectionWithNothingInFlight' \
   'assert: tests/unit/test_server.cpp: Value of: f.wait_ended(i, 0ms)' \
-  '  abandon_links(loop);
-' \
-  '  (void)abandon_links;
-'
+  '  uint64_t now = link->phase == PHASE_RUNNING' \
+  '  if (want == GNIO_NEVER && !link->dialed) {
+    return;
+  }
+  uint64_t now = link->phase == PHASE_RUNNING'
 
-# Only the first of them is ended.
-plant idle-links-only-one-ended src/server/server.c testServer \
+# The same for a dialed connection.
+plant dialed-link-idle-untimed src/server/link.c testDial_loop \
+  'DialLoop.DestroyingTheLoopEndsAnIdleDialedConnection' \
+  'assert: tests/unit/test_dial_loop.cpp: c.ended == GNIO_END_IO' \
+  '  uint64_t now = link->phase == PHASE_RUNNING' \
+  '  if (want == GNIO_NEVER && link->dialed) {
+    return;
+  }
+  uint64_t now = link->phase == PHASE_RUNNING'
+
+# A server's connection that loses its timer is released, not ended for it.
+plant server-timer-loss-releases src/server/link.c testServer \
   'ServerStop.ALoopsDestroyEndsAConnectionWithNothingInFlight' \
-  'assert: tests/unit/test_server.cpp: Value of: f.wait_ended(i, 0ms)' \
-  '    link = gnio_link_abandon(link) ? loop->link_list : gnio_link_next(link);' \
-  '    link = gnio_link_abandon(link) ? NULL : gnio_link_next(link);'
+  'assert: tests/unit/test_server.cpp: f.peer(i)->end == GNIO_END_IO' \
+  '  if (link->phase == PHASE_PROXY) {
+    if (link->depth > 0) {' \
+  '  if (!link->dialed) {
+    if (link->depth > 0) {'
 
 # The callback is kept and never made.
 plant listener-closed-never-told src/server/server.c testServer \
@@ -1730,7 +1754,7 @@ plant listener-closed-before-handoff src/server/link.c testServer \
 # A connection takes no reference: told inside a call into it.
 plant listener-closed-inside-a-callback src/server/link.c testServer \
   'ListenerClosed.ToldAfterEveryCallbackOfItsConnections' \
-  'assert: tests/unit/test_server.cpp: ended_first.load() == 1' \
+  'assert: tests/unit/test_server.cpp: inside == 0' \
   '  gnio_server_listener_hold(link->listener);
   o.release = connection_gone;' \
   '  o.release = NULL;

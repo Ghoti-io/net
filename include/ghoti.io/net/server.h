@@ -346,7 +346,9 @@ GNIO_API GNIO_Result gnio_server_create(const GNIO_ServerConfig * config,
  * cancels it, and from its completion on the server posts nothing more to
  * the loop and hands it no connection. So a loop may be destroyed while
  * attached; what was queued to it is cancelled with it (hand-offs closed,
- * their caps returned), and the other loops go on.
+ * their caps returned), every connection on it is ended, its `on_end` called
+ * from inside the destroy with ::GNIO_END_IO unless it was already ending for
+ * another reason, and the other loops go on.
  *
  * @param server The server.
  * @param loop The loop.
