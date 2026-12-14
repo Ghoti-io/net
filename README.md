@@ -166,6 +166,9 @@ drive.
   header from listed sources only and report the client it names; listeners
   that serve TLS from the first byte; and a stop that always finishes, with
   a drain time.
+- `observe.h`: the end hook, called once as each connection ends with why, what
+  TLS said, how many bytes moved and how long it lasted, and never a byte of
+  what moved; `gnio_server_stats` answers the counts beside it.
 - `inherit.h`: `gnio_inherited_from_environment`, the listening sockets a
   service manager passed (`LISTEN_FDS`, `LISTEN_FDNAMES`), taken only when
   `LISTEN_PID` (and, on Linux, `LISTEN_PIDFDID`) names this process.

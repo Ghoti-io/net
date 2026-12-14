@@ -134,8 +134,10 @@ printf 'check-defects: control passes\n'
 # Each <old> must occur exactly once in <file> when its edit is applied; the
 # edits are applied in order, so one plant can add a field and use it.
 #
-# <program> is a unit-test executable, whose <expected failure> is the name of
-# the test that must fail, or `fuzz-replay`, whose <expected failure> is the
+# <program> is `check-counters`, the source gate, whose <expected failure> is
+# the message it prints and whose assertion is `assert: ` and that message; or
+# a unit-test executable, whose <expected failure> is the name of the test that
+# must fail; or `fuzz-replay`, whose <expected failure> is the
 # invariant message the fuzz harness prints before it aborts. Only that one
 # program is run: `make test` stops at the first executable that fails, so a
 # defect that breaks an earlier one as well would otherwise never reach the
@@ -194,7 +196,11 @@ PY
   # they are removed, and a path that cannot be built is an error.
   rm -rf "$dir/$BUILD_DIR"/apps/test* "$dir/$BUILD_DIR"/apps/*.a \
     "$dir/$BUILD_DIR"/apps/*.so* "$dir/$BUILD_DIR"/apps/fuzz
-  if [ "$exe" = fuzz-replay ]; then
+  if [ "$exe" = check-counters ]; then
+    ( cd "$dir" && bounded "$MAKE_CMD" --no-print-directory check-counters $MARGS ) > "$dir.log" 2>&1
+    rc=$?
+    pattern="check-counters: .*$expect"
+  elif [ "$exe" = fuzz-replay ]; then
     ( cd "$dir" && bounded "$MAKE_CMD" --no-print-directory fuzz-replay $MARGS ) > "$dir.log" 2>&1
     rc=$?
     pattern="fuzz_net_[a-z_]*: invariant: $expect"
@@ -218,7 +224,10 @@ PY
     trap - EXIT
     fail=1
   else
-    if [ "$exe" = fuzz-replay ]; then
+    if [ "$exe" = check-counters ]; then
+      # Without the line number, which an edit above moves.
+      got=$(sed -n 's/^check-counters: //p' "$dir.log" | sed 's/:[0-9]*:/:/')
+    elif [ "$exe" = fuzz-replay ]; then
       got=$(python3 "$ROOT/tools/gtest-failure.py" --fuzz "$dir.log")
     else
       got=$(python3 "$ROOT/tools/gtest-failure.py" "$dir.log" "$expect")
@@ -231,7 +240,9 @@ PY
     fi
     # Every test the plant fails in that program, not only the one named for
     # it: what else turns red is part of what the plant shows.
-    if [ "$exe" = fuzz-replay ]; then
+    if [ "$exe" = check-counters ]; then
+      all=check-counters
+    elif [ "$exe" = fuzz-replay ]; then
       all=$(grep -o 'fuzz_net_[a-z_]*: invariant: .*' "$dir.log" | sort -u \
         | sed 's/^fuzz_net_[a-z_]*: invariant: //' | paste -sd ';' -)
     else
@@ -593,8 +604,8 @@ plant cancelled-handoff-cap-kept src/server/link.c testServer \
 plant total-cap-unenforced src/server/server.c testServer \
   'ServerCaps.TheTotalCapRefusesAndTheListenerGoesOn' \
   'assert: tests/unit/test_server.cpp: refused(c2, a) == Got::RESET' \
-  '  } else if (s->stats.connections >= s->limits.max_connections) {' \
-  '  } else if (s->stats.connections > s->limits.max_connections) {'
+  '  } else if (READ_FIELD(s, connections) >= s->limits.max_connections) {' \
+  '  } else if (READ_FIELD(s, connections) > s->limits.max_connections) {'
 
 # A refused connection stops the listener: it is never armed again.
 plant listener-stops-on-cap src/server/server.c testServer \
@@ -1115,7 +1126,7 @@ plant outstanding-counts-connections-only src/server/server.c testServer \
   '  size_t outstanding = outstanding_locked(s);
   unlock(s);
   if (outstanding == 0 && foreign_bytes(s) > 0) {' \
-  '  size_t outstanding = (size_t)s->stats.connections;
+  '  size_t outstanding = (size_t)READ_FIELD(s, connections);
   unlock(s);
   if (outstanding == 0 && foreign_bytes(s) > 0) {'
 
@@ -1942,6 +1953,81 @@ plant conn-local-certificate-not-passed src/conn/conn.c testTls_wrap \
     return GTLS_OK;
   }
   return GTLS_ERR_INVALID;'
+
+# A count added without the atomic: a lost increment under two threads that
+# no test is sure to see.
+plant counter-without-atomic src/observe/counter_internal.h check-counters \
+  'gnio_counter_add does not call' \
+  'assert: src/observe/counter_internal.h: gnio_counter_add does not call gcu_atomic_fetch_add_u64(&c->value, n)' \
+  '(void)gcu_atomic_fetch_add_u64(&c->value, n);' \
+  'c->value += n;'
+
+# The alignment the atomics need on a 32-bit host, where nothing here runs
+# to fault on it.
+plant counter-misaligned src/observe/counter_internal.h check-counters \
+  'not declared' \
+  'assert: src/observe/counter_internal.h: the counter'\''s member is not declared `GNIO_ALIGNAS8 uint64_t value;`' \
+  '  GNIO_ALIGNAS8 uint64_t value;' \
+  '  uint64_t value;'
+
+# A count changed outside its functions.
+plant counter-changed-plainly src/server/server.c check-counters \
+  'touched outside its functions' \
+  'assert: src/server/server.c: a counter'\''s value is touched outside its functions' \
+  '  gnio_counter_add(counter, 1);' \
+  '  counter->value++;'
+
+# The end hook called twice for one connection.
+plant end-hook-twice src/conn/conn.c testEnd_hook \
+  'EndHook.CalledOncePerConnection' \
+  'assert: tests/unit/test_end_hook.cpp: d.reports.size() == 1u' \
+  '    c->hook.fn(c->hook.user, &report);' \
+  '    c->hook.fn(c->hook.user, &report);
+    c->hook.fn(c->hook.user, &report);'
+
+# The report carries the name the client asked for.
+plant end-hook-gets-server-name src/conn/conn.c testEnd_hook \
+  'Observability.NoSentinelReachesAHookOrCounter' \
+  'assert: tests/unit/test_end_hook.cpp: seen.find(secret) == std::string::npos' \
+  '  r->listener = c->listener;' \
+  '  r->listener = c->listener;
+  const unsigned char * sni = NULL;
+  size_t sni_len = 0;
+  if (c->tls && gtls_conn_server_name(c->tls, &sni, &sni_len) == GTLS_OK
+      && sni) {
+    r->listener = (const char *)sni;
+  }'
+
+# A handshake the deadline ended, counted as one that failed.
+plant handshake-timeout-counted-as-failure src/conn/conn.c testEnd_hook \
+  'EndHook.CountsAHandshakeThatTimedOut' \
+  'assert: tests/unit/test_end_hook.cpp: gnio_counter_read(&d.counts.handshakes_timed_out) == 1u' \
+  '    if (reason == GNIO_END_HANDSHAKE_DEADLINE) {' \
+  '    if (reason == GNIO_END_COUNT) {'
+
+# What the transport took is not counted.
+plant bytes-out-not-counted src/conn/conn.c testEnd_hook \
+  'EndHook.CalledOncePerConnection' \
+  'assert: tests/unit/test_end_hook.cpp: e.bytes_out == 7u' \
+  '    c->bytes_out += *n;
+' \
+  ''
+
+# A close made inside on_timeout is not reported as a timeout.
+plant timeout-close-not-reported src/conn/conn.c testEnd_hook \
+  'EndHook.ACloseInsideOnTimeoutIsATimeout' \
+  'assert: tests/unit/test_end_hook.cpp: Value of: d.reports[0].timed_out' \
+  '  c->in_timer = true;
+  c->timer = which;' \
+  '  c->in_timer = false;
+  c->timer = which;'
+
+# A server that does not hand its end hook to its connections.
+plant server-end-hook-not-passed src/server/link.c testServer \
+  'Server.TheEndHookAndTheCountsSeeEachConnection' \
+  'assert: tests/unit/test_server.cpp: Value of: eventually([&] { std::lock_guard<std::mutex> lk(seen.m); return seen.reports.size() == 1; })' \
+  '  d.hook = s->config.end_hook;' \
+  '  memset(&d.hook, 0, sizeof d.hook);'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2

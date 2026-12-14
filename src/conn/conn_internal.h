@@ -31,6 +31,9 @@
 #include <ghoti.io/net/macros.h>
 
 #include <ghoti.io/net/conn.h>
+#include <ghoti.io/net/observe.h>
+
+#include "../observe/counter_internal.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -51,6 +54,16 @@ typedef struct GNIO_ConnDriver {
   /** The handshake deadline gnio_conn_start_tls() uses when it is given
    *  none; 0 for the default. */
   uint64_t handshake_ms;
+  /** The server's or dialer's counts, or NULL. They must outlive the
+   *  connection. */
+  GNIO_ConnCounters * counters;
+  /** The end hook; a NULL `fn` for none. */
+  GNIO_EndHook hook;
+  /** The connection was dialed. */
+  bool dialed;
+  /** When its duration runs from, on the connection's clock; 0 for its
+   *  start. */
+  uint64_t since_ms;
 } GNIO_ConnDriver;
 
 /**

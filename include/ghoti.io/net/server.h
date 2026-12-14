@@ -61,6 +61,7 @@
 #include <ghoti.io/net/budget.h>
 #include <ghoti.io/net/conn.h>
 #include <ghoti.io/net/core.h>
+#include <ghoti.io/net/observe.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -236,6 +237,8 @@ typedef struct GNIO_ServerConfig {
   void (*on_stopped)(void * ctx);
   /** Passed to `on_event` and `on_stopped`. */
   void * ctx;
+  /** Called as each connection ends (observe.h); none by default. */
+  GNIO_EndHook end_hook;
 } GNIO_ServerConfig;
 
 /** @brief Counts kept by a server; see gnio_server_stats(). */
@@ -262,6 +265,18 @@ typedef struct GNIO_ServerStats {
   /** TLS handshakes never started: their loop was at
    *  `max_handshakes_per_loop`, and the connection was ended. */
   uint64_t refused_handshakes;
+  /** TLS handshakes begun on the server's connections; one refused by the
+   *  loop's cap is not begun. */
+  uint64_t handshakes_started;
+  uint64_t handshakes_completed; ///< Handshakes that completed.
+  /** Handshakes that ended before completing, other than at their
+   *  deadline. */
+  uint64_t handshakes_failed;
+  uint64_t handshakes_timed_out; ///< Handshakes ended by their deadline.
+  /** Started connections ended, by reason. */
+  uint64_t ends[GNIO_END_COUNT];
+  uint64_t bytes_in;  ///< Read by the server's connections, over TLS as ciphertext.
+  uint64_t bytes_out; ///< Taken by their transports, likewise.
 } GNIO_ServerStats;
 
 /**

@@ -43,12 +43,28 @@
 #include <ghoti.io/net/server.h>
 
 #include "../caps/caps_internal.h"
+#include "../observe/counter_internal.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 typedef struct GNIO_Link GNIO_Link;
+
+/** The server's counts: GNIO_ServerStats, each an atomic. */
+#define GNIO_SERVER_COUNTS(X) \
+  X(connections) X(handoffs) X(accepted) X(refused_total) X(refused_address) \
+  X(refused_proxy) X(refused_memory) X(refused_pressure) X(refused_source) \
+  X(refused_header) X(refused_by_protocol) X(refused_stopping) \
+  X(accept_errors) X(backoffs) X(stopped_at_deadline) X(handshakes) \
+  X(refused_handshakes)
+
+typedef struct GNIO_ServerCounters {
+#define GNIO_SERVER_COUNT_MEMBER(name) GNIO_Counter name;
+  GNIO_SERVER_COUNTS(GNIO_SERVER_COUNT_MEMBER)
+#undef GNIO_SERVER_COUNT_MEMBER
+  GNIO_ConnCounters conns; // added to by the server's connections
+} GNIO_ServerCounters;
 
 struct GNIO_Loop {
   GNIO_Server * server;
@@ -133,7 +149,7 @@ struct GNIO_Server {
   uint64_t drain_until;  // monotonic ms
   size_t loops_running;  // attached and not drained
   bool stopped_reported;
-  GNIO_ServerStats stats;
+  GNIO_ServerCounters counts; // atomics; the gauges also change under lock
   size_t loops_releasing; // detached, their watch not yet completed
   GCU_Thread * threads;
   size_t thread_count;
@@ -219,8 +235,9 @@ GNIO_INTERNAL_API void gnio_server_link_taken(GNIO_Loop * loop);
 GNIO_INTERNAL_API GNIO_Result gnio_server_take_client(GNIO_Server * server,
     const GNIO_ClientKey * key, bool by_proxy);
 
-/** Count a refusal in the stats; which is the field's offset. */
-GNIO_INTERNAL_API void gnio_server_count(GNIO_Server * server, size_t offset);
+/** Count one of the server's counts. */
+GNIO_INTERNAL_API void gnio_server_count(GNIO_Server * server,
+    GNIO_Counter * counter);
 
 /** What a failed accept means (see server.c, classify()). */
 typedef enum {

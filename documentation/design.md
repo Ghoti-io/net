@@ -147,6 +147,7 @@ on top of them. This list grows as the rest is built.
   scripted fetcher for tests; strict server names, ALPN from the protocol and
   the NIST preset; endpoints whose contexts are swapped and counted,
   borrowed objects held by refs, and ticket-key rotation.
+- The server's counts and its end hook (see *Observability*).
 - `examples/toyline`, the line protocol served over TLS by a listener, and
   the interop it is checked by (see *TLS*).
 - Unit tests of all of the above. The connection's mechanisms are tested
@@ -1430,6 +1431,46 @@ image's compiler, and is recorded with the commit it ran on.
 | `interop-client-output-dropped` | client containers run with the `none` log driver, which loses the end of a client's output now and then | the flood's log driver |
 | `interop-timeout-leaves-container` | a client that times out leaves its container running | the flood's removal, and the end-of-run sweep |
 
+## Observability
+
+A server keeps counts and reports each connection's end. Both say what
+happened and how much moved, and neither has a field that could carry a byte
+of what moved, a server name, a key or a secret.
+
+**Counts.** `gnio_server_stats` answers them: the connections open and handed
+off, every refusal by its cause, accept errors and pauses, handshakes in
+progress, started, completed, failed and timed out, ends by `GNIO_EndReason`,
+and bytes read and written. Bytes are the transport's, so over TLS they count
+ciphertext, and a PROXY header, which is read before the connection exists, is
+not among them. A handshake refused by the per-loop cap is counted as refused
+and not as started. A handshake counts as timed out when the handshake
+deadline ends the connection, and as failed when anything else ends it before
+it completes.
+
+Each count is a 64-bit atomic in a wrapper type, so that `++` on one does not
+compile, and it is changed and read only by three functions. The member is
+declared aligned to 8, which the atomics require on a 32-bit host, where a
+`uint64_t` in a struct is aligned to 4. `make check-counters`
+(`tools/check-counters.py`, part of `make test`) holds the source to this: a
+data race on a count is something no test is sure to see. The counts that are
+also limits (connections, hand-offs, handshakes) change under the server's
+lock, so that a cap is decided and counted as one step; `gnio_server_stats`
+reads under the same lock. Counts that only grow are read without any claim
+that two of them were true at the same instant.
+
+**The end hook.** `GNIO_ServerConfig.end_hook` is called once for each
+connection that was started, on its loop's thread, after its `on_end` has
+returned. The `GNIO_EndReport` is taken before `on_end` runs, so that nothing
+the protocol does there changes it. It holds the reason; whether a timer ended
+the connection and which (one of the connection's own, including a close made
+inside `on_timeout`; the handshake deadline and the staged close's bounds are
+named by their reasons); the TLS failure and the alert sent; bytes in and out;
+the time since the accept; the two addresses, the client's behind a PROXY
+listener; and the listener's configured name. A connection refused at accept
+or by `on_accept` was never a connection to the protocol: it is counted and
+not reported. A test sends a marked payload and a server name through a TLS
+connection and looks for them in everything the hook and the counts hold.
+
 ## The test seam
 
 `GNIO_Script` (`script.h`) is a transport whose far side is a script of the
@@ -1838,6 +1879,15 @@ rules out:
 | `fuzz-tls-context-leak` | a connection's context reference is never released | `fuzz_net_tls`: context released |
 | `fuzz-tls-forbidden-call` | as `eof-while-suspended` | `fuzz_net_tls`: forbidden call while suspended |
 | `fuzz-tls-output-bound` | a write is admitted against the plaintext alone | `fuzz_net_tls`: output bound |
+| `counter-without-atomic` | a count is added to without the atomic | `check-counters` |
+| `counter-misaligned` | a count loses the alignment the atomics need on a 32-bit host | `check-counters` |
+| `counter-changed-plainly` | a count is changed outside its functions | `check-counters` |
+| `end-hook-twice` | the end hook is called twice for one connection | `EndHook.CalledOncePerConnection` |
+| `end-hook-gets-server-name` | the report carries the name the client asked for | `Observability.NoSentinelReachesAHookOrCounter` |
+| `handshake-timeout-counted-as-failure` | a handshake the deadline ended counts as one that failed | `EndHook.CountsAHandshakeThatTimedOut` |
+| `bytes-out-not-counted` | what the transport took is not counted | `EndHook.CalledOncePerConnection` |
+| `timeout-close-not-reported` | a close inside `on_timeout` is not reported as a timeout | `EndHook.ACloseInsideOnTimeoutIsATimeout` |
+| `server-end-hook-not-passed` | a server does not give its connections its end hook | `Server.TheEndHookAndTheCountsSeeEachConnection` |
 
 ## Sources
 

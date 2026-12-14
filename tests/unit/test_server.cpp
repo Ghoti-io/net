@@ -619,6 +619,50 @@ void expect_echo(Client & c, const std::string & text) {
 
 /* ---- Serving ----------------------------------------------------------------- */
 
+TEST(Server, TheEndHookAndTheCountsSeeEachConnection) {
+  struct Seen {
+    std::mutex m;
+    std::vector<GNIO_EndReport> reports;
+    std::vector<std::string> names;
+  } seen;
+  GNIO_ServerConfig cfg;
+  gnio_server_config_default(&cfg);
+  cfg.end_hook.user = &seen;
+  cfg.end_hook.fn = [](void * user, const GNIO_EndReport * r) {
+    Seen * s = static_cast<Seen *>(user);
+    std::lock_guard<std::mutex> lk(s->m);
+    s->reports.push_back(*r);
+    s->names.push_back(r->listener ? r->listener : "");
+  };
+  Fixture f;
+  f.make(&cfg);
+  f.add_loop();
+  GCU_Socket_Address a = f.listen();
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  expect_echo(c, "hello");
+  c.shut_write();
+  std::string rest;
+  EXPECT_EQ(c.read_to_end(rest), Got::END);
+  ASSERT_TRUE(eventually([&] {
+    std::lock_guard<std::mutex> lk(seen.m);
+    return seen.reports.size() == 1;
+  }));
+  std::lock_guard<std::mutex> lk(seen.m);
+  EXPECT_EQ(seen.reports[0].reason, GNIO_END_CLOSED);
+  EXPECT_EQ(seen.reports[0].bytes_in, 5u);
+  EXPECT_EQ(seen.reports[0].bytes_out, 5u);
+  EXPECT_EQ(seen.reports[0].peer.port, f.peer(0)->info.peer.port);
+  EXPECT_EQ(seen.reports[0].local.port, a.port);
+  EXPECT_FALSE(seen.reports[0].dialed);
+  EXPECT_EQ(seen.names[0], "test");
+  GNIO_ServerStats st = stats_of(f.s);
+  EXPECT_EQ(st.ends[GNIO_END_CLOSED], 1u);
+  EXPECT_EQ(st.bytes_in, 5u);
+  EXPECT_EQ(st.bytes_out, 5u);
+  EXPECT_EQ(st.handshakes_started, 0u);
+}
+
 TEST(Server, EchoesAndEndsCleanly) {
   Fixture f;
   f.make();

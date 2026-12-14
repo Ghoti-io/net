@@ -490,7 +490,8 @@ static void begin_protocol(GNIO_Link * link) {
       || gnio_conn_create(s->alloc, &limits, &t, gnio_clock_system(),
              &placeholder, NULL, &link->conn)
           != GNIO_OK) {
-    gnio_server_count(s, offsetof(GNIO_ServerStats, refused_memory));
+    gnio_server_count(s,
+        &s->counts.refused_memory);
     link_close(link, true);
     return;
   }
@@ -501,6 +502,10 @@ static void begin_protocol(GNIO_Link * link) {
   d.info = &link->info;
   d.handshakes = &link->loop->counter;
   d.handshake_ms = link->handshake_ms;
+  d.counters = &s->counts.conns;
+  d.hook = s->config.end_hook;
+  d.dialed = false;
+  d.since_ms = link->accepted_ms;
   gnio_conn_set_driver(link->conn, &d);
 
   GNIO_ConnHandler h;
@@ -509,7 +514,8 @@ static void begin_protocol(GNIO_Link * link) {
   GNIO_Result r = link->listener->on_accept(link->listener->ctx, &link->info,
       &h, &conn_ctx);
   if (r != GNIO_OK || !h.on_data) {
-    gnio_server_count(s, offsetof(GNIO_ServerStats, refused_by_protocol));
+    gnio_server_count(s,
+        &s->counts.refused_by_protocol);
     link_close(link, true);
     return;
   }
@@ -533,7 +539,8 @@ static const uint8_t V2_SIGNATURE[12] = {0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D,
     0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A};
 
 static void refuse_header(GNIO_Link * link) {
-  gnio_server_count(link->server, offsetof(GNIO_ServerStats, refused_header));
+  gnio_server_count(link->server,
+        &link->server->counts.refused_header);
   link_close(link, true);
 }
 
@@ -561,7 +568,7 @@ static void proxy_bytes(GNIO_Link * link) {
       uint8_t * grown = l_alloc(link, need);
       if (!grown) {
         gnio_server_count(link->server,
-            offsetof(GNIO_ServerStats, refused_memory));
+        &link->server->counts.refused_memory);
         link_close(link, true);
         return;
       }
@@ -652,10 +659,12 @@ static void post_done(GCU_Loop_Op * op, void * ud) {
   link->rx = stopping ? NULL : l_alloc(link, cap);
   link->rx_cap = cap;
   if (stopping) {
-    gnio_server_count(s, offsetof(GNIO_ServerStats, refused_stopping));
+    gnio_server_count(s,
+        &s->counts.refused_stopping);
     link_close(link, true);
   } else if (!link->rx) {
-    gnio_server_count(s, offsetof(GNIO_ServerStats, refused_memory));
+    gnio_server_count(s,
+        &s->counts.refused_memory);
     link_close(link, true);
   } else if (link->listener->proxy) {
     link->phase = PHASE_PROXY;
@@ -728,7 +737,7 @@ void gnio_link_stop(GNIO_Link * link) {
   link_enter(link);
   if (link->phase == PHASE_PROXY) {
     gnio_server_count(link->server,
-        offsetof(GNIO_ServerStats, refused_stopping));
+        &link->server->counts.refused_stopping);
     link_close(link, true);
   } else if (link->phase == PHASE_RUNNING && !link->stop_told) {
     link->stop_told = true;
@@ -748,7 +757,7 @@ void gnio_link_end(GNIO_Link * link) {
   link_enter(link);
   if (link->phase == PHASE_RUNNING) {
     gnio_server_count(link->server,
-        offsetof(GNIO_ServerStats, stopped_at_deadline));
+        &link->server->counts.stopped_at_deadline);
     (void)gnio_conn_close(link->conn, GNIO_END_STOPPED);
   } else if (link->phase == PHASE_PROXY) {
     link_close(link, true);

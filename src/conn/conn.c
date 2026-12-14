@@ -33,12 +33,14 @@
 #include <ghoti.io/net/macros.h>
 
 #include <ghoti.io/net/conn.h>
+#include <ghoti.io/net/server.h>
 
 #include "conn_internal.h"
 #include "../tls/tls_internal.h"
 
 #include <ghoti.io/cutil/atomic.h>
 #include <ghoti.io/tls/tls.h>
+#include <stddef.h>
 #include <string.h>
 
 /*
@@ -150,6 +152,23 @@ struct GNIO_Conn {
   bool hs_counted;       // counter.begin() succeeded, end() not yet called
   uint64_t hs_deadline;  // monotonic ms; GNIO_NEVER once the handshake ends
   bool hs_armed_now;     // armed in this outermost call: not due before the next
+
+  // What the end report and the driver's counts are made from. The report
+  // is copied here when the driver is set: the connection may end after the
+  // driver has let it go.
+  GNIO_ConnCounters * counters;
+  GNIO_EndHook hook;
+  GCU_Socket_Address peer;
+  GCU_Socket_Address local;
+  const char * listener;
+  bool dialed;
+  uint64_t since_ms;     // what the duration runs from
+  uint64_t bytes_in;
+  uint64_t bytes_out;
+  bool hs_pending;       // a handshake counted as started and not yet settled
+  bool in_timer;         // on_timeout, or the default end, is running
+  GNIO_Timeout timer;    // the timer of `in_timer` or `timed_out`
+  bool timed_out;
 };
 
 const char * gnio_end_reason_string(GNIO_EndReason reason) {
@@ -222,6 +241,36 @@ static uint64_t sat_add(uint64_t a, uint64_t b) {
 
 static uint64_t now_ms(const GNIO_Conn * c) {
   return c->clock.monotonic_ms(c->clock.ctx);
+}
+
+/* Count one of the driver's counts, when there is a driver keeping them. */
+static void count(GNIO_Conn * c, size_t offset, uint64_t n) {
+  if (c->counters) {
+    gnio_counter_add((GNIO_Counter *)(void *)((char *)c->counters + offset), n);
+  }
+}
+
+#define COUNT(c, field, n) count((c), offsetof(GNIO_ConnCounters, field), (n))
+
+/* The transport's read and write, counting the bytes that move. */
+static GNIO_IoStatus read_bytes(GNIO_Conn * c, uint8_t * buf, size_t cap,
+    size_t * n) {
+  GNIO_IoStatus st = c->transport.read(c->transport.ctx, buf, cap, n);
+  if (st == GNIO_IO_OK && *n <= cap) {
+    c->bytes_in += *n;
+    COUNT(c, bytes_in, *n);
+  }
+  return st;
+}
+
+static GNIO_IoStatus write_bytes(GNIO_Conn * c, const uint8_t * data,
+    size_t len, size_t * n) {
+  GNIO_IoStatus st = c->transport.write(c->transport.ctx, data, len, n);
+  if (st == GNIO_IO_OK && *n <= len) {
+    c->bytes_out += *n;
+    COUNT(c, bytes_out, *n);
+  }
+  return st;
 }
 
 /* Bytes the transport took and has not passed on yet. */
@@ -454,6 +503,25 @@ static void end_conn_as(GNIO_Conn * c, GNIO_EndReason reason,
   if (handshake_cut && c->raw_len == 0) {
     orderly = true;
   }
+  if (c->in_timer
+      || (reason >= GNIO_END_DEADLINE && reason <= GNIO_END_WRITE_RATE)) {
+    if (!c->in_timer) {
+      c->timer = (GNIO_Timeout)(reason - GNIO_END_DEADLINE);
+    }
+    c->timed_out = true;
+  }
+  if (c->started) {
+    COUNT(c, ends[reason], 1);
+  }
+  if (c->hs_pending) {
+    // Ended before the handshake did.
+    c->hs_pending = false;
+    if (reason == GNIO_END_HANDSHAKE_DEADLINE) {
+      COUNT(c, handshakes_timed_out, 1);
+    } else {
+      COUNT(c, handshakes_failed, 1);
+    }
+  }
   hs_release(c);
   c->ended = true;
   c->reason = reason;
@@ -473,6 +541,24 @@ static void tls_free(GNIO_Conn * c) {
     c->tls_ctx = NULL;
     gnio_tls_ctx_release(t);
   }
+}
+
+/* What the end hook is told: nothing that was carried. */
+static void end_report(const GNIO_Conn * c, GNIO_EndReport * r) {
+  memset(r, 0, sizeof *r);
+  r->reason = c->reason;
+  r->timed_out = c->timed_out;
+  r->timer = c->timer;
+  r->tls_failure = c->tls ? gtls_conn_failure(c->tls) : GTLS_OK;
+  r->tls_alert = c->tls ? gtls_conn_alert(c->tls) : 0;
+  r->bytes_in = c->bytes_in;
+  r->bytes_out = c->bytes_out;
+  uint64_t now = now_ms(c);
+  r->duration_ms = now > c->since_ms ? now - c->since_ms : 0;
+  r->peer = c->peer;
+  r->local = c->local;
+  r->dialed = c->dialed;
+  r->listener = c->listener;
 }
 
 static void finalize(GNIO_Conn * c) {
@@ -498,10 +584,19 @@ static void finalize(GNIO_Conn * c) {
       c->fetcher.cancel(c->fetcher.ctx, c, c->tls);
     }
   }
+  // The report is made before on_end, while the tls connection is there.
+  bool report_it = c->started && c->hook.fn;
+  GNIO_EndReport report;
+  if (report_it) {
+    end_report(c, &report);
+  }
   // A connection never started has told the protocol nothing, so it is not
   // told of the end either: destroying or closing it only releases it.
   if (c->started && c->h.on_end) {
     c->h.on_end(c, c->ctx, c->reason);
+  }
+  if (report_it) {
+    c->hook.fn(c->hook.user, &report);
   }
   // The accessors' pointers are into the tls connection, valid until on_end
   // returns; the context goes back after the connection that used it.
@@ -527,11 +622,14 @@ static void check_finish(GNIO_Conn * c) {
 /* A timer fired: the protocol decides, or with no on_timeout the connection
  * ends with the matching reason. */
 static void fire(GNIO_Conn * c, GNIO_Timeout which) {
+  c->in_timer = true;
+  c->timer = which;
   if (c->h.on_timeout) {
     c->h.on_timeout(c, c->ctx, which);
   } else {
     end_conn(c, (GNIO_EndReason)(GNIO_END_DEADLINE + (int)which));
   }
+  c->in_timer = false;
 }
 
 static bool fired_once(GNIO_Conn * c, GNIO_Timeout which) {
@@ -664,7 +762,7 @@ static void tls_fail(GNIO_Conn * c, GTLS_Result r) {
       break;
     }
     size_t n = 0;
-    GNIO_IoStatus st = c->transport.write(c->transport.ctx, p, len, &n);
+    GNIO_IoStatus st = write_bytes(c, p, len, &n);
     if (st != GNIO_IO_OK || n == 0 || n > len) {
       sent = false;
       break;
@@ -786,7 +884,7 @@ static bool flush(GNIO_Conn * c) {
       break;
     }
     size_t n = 0;
-    GNIO_IoStatus st = c->transport.write(c->transport.ctx, p, len, &n);
+    GNIO_IoStatus st = write_bytes(c, p, len, &n);
     if (st == GNIO_IO_WOULD_BLOCK) {
       c->may_write = false;
       break;
@@ -861,7 +959,7 @@ static bool read_once(GNIO_Conn * c) {
     // The staged close: read on, so that the peer's bytes are taken rather
     // than left to reset the connection, and discard them. Past the bound
     // the peer is sending more than the protocol will wait for.
-    st = c->transport.read(c->transport.ctx, c->hold, c->hold_cap, &n);
+    st = read_bytes(c, c->hold, c->hold_cap, &n);
     if (st == GNIO_IO_OK && n > 0 && n <= c->hold_cap) {
       c->linger_seen = sat_add(c->linger_seen, n);
       if (c->linger_seen > c->linger_bytes) {
@@ -878,13 +976,13 @@ static bool read_once(GNIO_Conn * c) {
     if (space == 0) {
       return false;
     }
-    st = c->transport.read(c->transport.ctx, c->hold + c->held, space, &n);
+    st = read_bytes(c, c->hold + c->held, space, &n);
     if (st == GNIO_IO_OK && n > 0 && n <= space) {
       c->held += n;
       return true;
     }
   } else {
-    st = c->transport.read(c->transport.ctx, c->hold, c->hold_cap, &n);
+    st = read_bytes(c, c->hold, c->hold_cap, &n);
     if (st == GNIO_IO_OK && n > 0 && n <= c->hold_cap) {
       tracker_bytes(&c->rd, now_ms(c), n);
       c->h.on_data(c, c->ctx, c->hold, n);
@@ -1028,6 +1126,10 @@ static bool tls_in(GNIO_Conn * c) {
   if (!c->tls_ready && gtls_conn_is_connected(c->tls)) {
     c->tls_ready = true;
     hs_release(c);
+    if (c->hs_pending) {
+      c->hs_pending = false;
+      COUNT(c, handshakes_completed, 1);
+    }
     if (c->tls_implicit) {
       if (c->h.on_open) {
         c->h.on_open(c, c->ctx);
@@ -1082,7 +1184,7 @@ static bool tls_in(GNIO_Conn * c) {
     GNIO_IoStatus st;
     if (discarding) {
       c->cin = 0;
-      st = c->transport.read(c->transport.ctx, c->hold, c->hold_cap, &n);
+      st = read_bytes(c, c->hold, c->hold_cap, &n);
       if (st == GNIO_IO_OK && n > 0 && n <= c->hold_cap) {
         c->linger_seen = sat_add(c->linger_seen, n);
         if (c->linger_seen > c->linger_bytes) {
@@ -1092,7 +1194,7 @@ static bool tls_in(GNIO_Conn * c) {
       }
     } else if (c->cin < c->hold_cap) {
       size_t space = c->hold_cap - c->cin;
-      st = c->transport.read(c->transport.ctx, c->hold + c->cin, space, &n);
+      st = read_bytes(c, c->hold + c->cin, space, &n);
       if (st == GNIO_IO_OK && n > 0 && n <= space) {
         c->cin += n;
         return true;
@@ -1280,6 +1382,9 @@ GNIO_Result gnio_conn_start(GNIO_Conn * c) {
   c->started = true;
   c->may_read = true;
   c->may_write = true;
+  if (!c->since_ms) {
+    c->since_ms = now_ms(c);
+  }
   enter(c);
   if (c->h.on_open) {
     c->h.on_open(c, c->ctx);
@@ -1565,6 +1670,16 @@ GNIO_EndReason gnio_conn_end_reason(const GNIO_Conn * c) {
 void gnio_conn_set_driver(GNIO_Conn * c, const GNIO_ConnDriver * driver) {
   c->driver = *driver;
   c->driven = true;
+  c->counters = driver->counters;
+  c->hook = driver->hook;
+  c->dialed = driver->dialed;
+  c->since_ms = driver->since_ms;
+  const GNIO_ConnInfo * info = driver->info;
+  if (info) {
+    c->peer = info->peer;
+    c->local = info->local;
+    c->listener = info->listener_name;
+  }
 }
 
 const GNIO_ConnDriver * gnio_conn_driver(const GNIO_Conn * c) {
@@ -1638,6 +1753,9 @@ GNIO_Result gnio_conn_start_tls(GNIO_Conn * c, GNIO_TlsEndpoint * endpoint,
     c->may_read = true;
     c->may_write = true;
     c->tls_implicit = true;
+    if (!c->since_ms) {
+      c->since_ms = now;
+    }
   }
   c->tls_on = true;
   enter(c);
@@ -1652,6 +1770,8 @@ GNIO_Result gnio_conn_start_tls(GNIO_Conn * c, GNIO_TlsEndpoint * endpoint,
     result = GNIO_ERR_LIMIT;
   } else {
     c->hs_counted = c->counter.begin != NULL;
+    c->hs_pending = true;
+    COUNT(c, handshakes_started, 1);
     c->tls_ctx = gnio_tls_endpoint_acquire(endpoint);
     if (!c->tls_ctx) {
       end_conn(c, GNIO_END_OOM);

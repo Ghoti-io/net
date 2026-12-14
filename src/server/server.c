@@ -179,15 +179,14 @@ static void event(GNIO_Server * s, GNIO_ServerEventKind kind,
   s->config.on_event(s->config.ctx, &e);
 }
 
-void gnio_server_count(GNIO_Server * s, size_t offset) {
-  lock(s);
-  uint64_t * field = (uint64_t *)(void *)((char *)&s->stats + offset);
-  ++*field;
-  unlock(s);
+void gnio_server_count(GNIO_Server * s, GNIO_Counter * counter) {
+  (void)s;
+  gnio_counter_add(counter, 1);
 }
 
-#define COUNT_FIELD(s, field) \
-  (++(s)->stats.field)
+#define COUNT_FIELD(s, field) gnio_counter_add(&(s)->counts.field, 1)
+#define UNCOUNT_FIELD(s, field) gnio_counter_sub(&(s)->counts.field, 1)
+#define READ_FIELD(s, field) gnio_counter_read(&(s)->counts.field)
 
 void gnio_server_reset_socket(GCU_Socket * sock) {
   if (!sock) {
@@ -350,7 +349,7 @@ static bool listener_open(const GNIO_Listener * l) {
 
 /* What gnio_server_destroy() would wait on. (lock) */
 static size_t outstanding_locked(GNIO_Server * s) {
-  size_t outstanding = (size_t)s->stats.connections + s->loop_count
+  size_t outstanding = (size_t)READ_FIELD(s, connections) + s->loop_count
       + s->loops_releasing + s->threads_unjoined;
   for (GNIO_Listener * l = s->listeners; l; l = l->next) {
     if (listener_open(l)) {
@@ -445,8 +444,22 @@ GNIO_Result gnio_server_stats(GNIO_Server * s, GNIO_ServerStats * out) {
   if (!s || !out) {
     return GNIO_ERR_INVALID;
   }
+  // Under the lock the gauges change under, so that the connections and the
+  // hand-offs among them agree.
   lock(s);
-  *out = s->stats;
+#define GNIO_SERVER_COUNT_COPY(name) out->name = READ_FIELD(s, name);
+  GNIO_SERVER_COUNTS(GNIO_SERVER_COUNT_COPY)
+#undef GNIO_SERVER_COUNT_COPY
+  const GNIO_ConnCounters * conns = &s->counts.conns;
+  out->handshakes_started = gnio_counter_read(&conns->handshakes_started);
+  out->handshakes_completed = gnio_counter_read(&conns->handshakes_completed);
+  out->handshakes_failed = gnio_counter_read(&conns->handshakes_failed);
+  out->handshakes_timed_out = gnio_counter_read(&conns->handshakes_timed_out);
+  for (size_t i = 0; i < GNIO_END_COUNT; i++) {
+    out->ends[i] = gnio_counter_read(&conns->ends[i]);
+  }
+  out->bytes_in = gnio_counter_read(&conns->bytes_in);
+  out->bytes_out = gnio_counter_read(&conns->bytes_out);
   unlock(s);
   return GNIO_OK;
 }
@@ -615,7 +628,7 @@ void gnio_server_link_taken(GNIO_Loop * loop) {
   lock(s);
   loop->incoming--;
   loop->links++;
-  s->stats.handoffs--;
+  UNCOUNT_FIELD(s, handoffs);
   unlock(s);
 }
 
@@ -625,12 +638,12 @@ void gnio_server_link_gone(GNIO_Server * s, GNIO_Loop * loop,
   if (table) {
     gnio_cap_table_give(table, key);
   }
-  s->stats.connections--;
+  UNCOUNT_FIELD(s, connections);
   if (taken) {
     loop->links--;
   } else {
     loop->incoming--;
-    s->stats.handoffs--;
+    UNCOUNT_FIELD(s, handoffs);
   }
   loop->load--;
   unlock(s);
@@ -666,7 +679,7 @@ GNIO_Result gnio_loop_handshake_begin(GNIO_Loop * loop) {
     COUNT_FIELD(s, refused_handshakes);
   } else {
     loop->handshakes++;
-    s->stats.handshakes++;
+    COUNT_FIELD(s, handshakes);
   }
   unlock(s);
   return r;
@@ -677,7 +690,7 @@ void gnio_loop_handshake_end(GNIO_Loop * loop) {
   lock(s);
   if (loop->handshakes > 0) {
     loop->handshakes--;
-    s->stats.handshakes--;
+    UNCOUNT_FIELD(s, handshakes);
   }
   unlock(s);
 }
@@ -1357,7 +1370,7 @@ static bool accept_one(GNIO_Listener * l, GCU_Socket * sock,
     // What memory is left goes to the connections already admitted:
     // finishing them is what frees it.
     COUNT_FIELD(s, refused_pressure);
-  } else if (s->stats.connections >= s->limits.max_connections) {
+  } else if (READ_FIELD(s, connections) >= s->limits.max_connections) {
     COUNT_FIELD(s, refused_total);
   } else {
     refused = false;
@@ -1397,8 +1410,8 @@ static bool accept_one(GNIO_Listener * l, GCU_Socket * sock,
   // there to post to.
   GNIO_Link * link = gnio_link_create(s, &st);
   if (link && gnio_link_post(link) == GCU_LOOP_OK) {
-    s->stats.connections++;
-    s->stats.handoffs++;
+    COUNT_FIELD(s, connections);
+    COUNT_FIELD(s, handoffs);
     st.loop->incoming++;
     st.loop->load++;
     COUNT_FIELD(s, accepted);
