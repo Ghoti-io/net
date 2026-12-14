@@ -773,6 +773,9 @@ TEST(ServerHandOff, ACancelledHandOffClosesItsSocketAndReturnsItsCap) {
   // The cap came back: a second connection from this address is taken.
   Client c3;
   ASSERT_TRUE(c3.connect_to(a));
+  // Before anything is sent: a refusal resets the socket, and whether the
+  // send or the read saw it first would be a matter of timing.
+  ASSERT_TRUE(eventually([&] { return stats_of(f.s).connections == 2; }));
   expect_echo(c3, "three");
 }
 
@@ -793,7 +796,8 @@ TEST(ServerHandOff, AHandOffArrivingAfterTheStopIsRefused) {
   Client c2;
   ASSERT_TRUE(c2.connect_to(a));
   ASSERT_TRUE(eventually([&] { return stats_of(f.s).handoffs == 1; }));
-  ASSERT_EQ(gnio_server_stop(f.s, 2000), GNIO_OK);
+  // A drain longer than the read below waits: the reset is the refusal's.
+  ASSERT_EQ(gnio_server_stop(f.s, 20000), GNIO_OK);
   gated->open_gate(); // the hand-off arrives, then the loop's stop
   std::string got;
   EXPECT_EQ(c2.read_to_end(got), Got::RESET);

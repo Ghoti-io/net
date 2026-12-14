@@ -596,7 +596,7 @@ plant cancelled-handoff-socket-left-open src/server/link.c testServer \
 # client is refused from then on.
 plant cancelled-handoff-cap-kept src/server/link.c testServer \
   'ServerHandOff.ACancelledHandOffClosesItsSocketAndReturnsItsCap' \
-  'assert: tests/unit/test_server.cpp: c.read_exactly(got, text.size()) == Got::DATA' \
+  'assert: tests/unit/test_server.cpp: Value of: eventually([&] { return stats_of(f.s).connections == 2; })' \
   '    gnio_server_link_gone(s, loop, link->table, &link->key, false);' \
   '    gnio_server_link_gone(s, loop, NULL, &link->key, false);'
 
@@ -993,7 +993,7 @@ plant drain-time-ignored src/server/server.c testServer \
 # A hand-off reaching its loop after the stop is taken and served.
 plant handoff-after-stop-taken src/server/link.c testServer \
   'ServerHandOff.AHandOffArrivingAfterTheStopIsRefused' \
-  'assert: tests/unit/test_server.cpp: st.refused_stopping == 1u' \
+  'assert: tests/unit/test_server.cpp: c2.read_to_end(got) == Got::RESET' \
   '  bool stopping = link->loop->stopping;
   if (!stopping) {' \
   '  bool stopping = false;
