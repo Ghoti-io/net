@@ -1245,6 +1245,29 @@ plant fiber-buffer-unseen-by-upgrade src/fiber/fiber.c testDial_tls \
   '    gnio_conn_set_buffered(conn, buffered, fc);' \
   '    (void)buffered;'
 
+# A fiber parked for room across a STARTTLS is never woken.
+plant fiber-upgrade-not-told src/fiber/fiber.c testFiber \
+  'Fiber.ParkedForRoomAcrossAnUpgradeIsWoken' \
+  'assert: tests/unit/test_fiber.cpp: Value of: r.done' \
+  '  out_handler->on_tls_ready = on_tls_ready;' \
+  '  (void)on_tls_ready;'
+
+# A parked fiber hears of a server's stop only at the drain time's end.
+plant fiber-stop-not-told src/fiber/fiber.c testFiber \
+  'Fiber.AStopWakesTheWaitingPark' \
+  'assert: tests/unit/test_fiber.cpp: Value of: r.done' \
+  '  fc->stopping = true;
+  announce(fc, first);' \
+  '  fc->stopping = true;
+  (void)first;'
+
+# Every park after a stop says so, and none waits.
+plant fiber-stop-told-again src/fiber/fiber.c testFiber \
+  'Fiber.AServersStopIsSaidOnce' \
+  'assert: tests/unit/test_fiber.cpp: whys.size() == 2u' \
+  '    if (fc->stopping && !fc->stop_told) {' \
+  '    if (fc->stopping) {'
+
 # ---- The fiber layer ------------------------------------------------------
 
 # A park or a read is taken on another thread.

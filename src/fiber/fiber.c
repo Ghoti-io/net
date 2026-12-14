@@ -49,6 +49,8 @@ struct GNIO_FiberConn {
   bool paused;        // by this adapter, at the bound
   bool parked;
   bool woken;
+  bool stopping;      // the server that accepted it is stopping
+  bool stop_told;     // a park has said so
   bool doomed;        // destroyed, and freed once no callback of its is left
   unsigned calling;   // callbacks of this adapter running
 
@@ -182,6 +184,24 @@ static void on_drain(GNIO_Conn * conn, void * ctx) {
   leave(fc);
 }
 
+/* A STARTTLS completed: there is room to write again. */
+static void on_tls_ready(GNIO_Conn * conn, void * ctx) {
+  GNIO_FiberConn * fc = ctx;
+  bool first = !fc->seen;
+  enter(fc, conn);
+  announce(fc, first);
+  leave(fc);
+}
+
+static void on_stop(GNIO_Conn * conn, void * ctx) {
+  GNIO_FiberConn * fc = ctx;
+  bool first = !fc->seen;
+  enter(fc, conn);
+  fc->stopping = true;
+  announce(fc, first);
+  leave(fc);
+}
+
 static void on_end(GNIO_Conn * conn, void * ctx, GNIO_EndReason reason) {
   GNIO_FiberConn * fc = ctx;
   bool first = !fc->seen;
@@ -229,6 +249,8 @@ GNIO_Result gnio_fiber_conn_handler(GNIO_FiberConn * fc,
   out_handler->on_read_eof = on_read_eof;
   out_handler->on_drain = on_drain;
   out_handler->on_end = on_end;
+  out_handler->on_stop = on_stop;
+  out_handler->on_tls_ready = on_tls_ready;
   *out_ctx = fc;
   return GNIO_OK;
 }
@@ -239,6 +261,10 @@ GNIO_Conn * gnio_fiber_conn_conn(const GNIO_FiberConn * fc) {
 
 GNIO_EndReason gnio_fiber_conn_end_reason(const GNIO_FiberConn * fc) {
   return fc && fc->ended ? fc->reason : GNIO_END_OPEN;
+}
+
+bool gnio_fiber_conn_stopping(const GNIO_FiberConn * fc) {
+  return fc && fc->stopping;
 }
 
 bool gnio_fiber_conn_eof(const GNIO_FiberConn * fc) {
@@ -273,6 +299,12 @@ GNIO_Result gnio_fiber_park(GNIO_FiberConn * fc, GNIO_FiberWait what,
     GNIO_FiberWake why;
     if (holds(fc, what, &why)) {
       *out_why = why;
+      return GNIO_OK;
+    }
+    if (fc->stopping && !fc->stop_told) {
+      // Said once: what is in hand may still need parks of its own.
+      fc->stop_told = true;
+      *out_why = GNIO_FIBER_WAKE_STOPPING;
       return GNIO_OK;
     }
     uint64_t delay = GNIO_FIBER_NO_DEADLINE;

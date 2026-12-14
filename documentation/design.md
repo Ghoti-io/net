@@ -1592,7 +1592,7 @@ cutil has no fibers or no loop it is `GNIO_ERR_UNSUPPORTED`.
 of stream has come, or the connection has ended. `GNIO_FIBER_WRITABLE`:
 `gnio_conn_output_room` is above zero, or the connection has ended. A park
 also ends at its deadline, a time on the connection's clock. The wake reason
-says which: ready, deadline or ended.
+says which: ready, deadline, ended or stopping.
 
 **The buffer.** Bytes arrive in callbacks and are read by the fiber later, so
 they are copied. At `GNIO_Limits.hold_bytes` buffered the adapter pauses
@@ -1603,6 +1603,12 @@ the bound.
 **One thread.** cutil's fibers do not move between threads, and a connection's
 callbacks run on one. The adapter records it at the first callback; a park or
 a read on another thread is `GNIO_ERR_INVALID` and touches nothing.
+
+**A stop.** A server's stop reaches the adapter's `on_stop`: it wakes the
+parked fiber, or the next one to wait, with `GNIO_FIBER_WAKE_STOPPING`, once,
+so that what is in hand can still be written with parks of its own.
+`gnio_fiber_conn_stopping` stays true. `on_tls_ready` wakes a fiber too:
+after a STARTTLS there is room to write again, which nothing else would say.
 
 **STARTTLS.** What the adapter holds was read in plaintext and the
 connection cannot see it, so the adapter says so: `gnio_conn_start_tls` is
@@ -2131,6 +2137,9 @@ rules out:
 | `dial-tls-not-started` | a dial with TLS hands over a connection in plaintext | `DialTls.CompletesAgainstAListener` |
 | `dialed-timer-failure-untold` | a dialed connection whose timer cannot start has its link closed under it | `DialLoop.AConnectionWhoseTimerCannotStartIsEnded` |
 | `dialed-timer-failure-closes-the-link` | the same, from inside a callback of the link | `DialLoop.ATimerThatCannotStartInsideACallbackEndsTheConnection` |
+| `fiber-upgrade-not-told` | a fiber parked for room across a STARTTLS is never woken | `Fiber.ParkedForRoomAcrossAnUpgradeIsWoken` |
+| `fiber-stop-not-told` | a parked fiber hears of a server's stop only when the drain time ends | `Fiber.AStopWakesTheWaitingPark` |
+| `fiber-stop-told-again` | every park after a stop says so, and none waits | `Fiber.AServersStopIsSaidOnce` |
 | `fiber-buffer-unseen-by-upgrade` | an upgrade goes ahead over bytes the adapter holds | `DialTls.AFiberAdaptersUnreadBytesRefuseTheUpgrade` |
 | `fiber-resumed-off-thread` | a park or a read is taken on another thread | `Fiber.ParkOffTheLoopThreadIsRefused` |
 | `fiber-destroy-parked` | an adapter is destroyed with a fiber parked on it | `Fiber.DestroyWhileParkedIsRefused` |

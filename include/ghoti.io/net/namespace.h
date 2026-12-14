@@ -353,6 +353,7 @@
 #define gnio_fiber_conn_conn GHOTIIO_NET(gnio_fiber_conn_conn)
 #define gnio_fiber_conn_end_reason GHOTIIO_NET(gnio_fiber_conn_end_reason)
 #define gnio_fiber_conn_eof GHOTIIO_NET(gnio_fiber_conn_eof)
+#define gnio_fiber_conn_stopping GHOTIIO_NET(gnio_fiber_conn_stopping)
 #define gnio_fiber_conn_read GHOTIIO_NET(gnio_fiber_conn_read)
 #define gnio_fiber_conn_destroy GHOTIIO_NET(gnio_fiber_conn_destroy)
 #define gnio_fiber_park GHOTIIO_NET(gnio_fiber_park)

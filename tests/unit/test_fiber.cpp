@@ -17,6 +17,8 @@
 
 #include <cstdlib>
 #include <cstring>
+#include "tls_fixture.h"
+
 #include <functional>
 #include <set>
 #include <string>
@@ -87,7 +89,7 @@ struct Rig {
   bool done = false;
 
   explicit Rig(size_t window = GNIO_SCRIPT_UNLIMITED) {
-    EXPECT_EQ(gnio_virtual_clock_create(nullptr, 1000, 0, &vc), GNIO_OK);
+    EXPECT_EQ(gnio_virtual_clock_create(nullptr, 1000, 1700000000, &vc), GNIO_OK);
     EXPECT_EQ(gnio_script_create(nullptr, vc, window, &script), GNIO_OK);
   }
   uint64_t now() {
@@ -114,6 +116,8 @@ struct Rig {
     GNIO_ConnHandler h;
     void * ctx = nullptr;
     ASSERT_EQ(gnio_fiber_conn_handler(fc, &h, &ctx), GNIO_OK);
+    handler = h;
+    handler_ctx = ctx;
     GNIO_Conn * conn = nullptr;
     ASSERT_EQ(gnio_conn_create(nullptr, limits,
                   gnio_script_transport(script),
@@ -161,10 +165,16 @@ struct Rig {
     if (fiber) {
       (void)gcu_fiber_destroy(fiber);
     }
+    // The adapter, and the connection it owns, unless the test let go.
+    if (fc && !memory.freed.count(fc)) {
+      (void)gnio_fiber_conn_destroy(fc);
+    }
     gnio_script_destroy(script);
     gnio_virtual_clock_destroy(vc);
   }
   GNIO_Conn * conn_ = nullptr;
+  GNIO_ConnHandler handler{};
+  void * handler_ctx = nullptr;
 };
 
 std::string read_some(GNIO_FiberConn * fc) {
@@ -500,6 +510,95 @@ TEST(Fiber, TheLoopSchedulerResumesOnBytesAndTheDeadline) {
   if (v.done) {
     (void)gcu_fiber_destroy(v.fiber);
   }
+}
+
+// A fiber parked for room across a STARTTLS has it when the handshake is
+// done, and nothing else would say so.
+TEST(Fiber, ParkedForRoomAcrossAnUpgradeIsWoken) {
+  NEEDS_FIBERS();
+  tlsfx::Endpoint server;
+  GNIO_Result upgraded = GNIO_RESULT_COUNT;
+  GNIO_FiberWake why = GNIO_FIBER_WAKE_COUNT;
+  GNIO_Result wrote = GNIO_RESULT_COUNT;
+  Rig r;
+  r.start([&](Rig & r) {
+    upgraded = gnio_conn_start_tls(gnio_fiber_conn_conn(r.fc), server.ep,
+        nullptr);
+    why = park(r, GNIO_FIBER_WRITABLE);
+    wrote = gnio_conn_write(gnio_fiber_conn_conn(r.fc),
+        reinterpret_cast<const uint8_t *>("hi"), 2);
+  });
+  ASSERT_EQ(upgraded, GNIO_OK);
+  ASSERT_FALSE(r.done);
+  tlsfx::Client client("toy.test");
+  for (int i = 0; i < 10 && !r.done; i++) {
+    size_t len = 0;
+    const uint8_t * got = gnio_script_received(r.script, &len);
+    size_t taken = 0;
+    if (len > client.taken) {
+      ASSERT_EQ(gtls_conn_stream_feed(client.conn, got + client.taken,
+                    len - client.taken, client.unix_s, &taken),
+          GTLS_OK);
+      client.taken += taken;
+    }
+    const unsigned char * out = nullptr;
+    size_t out_len = 0;
+    ASSERT_EQ(gtls_conn_stream_output(client.conn, &out, &out_len), GTLS_OK);
+    if (out_len) {
+      ASSERT_EQ(gnio_script_send(r.script, out, out_len), GNIO_OK);
+      gtls_conn_stream_consume(client.conn, out_len);
+    }
+    r.run();
+  }
+  ASSERT_TRUE(r.done);
+  EXPECT_EQ(why, GNIO_FIBER_WAKE_READY);
+  EXPECT_EQ(wrote, GNIO_OK);
+}
+
+// A server's stop is said by the next park that has to wait, and only by it.
+TEST(Fiber, AServersStopIsSaidOnce) {
+  NEEDS_FIBERS();
+  std::vector<GNIO_FiberWake> whys;
+  std::string got;
+  bool stopping_before = true;
+  bool stopping_after = false;
+  Rig r;
+  r.start([&](Rig & r) {
+    stopping_before = gnio_fiber_conn_stopping(r.fc);
+    whys.push_back(park(r, GNIO_FIBER_READABLE));
+    got = read_some(r.fc);
+    whys.push_back(park(r, GNIO_FIBER_READABLE));
+    stopping_after = gnio_fiber_conn_stopping(r.fc);
+    whys.push_back(park(r, GNIO_FIBER_READABLE, r.now() + 100));
+  });
+  ASSERT_EQ(gnio_script_send(r.script,
+                reinterpret_cast<const uint8_t *>("x"), 1),
+      GNIO_OK);
+  ASSERT_EQ(gnio_script_run(r.script, r.conn_), GNIO_OK);
+  // The bytes and the stop both before the fiber runs again.
+  ASSERT_NE(r.handler.on_stop, nullptr);
+  r.handler.on_stop(r.conn_, r.handler_ctx);
+  r.resume();
+  EXPECT_EQ(got, "x");
+  ASSERT_EQ(whys.size(), 2u);
+  EXPECT_EQ(whys[0], GNIO_FIBER_WAKE_READY);
+  EXPECT_EQ(whys[1], GNIO_FIBER_WAKE_STOPPING);
+  EXPECT_FALSE(stopping_before);
+  EXPECT_TRUE(stopping_after);
+  EXPECT_FALSE(r.done) << "the stop was said twice";
+}
+
+// The same for a fiber that was waiting when the stop came.
+TEST(Fiber, AStopWakesTheWaitingPark) {
+  NEEDS_FIBERS();
+  GNIO_FiberWake why = GNIO_FIBER_WAKE_COUNT;
+  Rig r;
+  r.start([&](Rig & r) { why = park(r, GNIO_FIBER_READABLE); });
+  ASSERT_NE(r.handler.on_stop, nullptr);
+  r.handler.on_stop(r.conn_, r.handler_ctx);
+  r.run();
+  ASSERT_TRUE(r.done);
+  EXPECT_EQ(why, GNIO_FIBER_WAKE_STOPPING);
 }
 
 int main(int argc, char ** argv) {

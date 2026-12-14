@@ -87,6 +87,11 @@ typedef enum GNIO_FiberWake {
   /** The connection ended, with nothing left to read for
    *  ::GNIO_FIBER_READABLE. */
   GNIO_FIBER_WAKE_ENDED,
+  /** The server that accepted the connection is stopping
+   *  (gnio_server_stop()), and what was parked for does not hold: finish
+   *  what is in hand and close. Said by one park, the one waiting or the
+   *  next to wait; gnio_fiber_conn_stopping() stays true. */
+  GNIO_FIBER_WAKE_STOPPING,
   GNIO_FIBER_WAKE_COUNT ///< Number of values; not itself one.
 } GNIO_FiberWake;
 
@@ -163,6 +168,11 @@ GNIO_API GNIO_Conn * gnio_fiber_conn_conn(const GNIO_FiberConn * fc);
 
 /** @brief Why the connection ended; ::GNIO_END_OPEN while it has not. */
 GNIO_API GNIO_EndReason gnio_fiber_conn_end_reason(const GNIO_FiberConn * fc);
+
+/** @brief Whether the server that accepted the connection is stopping: its
+ *         drain time runs, after which the connection ends with
+ *         ::GNIO_END_STOPPED. False for NULL. */
+GNIO_API bool gnio_fiber_conn_stopping(const GNIO_FiberConn * fc);
 
 /** @brief Whether the peer's end of stream has been reached and everything
  *  before it read. */
