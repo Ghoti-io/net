@@ -2090,6 +2090,8 @@ rules out:
 | `destroy-ignores-remnants` | a dialer is destroyed while a canceled attempt is completing | `Dialer.DestroyIsRefusedWhileALoserIsClosing` |
 | `destroy-in-outcome` | a dialer is destroyed from inside the outcome it is telling | `Dialer.DestroyInsideTheOutcomeIsRefused` |
 | `cancel-after-outcome` | a dial is canceled after its outcome | `Dial.CancelAfterTheOutcomeIsInvalid` |
+| `untimed-address-dial-accepted` | a dial by address that cannot be timed is accepted and told at once | `DialLoop.ADialWhoseTimerCannotStartIsRefusedByTheCall` |
+| `untimed-name-dial-accepted` | the same by name | `DialLoop.ADialWhoseTimerCannotStartIsRefusedByTheCall` |
 | `cancel-from-on-open-told` | a dial canceled from its connection's `on_open` is told its outcome anyway | `Dial.CancelFromOnOpenTellsNothing` |
 | `pressed-budget-not-refused` | a dial is made on a pressed budget | `Dialer.ADialOnAPressedBudgetIsRefused` |
 | `rule-unusable-ignored` | RFC 6724 rule 1 is skipped | `DialSort.AnUnreachableDestinationComesLast` |

@@ -246,6 +246,31 @@ TEST(DialLoop, DestroyingTheLoopEndsAConnectionWithADeadline) {
   (void)gcu_socket_close(listener);
 }
 
+// A dial that cannot be timed is refused by the call: nothing is told later,
+// and nothing is left.
+TEST(DialLoop, ADialWhoseTimerCannotStartIsRefusedByTheCall) {
+  NEEDS_A_LOOP();
+  loopfx::LoopMemory memory;
+  Loop loop(&memory.a);
+  Dialer dialer(loop);
+  Client c;
+  memory.exhaust(loop);
+  EXPECT_EQ(dialer.dial(c, address("127.0.0.1", 9)), GNIO_ERR_OOM);
+  EXPECT_EQ(c.dial, nullptr);
+  EXPECT_EQ(c.calls, 0);
+  EXPECT_EQ(gnio_dialer_outstanding(dialer.d), 0u);
+  EXPECT_EQ(dialer.dial(c, "localhost", 9), GNIO_ERR_OOM);
+  EXPECT_EQ(c.dial, nullptr);
+  EXPECT_EQ(c.calls, 0);
+  memory.restore(loop);
+  EXPECT_TRUE(
+      loop.until([&] { return !gnio_dialer_outstanding(dialer.d); }));
+  EXPECT_EQ(c.calls, 0);
+  if (gnio_dialer_outstanding(dialer.d)) {
+    dialer.d = nullptr; // leaked: it cannot be destroyed
+  }
+}
+
 TEST(DialLoop, APortWithNoListenerIsRefused) {
   NEEDS_A_LOOP();
   Loop loop;

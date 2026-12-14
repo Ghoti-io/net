@@ -942,9 +942,10 @@ static uint64_t wake_of(const GNIO_Dial * d) {
 
 static void timer_done(GCU_Loop_Op * op, void * ud);
 
-static void schedule(GNIO_Dial * d) {
+/* Set the loop's timer at the dial's next wakeup. */
+static GCU_Loop_Result arm(GNIO_Dial * d) {
   if (!d->loop) {
-    return;
+    return GCU_LOOP_OK;
   }
   uint64_t at = wake_of(d);
   if (gcu_loop_op_is_pending(&d->timer)) {
@@ -952,20 +953,35 @@ static void schedule(GNIO_Dial * d) {
     if (at != d->timer_at) {
       (void)gcu_loop_timer_cancel(d->loop, &d->timer);
     }
-    return;
+    return GCU_LOOP_OK;
   }
   if (at == GNIO_NEVER) {
-    return;
+    return GCU_LOOP_OK;
   }
   uint64_t now = now_ms(d->dialer);
   d->timer_at = at;
-  if (gcu_loop_timer_start(d->loop, &d->timer, at > now ? at - now : 0)
-      != GCU_LOOP_OK) {
-    // A dial that cannot be timed cannot be held to its deadline.
+  GCU_Loop_Result r =
+      gcu_loop_timer_start(d->loop, &d->timer, at > now ? at - now : 0);
+  if (r != GCU_LOOP_OK) {
     d->timer_at = GNIO_NEVER;
+  }
+  return r;
+}
+
+/* The same for a dial already started, which has its outcome to be told: a
+ * dial that cannot be timed cannot be held to its deadline, and fails. */
+static void schedule(GNIO_Dial * d) {
+  if (arm(d) != GCU_LOOP_OK) {
     d->busy++;
     finish(d, GNIO_ERR_OOM, GNIO_DIAL_NONE, NULL, NULL);
     d->busy--;
+  }
+}
+
+/* Give back the hold set_tls() took on the dial's endpoint. */
+static void release_endpoint(GNIO_Dial * d) {
+  if (d->options.tls) {
+    gnio_tls_endpoint_unhold(d->options.tls);
   }
 }
 
@@ -986,9 +1002,7 @@ static void release(GNIO_Dial * d) {
   dfree(a, d->entries);
   dfree(a, d->untried);
   dfree(a, d->tried);
-  if (d->options.tls) {
-    gnio_tls_endpoint_unhold(d->options.tls);
-  }
+  release_endpoint(d);
   lock(dialer);
   *(d->prev ? &d->prev->next : &dialer->dials) = d->next;
   if (d->next) {
@@ -1202,6 +1216,18 @@ static void free_new_dial(GNIO_Dial * d) {
   dfree(a, d);
 }
 
+/* Why a dial that cannot be timed is refused by the call that would have
+ * made it: nothing has been told yet, and nothing later will be. */
+static GNIO_Result untimed(GCU_Loop_Result r) {
+  return r == GCU_LOOP_ERR_OOM ? GNIO_ERR_OOM : GNIO_ERR_INVALID;
+}
+
+/* Drop a dial that set_tls() has seen, before it was listed. */
+static void discard_dial(GNIO_Dial * d) {
+  release_endpoint(d);
+  free_new_dial(d);
+}
+
 /* A new dial over addresses already known. */
 static GNIO_Result dial_known(GNIO_Dialer * dialer, GCU_Loop * loop,
     const GCU_Socket_Address * addresses, size_t count,
@@ -1218,11 +1244,15 @@ static GNIO_Result dial_known(GNIO_Dialer * dialer, GCU_Loop * loop,
     return GNIO_ERR_OOM;
   }
   set_tls(d, host, host_len);
+  GCU_Loop_Result armed = arm(d);
+  if (armed != GCU_LOOP_OK) {
+    discard_dial(d);
+    return untimed(armed);
+  }
   link_dial(dialer, d);
   if (out_dial) {
     *out_dial = d;
   }
-  schedule(d);
   return GNIO_OK;
 }
 
@@ -1301,12 +1331,17 @@ GNIO_Result gnio_dial_name(GNIO_Dialer * dialer, GCU_Loop * loop,
   }
   COUNT(dialer, lookups);
   set_tls(d, tls_host, tls_host_len);
+  d->input = true;
+  GCU_Loop_Result armed = arm(d);
+  if (armed != GCU_LOOP_OK) {
+    cancel_lookup(d);
+    discard_dial(d);
+    return untimed(armed);
+  }
   link_dial(dialer, d);
   if (out_dial) {
     *out_dial = d;
   }
-  d->input = true;
-  schedule(d);
   return GNIO_OK;
 }
 
