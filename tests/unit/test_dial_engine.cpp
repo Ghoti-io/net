@@ -560,6 +560,47 @@ TEST(Dial, ADialMadeFromAnOutcomeWaitsForTheNextTick) {
   EXPECT_EQ(again->calls, 1);
 }
 
+// The addresses a dial takes are bounded family by family, so that many of one
+// never crowd out the other.
+TEST(Dial, EachFamilyHasItsOwnBoundOnAddresses) {
+  World w;
+  w.config.timeouts.dial_ms = 120000;
+  std::vector<std::string> four;
+  std::vector<std::string> six;
+  for (int i = 0; i < 130; i++) {
+    four.push_back("192.0.2." + std::to_string(i));
+    six.push_back("2001:db8::" + std::to_string(i + 1));
+  }
+  w.v4(0, four);
+  w.v6(10, six, true);
+  ASSERT_EQ(w.create(), GNIO_OK);
+  Outcome * out = w.dial("many.test");
+  w.run(130000); // no attempt answers: each is started, a delay apart
+  ASSERT_EQ(out->calls, 1);
+  size_t tried[2] = {0, 0};
+  for (size_t i = 0; i < gnio_script_connector_attempts(w.sc); i++) {
+    tried[gnio_script_connector_attempt(w.sc, i).address.family
+        == GCU_SOCKET_IPV6]++;
+  }
+  EXPECT_EQ(tried[0], 128u);
+  EXPECT_EQ(tried[1], 128u);
+}
+
+// One family alone, past its bound.
+TEST(Dial, AddressesPastTheBoundAreIgnored) {
+  World w;
+  w.config.timeouts.dial_ms = 120000;
+  ASSERT_EQ(w.create(), GNIO_OK);
+  std::vector<std::string> four;
+  for (int i = 0; i < 130; i++) {
+    four.push_back("192.0.2." + std::to_string(i));
+  }
+  Outcome * out = w.dial_addresses(four);
+  w.run(130000);
+  ASSERT_EQ(out->calls, 1);
+  EXPECT_EQ(gnio_script_connector_attempts(w.sc), 128u);
+}
+
 TEST(Dial, AnotherDialMayBeCanceledFromInsideTheOutcome) {
   World w;
   ASSERT_EQ(w.create(), GNIO_OK);

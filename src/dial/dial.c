@@ -52,7 +52,8 @@
 
 /** Addresses of one dial past which more are ignored: a dial's whole time
  *  holds fewer attempts than this at the recommended stagger. */
-#define MAX_ADDRESSES 128
+#define MAX_ADDRESSES 128 // of each family
+#define MAX_ENTRIES (2 * MAX_ADDRESSES)
 /** A name without its trailing dot (RFC 1035, section 2.3.4). */
 #define MAX_NAME 253
 /** RFC 8305, section 5: "MUST NOT be started within 10 milliseconds". */
@@ -125,6 +126,7 @@ struct GNIO_Dial {
   size_t capacity;
   size_t count;
   size_t asked;    // entries whose source has been asked for
+  size_t count_of[2]; // entries of each family
   size_t pending;  // entries not yet attempted
   bool * tried;    // by entry
   bool by_address;
@@ -550,28 +552,25 @@ static bool grow(GNIO_Dial * d, size_t need) {
 
 static void add_addresses(GNIO_Dial * d, const GCU_Socket_Address * list,
     size_t count) {
-  size_t room = MAX_ADDRESSES - d->count;
-  if (count > room) {
-    count = room;
-  }
-  if (!count) {
-    return;
-  }
-  if (!grow(d, d->count + count)) {
-    d->lost = true;
-    return;
-  }
   for (size_t i = 0; i < count; i++) {
+    int f = family_of(&list[i]);
+    if (d->count_of[f] >= MAX_ADDRESSES) {
+      continue;
+    }
+    if (!grow(d, d->count + 1)) {
+      d->lost = true;
+      return;
+    }
     GNIO_SortEntry * e = &d->entries[d->count];
     memset(e, 0, sizeof *e);
     e->destination = list[i];
     // The order given, IPv6 ahead of IPv4: Rule 10's tie.
-    e->order = (uint32_t)((family_of(&list[i]) == V6 ? 0 : MAX_ADDRESSES)
-        + d->count);
+    e->order = (uint32_t)((f == V6 ? 0 : MAX_ENTRIES) + d->count);
+    d->count_of[f]++;
     d->count++;
     d->pending++;
+    d->resorted = true;
   }
-  d->resorted = true;
 }
 
 /* The source each new address would be reached from. */
@@ -625,7 +624,7 @@ static void order_untried(GNIO_Dial * d) {
     return;
   }
   d->resorted = false;
-  uint16_t all[MAX_ADDRESSES];
+  uint16_t all[MAX_ENTRIES];
   for (size_t i = 0; i < d->count; i++) {
     all[i] = (uint16_t)i;
   }

@@ -1519,8 +1519,9 @@ list is IPv6 (RFC 8305, section 4). Rules 2 to 5, 7 and 9 need to know both
 sources, and decide nothing when either is unknown. Rule 9 compares no further
 than the source's prefix, and says nothing for IPv4 when that prefix is
 unknown. Where the rules tie, the order the resolver gave stands. A dial by
-address keeps the caller's order. No more than 128 addresses are taken for one
-dial.
+address keeps the caller's order. No more than 128 addresses of each family are
+taken for one dial: the bound is per family so that many of one never crowd out
+the other.
 
 **Time** (RFC 8305, sections 3, 5 and 8). The first attempt starts as soon as
 an IPv6 address is in hand; with only IPv4 addresses it waits
@@ -2118,6 +2119,8 @@ rules out:
 | `untimed-name-dial-accepted` | the same by name | `DialLoop.ADialWhoseTimerCannotStartIsRefusedByTheCall` |
 | `cancel-from-on-open-told` | a dial canceled from its connection's `on_open` is told its outcome anyway | `Dial.CancelFromOnOpenTellsNothing` |
 | `dial-made-in-a-tick-runs-in-it` | a dial made from an outcome runs in the tick that made it | `Dial.ADialMadeFromAnOutcomeWaitsForTheNextTick` |
+| `address-bound-shared` | the two families share one bound, so many IPv4 answers drop IPv6 ones | `Dial.EachFamilyHasItsOwnBoundOnAddresses` |
+| `address-bound-off-by-one` | the bound on a family's addresses lets one more in | `Dial.AddressesPastTheBoundAreIgnored` |
 | `pressed-budget-not-refused` | a dial is made on a pressed budget | `Dialer.ADialOnAPressedBudgetIsRefused` |
 | `rule-unusable-ignored` | RFC 6724 rule 1 is skipped | `DialSort.AnUnreachableDestinationComesLast` |
 | `rule-matching-scope-ignored` | rule 2 is skipped | `DialSort.MatchingScopeComesFirst` |

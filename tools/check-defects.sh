@@ -1299,6 +1299,20 @@ plant dial-made-in-a-tick-runs-in-it src/dial/dial.c testDial_engine \
   '    d->ticked = dialer->tick;' \
   '    d->ticked = 0;'
 
+# The two families share one bound, so many IPv4 answers drop IPv6 ones.
+plant address-bound-shared src/dial/dial.c testDial_engine \
+  'Dial.EachFamilyHasItsOwnBoundOnAddresses' \
+  'assert: tests/unit/test_dial_engine.cpp: tried[1] == 128u' \
+  '    if (d->count_of[f] >= MAX_ADDRESSES) {' \
+  '    if (d->count >= MAX_ADDRESSES) {'
+
+# The bound lets one more in than it says.
+plant address-bound-off-by-one src/dial/dial.c testDial_engine \
+  'Dial.AddressesPastTheBoundAreIgnored' \
+  'assert: tests/unit/test_dial_engine.cpp: ghotiio_net_0_gnio_script_connector_attempts(w.sc) == 128u' \
+  '    if (d->count_of[f] >= MAX_ADDRESSES) {' \
+  '    if (d->count_of[f] > MAX_ADDRESSES) {'
+
 # ---- The fiber layer ------------------------------------------------------
 
 # A park or a read is taken on another thread.

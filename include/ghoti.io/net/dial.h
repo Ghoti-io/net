@@ -282,7 +282,7 @@ GNIO_API GNIO_Result gnio_dial_name(GNIO_Dialer * dialer, GCU_Loop * loop,
  * @param dialer The dialer.
  * @param loop As for gnio_dial_name().
  * @param addresses The addresses, each with its port; copied. Those past the
- *        128th are ignored.
+ *        128th of a family are ignored.
  * @param count How many; at least 1.
  * @param options The settings. TLS needs `tls_host`.
  * @param out_dial The dial; may be NULL.
