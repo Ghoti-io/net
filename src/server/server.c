@@ -343,6 +343,11 @@ GNIO_Result gnio_server_create(const GNIO_ServerConfig * config,
   return GNIO_OK;
 }
 
+// How many on_closed calls this thread is inside. One may come in the middle
+// of the server's work on a loop, which must not be detached, and so freed,
+// under it.
+static _Thread_local unsigned in_on_closed;
+
 static bool listener_open(const GNIO_Listener * l) {
   return !l->closed;
 }
@@ -372,7 +377,9 @@ void gnio_server_listener_unref(GNIO_Listener * l, bool link) {
     return;
   }
   if (l->on_closed) {
+    in_on_closed++;
     l->on_closed(l->ctx, l);
+    in_on_closed--;
   }
   lock(s);
   l->finished = true;
@@ -581,6 +588,9 @@ static bool loop_has_open_listener(const GNIO_Server * s, const GNIO_Loop * loop
 GNIO_Result gnio_server_detach_loop(GNIO_Loop * loop) {
   if (!loop) {
     return GNIO_OK;
+  }
+  if (in_on_closed > 0) {
+    return GNIO_ERR_REFUSED;
   }
   GNIO_Server * s = loop->server;
   lock(s);
@@ -1584,11 +1594,12 @@ static void loop_drained(GNIO_Loop * loop) {
   if (loop->drain_armed && gcu_loop_op_is_pending(&loop->drain_op)) {
     (void)gcu_loop_timer_cancel(loop->gcu, &loop->drain_op);
   }
+  if (loop->helper) {
+    (void)gcu_loop_stop(loop->gcu); // it returns after this iteration
+  }
+  // Last: on_stopped may detach the loop, and so free it.
   if (report && s->config.on_stopped) {
     s->config.on_stopped(s->config.ctx);
-  }
-  if (loop->helper) {
-    (void)gcu_loop_stop(loop->gcu);
   }
 }
 

@@ -1825,6 +1825,42 @@ plant adopted-handle-closed-after-the-unlock src/server/server.c testServer \
   }
   return GNIO_OK;'
 
+# A loop is freed under the server's work on it.
+plant loop-detached-from-on-closed src/server/server.c testServer \
+  'ListenerClosed.ALoopIsNotDetachedFromInsideIt' \
+  'assert: tests/unit/test_server.cpp: inside == GNIO_ERR_REFUSED' \
+  '  if (in_on_closed > 0) {' \
+  '  if (in_on_closed > 1) {'
+
+plant on-closed-not-marked src/server/server.c testServer \
+  'ListenerClosed.ALoopIsNotDetachedFromInsideItAfterAConnection' \
+  'assert: tests/unit/test_server.cpp: inside == GNIO_ERR_REFUSED' \
+  '    in_on_closed++;
+    l->on_closed(l->ctx, l);
+    in_on_closed--;' \
+  '    l->on_closed(l->ctx, l);'
+
+# The loop is read after on_stopped, which may have detached it.
+plant loop-read-after-on-stopped src/server/server.c testServer \
+  'ListenerClosed.ALoopDetachedFromOnStoppedIsNotUsedAfter' \
+  'assert: tests/unit/test_server.cpp: Value of: watched.fired' \
+  '  if (loop->helper) {
+    (void)gcu_loop_stop(loop->gcu); // it returns after this iteration
+  }
+  // Last: on_stopped may detach the loop, and so free it.
+  if (report && s->config.on_stopped) {
+    s->config.on_stopped(s->config.ctx);
+  }
+}' \
+  '  // Last: on_stopped may detach the loop, and so free it.
+  if (report && s->config.on_stopped) {
+    s->config.on_stopped(s->config.ctx);
+  }
+  if (loop->helper) {
+    (void)gcu_loop_stop(loop->gcu); // it returns after this iteration
+  }
+}'
+
 # ---- The fiber layer ------------------------------------------------------
 
 # A park or a read is taken on another thread.

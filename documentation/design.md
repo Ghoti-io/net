@@ -720,6 +720,10 @@ cancelled first says more (see *Listening*, the socket transport). A loop is det
 thread or after its destroy: after, it is freed at once; before, the timer is
 cancelled and the loop freed when that completion arrives (its next
 iteration, or its destroy), and until then `gnio_server_destroy` counts it.
+A detach from inside `on_closed` is refused, on whatever thread and for
+whatever loop: the call can come from the middle of the server's work on a
+loop that is being destroyed, which a detach would free at once. `on_stopped`
+may detach, so the server does not look at a loop after reporting it drained.
 Attach starts the timer itself, so a loop the server could not watch (a call
 from another thread, no memory for the timer) is refused rather than
 attached unwatched. `gnio_server_run_threads` holds a lock of its own for the
@@ -754,7 +758,8 @@ the accept to its freeing, and each connection until its own memory is freed,
 which outlasts its link when a loop is destroyed from inside a callback of
 the connection. The connections' count is what keeps the telling out of
 their own callbacks. The call is made with no lock held, on the loop
-thread that gave up the last of them, so it may listen or stop. A failed
+thread that gave up the last of them, so it may listen or stop, though not
+detach a loop. A failed
 listener is told after its `GNIO_SERVER_EVENT_LISTENER_FAILED`. The server
 counts a listener as outstanding until the call has returned, so
 `gnio_server_destroy` is refused from inside it and, once it succeeds, every
@@ -2047,6 +2052,9 @@ rules out:
 | `listener-start-tries-one-loop` | a loop being destroyed refuses a listener's start and no other loop is tried | `ListenerClosed.ListeningAgainFromALoopsDestroyUsesAnotherLoop` |
 | `listener-given-after-the-unlock` | `out_listener` is written after the listener may have been told as closed | `ListenerClosed.NotToldBeforeListenHasGivenTheListener` |
 | `adopted-handle-closed-after-the-unlock` | the caller's handle is closed after the listener may have been told as closed | `ListenerClosed.NotToldBeforeAdoptHasClosedTheHandle` |
+| `loop-detached-from-on-closed` | a loop is detached, and freed, from inside `on_closed` in the middle of its destroy | `ListenerClosed.ALoopIsNotDetachedFromInsideIt` |
+| `on-closed-not-marked` | the same, for a listener told as closed by its last connection | `ListenerClosed.ALoopIsNotDetachedFromInsideItAfterAConnection` |
+| `loop-read-after-on-stopped` | a drained loop is read after `on_stopped`, which may have detached it | `ListenerClosed.ALoopDetachedFromOnStoppedIsNotUsedAfter` |
 | `stop-waits-on-connection` | the drain time passes and no connection is ended | `ServerStop.TheDrainTimeEndsEveryConnection` |
 | `drain-time-ignored` | the drain timer is started at 0 ms, so a stop ends every connection at once | `ServerStop.ADrainStillServesAndEndsAtItsTime` |
 | `handoff-after-stop-taken` | a hand-off reaching its loop after the stop is taken and served | `ServerHandOff.AHandOffArrivingAfterTheStopIsRefused` |

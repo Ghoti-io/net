@@ -157,7 +157,8 @@ typedef GNIO_Result (*GNIO_AcceptCallback)(void * ctx,
  * It is called on a thread of one of the server's loops (the one that runs
  * it, or that destroys it), under no lock of net's, and never from inside a
  * callback of one of the listener's connections. From inside it the server
- * may be listened on, stopped and read; gnio_server_destroy() is
+ * may be listened on, stopped and read; gnio_server_detach_loop() is
+ * ::GNIO_ERR_REFUSED inside it, and gnio_server_destroy() is
  * ::GNIO_ERR_REFUSED until it has returned, so every listener's call has
  * returned once a destroy succeeds. `listener` itself stays valid until then.
  *
@@ -380,7 +381,9 @@ GNIO_API GNIO_Result gnio_server_attach_loop(GNIO_Server * server,
  * @return ::GNIO_OK, @p loop no longer usable; ::GNIO_ERR_REFUSED while
  *         connections run on it, hand-offs are queued to it, listeners
  *         accept on it, or a stop's work posted to it has not run (destroy
- *         the cutil loop, or let it finish).
+ *         the cutil loop, or let it finish), and from inside any `on_closed`,
+ *         which may be running in the middle of the server's work on the
+ *         loop (in the loop's destroy, say): detach after it has returned.
  */
 GNIO_API GNIO_Result gnio_server_detach_loop(GNIO_Loop * loop);
 

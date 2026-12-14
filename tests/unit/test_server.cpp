@@ -401,6 +401,8 @@ struct Fixture {
   std::atomic<int> closed_calls{0}; // on_closed calls
   // Called by each connection's on_end, before it is recorded.
   std::function<void()> on_end_hook;
+  // Called by on_stopped, after it is recorded.
+  std::function<void()> on_stopped_hook;
   // Called by each on_closed.
   std::function<void(GNIO_Listener *)> on_closed_hook;
 
@@ -435,6 +437,9 @@ struct Fixture {
         f->stopped_at = std::chrono::steady_clock::now();
       }
       f->cv.notify_all();
+      if (f->on_stopped_hook) {
+        f->on_stopped_hook();
+      }
     };
     ASSERT_EQ(gnio_server_create(cfg, &s), GNIO_OK);
   }
@@ -3724,6 +3729,93 @@ TEST(ListenerClosed, NotToldBeforeAdoptHasClosedTheHandle) {
       GNIO_OK);
   EXPECT_EQ(open_when_told.load(), 0);
   EXPECT_TRUE(given.load());
+}
+
+namespace {
+
+// Destroys the loop that accepts, with a connection on it or none, and tries
+// to detach it from inside on_closed.
+void detach_from_on_closed(bool with_a_connection) {
+  Fixture f;
+  f.make();
+  GCU_Loop * gcu = nullptr;
+  ASSERT_EQ(gcu_loop_create(&gcu, nullptr), GCU_LOOP_OK);
+  GNIO_Loop * loop = nullptr;
+  ASSERT_EQ(gnio_server_attach_loop(f.s, gcu, &loop), GNIO_OK);
+  GCU_Socket_Address a = f.listen();
+  Client c;
+  if (with_a_connection) {
+    ASSERT_TRUE(c.connect_to(a));
+    for (int i = 0;
+        i < 500 && !(f.accepted() == 1 && f.peer(0)->conn != nullptr); i++) {
+      (void)gcu_loop_run_once(gcu, 10);
+    }
+    ASSERT_EQ(f.accepted(), 1u);
+  }
+  int inside = -1;
+  f.on_closed_hook = [&](GNIO_Listener *) {
+    inside = gnio_server_detach_loop(loop);
+  };
+  ASSERT_EQ(gcu_loop_destroy(gcu), GCU_LOOP_OK);
+  ASSERT_EQ(inside, GNIO_ERR_REFUSED);
+  EXPECT_EQ(gnio_server_detach_loop(loop), GNIO_OK);
+}
+
+} // namespace
+
+TEST(ListenerClosed, ALoopIsNotDetachedFromInsideIt) {
+  detach_from_on_closed(false);
+}
+
+TEST(ListenerClosed, ALoopIsNotDetachedFromInsideItAfterAConnection) {
+  detach_from_on_closed(true);
+}
+
+// on_stopped may detach the loop whose drain it reports, after which the
+// server does not look at the loop again. The drain timer is failed so that
+// the loop has nothing of the server's in flight by then.
+TEST(ListenerClosed, ALoopDetachedFromOnStoppedIsNotUsedAfter) {
+  Fixture f;
+  f.make();
+  f.s->timer_start = failing_timer;
+  GCU_Loop * gcu = nullptr;
+  GCU_Loop * spy = nullptr;
+  ASSERT_EQ(gcu_loop_create(&gcu, nullptr), GCU_LOOP_OK);
+  ASSERT_EQ(gcu_loop_create(&spy, nullptr), GCU_LOOP_OK);
+  GNIO_Loop * loop = nullptr;
+  ASSERT_EQ(gnio_server_attach_loop(f.s, gcu, &loop), GNIO_OK);
+  int inside = -1;
+  f.on_stopped_hook = [&] {
+    inside = gnio_server_detach_loop(loop);
+    // The handle is freed when the loop's next iteration lets it go. Were it
+    // still read as a helper's before then, it would stop the spy.
+    loop->helper = true;
+    loop->gcu = spy;
+  };
+  ASSERT_EQ(gnio_server_stop(f.s, 0), GNIO_OK);
+  for (int i = 0; i < 500 && inside < 0; i++) {
+    (void)gcu_loop_run_once(gcu, 10);
+  }
+  ASSERT_EQ(inside, GNIO_OK);
+  // The spy runs until its own timer stops it, or returns at once when it has
+  // been told to stop already.
+  struct Spy {
+    GCU_Loop * loop;
+    bool fired;
+  } watched = {spy, false};
+  GCU_Loop_Op op;
+  gcu_loop_op_init(&op,
+      [](GCU_Loop_Op *, void * ud) {
+        Spy * w = static_cast<Spy *>(ud);
+        w->fired = true;
+        (void)gcu_loop_stop(w->loop);
+      },
+      &watched);
+  ASSERT_EQ(gcu_loop_timer_start(spy, &op, 10), GCU_LOOP_OK);
+  ASSERT_EQ(gcu_loop_run(spy), GCU_LOOP_OK);
+  EXPECT_TRUE(watched.fired) << "the server stopped a loop it had let go of";
+  EXPECT_EQ(gcu_loop_destroy(spy), GCU_LOOP_OK);
+  EXPECT_EQ(gcu_loop_destroy(gcu), GCU_LOOP_OK);
 }
 
 // A connection's link can be freed while a callback of the connection is still
