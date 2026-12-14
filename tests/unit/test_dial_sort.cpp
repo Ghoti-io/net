@@ -202,6 +202,17 @@ TEST(DialSort, SmallerScopeFirst) {
   expect_first({"fe80::1"}, {"2001:db8:1::1"});
 }
 
+// The rules are taken in their order: each of these pairs is split by two of
+// them, which disagree.
+TEST(DialSort, AnEarlierRuleDecidesOverALaterOne) {
+  // Rule 2's matching scope over rule 3's deprecated source.
+  expect_first({"2001:db8:1::1", "2001:db8:1::2", true},
+      {"198.51.100.121", "169.254.13.78"});
+  // Rule 7's native transport over rule 8's smaller scope.
+  expect_first({"2001:db8:1::1", "2001:db8:1::2"},
+      {"fe80::1", "fe80::2", false, false, false, true});
+}
+
 TEST(DialSort, TheLongestMatchingPrefixComesFirst) {
   // Rule 9 (section 10.2's seventh example): IPv6 with no prefix told is a
   // /64.

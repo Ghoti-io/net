@@ -1548,6 +1548,94 @@ plant fiber-oom-keeps-connection src/fiber/fiber.c testFiber \
   '    (void)0;
 '
 
+# A name server to ask again is reported as one that failed.
+plant resolver-try-again-lost src/dial/resolver_system.c testDial_loop \
+  'DialLoop.TheSystemResolversFailuresAreTold' \
+  'assert: tests/unit/test_dial_loop.cpp: c.report.failure == row.failure' \
+  'return GNIO_RESOLVE_TRY_AGAIN;' \
+  'return GNIO_RESOLVE_FAILED;'
+
+# The system's number for a failed lookup is dropped.
+plant resolver-os-error-dropped src/dial/resolver_system.c testDial_loop \
+  'DialLoop.TheSystemResolversFailuresAreTold' \
+  'assert: tests/unit/test_dial_loop.cpp: c.report.os_error == row.answer.error' \
+  'out.os_error = answer->error ? answer->error : answer->os_error;' \
+  'out.os_error = 0;'
+
+# A delivery after the cancel is taken.
+plant answer-after-cancel-taken src/dial/dial.c testDial_engine \
+  'DialEngine.AnAnswerAfterACancelIsIgnored' \
+  'assert: tests/unit/test_dial_engine.cpp: w.stats().lookups_in_flight == 0u' \
+  'if (!lookup || !answer || !lookup->live
+' \
+  'if (!lookup || !answer
+'
+
+# An answer's address of the other family is dialed.
+plant wrong-family-address-taken src/dial/dial.c testDial_engine \
+  'DialEngine.AnAddressOfAnotherFamilyInAnAnswerIsIgnored' \
+  'assert: tests/unit/test_dial_engine.cpp: out->report.failure == GNIO_DIAL_NOT_FOUND' \
+  'if (answer->addresses[i].family == answer->family) {' \
+  'if (answer->addresses[i].family) {'
+
+# A deprecated source is weighed before the scopes.
+plant rule-3-before-rule-2 src/dial/sort.c testDial_sort \
+  'DialSort.AnEarlierRuleDecidesOverALaterOne' \
+  'assert: tests/unit/test_dial_sort.cpp: sorted({first, second}) == want' \
+  '    // Rule 2: prefer matching scope.
+    r = prefer(
+        gnio_dial_scope(&a->destination) == gnio_dial_scope(&a->source.address),
+        gnio_dial_scope(&b->destination)
+            == gnio_dial_scope(&b->source.address));
+    if (r) {
+      return r;
+    }
+    // Rule 3: avoid deprecated addresses.
+    r = prefer(!a->source.deprecated, !b->source.deprecated);
+    if (r) {
+      return r;
+    }
+' \
+  '    // Rule 3: avoid deprecated addresses.
+    r = prefer(!a->source.deprecated, !b->source.deprecated);
+    if (r) {
+      return r;
+    }
+    // Rule 2: prefer matching scope.
+    r = prefer(
+        gnio_dial_scope(&a->destination) == gnio_dial_scope(&a->source.address),
+        gnio_dial_scope(&b->destination)
+            == gnio_dial_scope(&b->source.address));
+    if (r) {
+      return r;
+    }
+'
+
+# The smaller scope is preferred before native transport.
+plant rule-8-before-rule-7 src/dial/sort.c testDial_sort \
+  'DialSort.AnEarlierRuleDecidesOverALaterOne' \
+  'assert: tests/unit/test_dial_sort.cpp: sorted({first, second}) == want' \
+  '  if (sources) {
+    // Rule 7: prefer native transport.
+    r = prefer(!a->source.encapsulated, !b->source.encapsulated);
+    if (r) {
+      return r;
+    }
+  }
+' \
+  '' \
+  '  // Rule 9: use the longest matching prefix, within one family.
+' \
+  '  if (sources) {
+    // Rule 7: prefer native transport.
+    r = prefer(!a->source.encapsulated, !b->source.encapsulated);
+    if (r) {
+      return r;
+    }
+  }
+  // Rule 9: use the longest matching prefix, within one family.
+'
+
 # A deprecated source is taken for a current one.
 plant source-deprecated-dropped src/dial/dial.c testDial_engine \
   'DialEngine.EachAttributeOfASourceReachesTheSort' \

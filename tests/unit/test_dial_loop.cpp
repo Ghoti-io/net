@@ -746,6 +746,60 @@ TEST(DialLoop, OnOpenMayDestroyTheConnection) {
   EXPECT_TRUE(loop.until([&] { return !gnio_dialer_outstanding(dialer.d); }));
 }
 
+namespace {
+
+struct Answering {
+  GCU_Resolver_Result result;
+  int error;
+};
+
+GCU_Resolver_Result failing_query(void * data, const char *,
+    GCU_Socket_Family, GCU_Socket_Type, GCU_Socket_Address *, size_t,
+    size_t * count, int * error, int * os_error) {
+  const Answering * a = static_cast<const Answering *>(data);
+  *count = 0;
+  *error = a->error;
+  *os_error = 0;
+  return a->result;
+}
+
+} // namespace
+
+// How the system's resolver fails is what the dial says, with the system's
+// own number for it.
+TEST(DialLoop, TheSystemResolversFailuresAreTold) {
+  NEEDS_A_LOOP();
+  struct Row {
+    Answering answer;
+    GNIO_Result result;
+    GNIO_DialFailure failure;
+  } rows[] = {
+    {{GCU_RESOLVER_NOT_FOUND, 0}, GNIO_ERR_IO, GNIO_DIAL_NOT_FOUND},
+    {{GCU_RESOLVER_TRY_AGAIN, 1234}, GNIO_ERR_IO, GNIO_DIAL_TRY_AGAIN},
+    {{GCU_RESOLVER_ERR_OS, 1234}, GNIO_ERR_IO, GNIO_DIAL_RESOLVER},
+    {{GCU_RESOLVER_ERR_OOM, 0}, GNIO_ERR_OOM, GNIO_DIAL_NONE},
+  };
+  for (const Row & row : rows) {
+    SCOPED_TRACE(row.answer.result);
+    Answering answer = row.answer;
+    GCU_Resolver_Config config_;
+    gcu_resolver_config_default(&config_);
+    config_.query = failing_query;
+    config_.query_data = &answer;
+    GNIO_DialerConfig config;
+    gnio_dialer_config_default(&config);
+    config.resolver_config = &config_;
+    Loop loop;
+    Dialer dialer(loop, &config);
+    Client c;
+    ASSERT_EQ(dialer.dial(c, "failing.test", 80), GNIO_OK);
+    ASSERT_TRUE(loop.until([&] { return c.calls; }));
+    EXPECT_EQ(c.result, row.result);
+    EXPECT_EQ(c.report.failure, row.failure);
+    EXPECT_EQ(c.report.os_error, row.answer.error);
+  }
+}
+
 TEST(DialLoop, APortWithNoListenerIsRefused) {
   NEEDS_A_LOOP();
   Loop loop;

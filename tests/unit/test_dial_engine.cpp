@@ -513,6 +513,64 @@ TEST(DialEngine, AnAttemptOutOfMemoryIsNotANetworkFailure) {
   EXPECT_EQ(out->report.failure, GNIO_DIAL_NONE);
 }
 
+// A resolver that delivers after it was told to cancel is not heard.
+TEST(DialEngine, AnAnswerAfterACancelIsIgnored) {
+  struct Keeping {
+    GNIO_Lookup * lookup = nullptr;
+  } keeping;
+  GNIO_Resolver resolver;
+  std::memset(&resolver, 0, sizeof resolver);
+  resolver.ctx = &keeping;
+  resolver.start = [](void * ctx, GNIO_Lookup * lookup, GCU_Loop *,
+                       const char *, size_t, uint16_t) {
+    static_cast<Keeping *>(ctx)->lookup = lookup;
+    return GNIO_OK;
+  };
+  resolver.cancel = [](void *, GNIO_Lookup *) {};
+  World w;
+  w.config.resolver = &resolver;
+  // An attempt that takes its time to stop keeps the dial after the cancel.
+  w.hang(A6, 500);
+  ASSERT_EQ(w.create(), GNIO_OK);
+  Outcome * out = w.dial("host.example");
+  ASSERT_NE(keeping.lookup, nullptr);
+  GCU_Socket_Address six = at(A6);
+  GCU_Socket_Address four = at(A4);
+  GNIO_ResolveAnswer a;
+  std::memset(&a, 0, sizeof a);
+  a.family = GCU_SOCKET_IPV6;
+  a.status = GNIO_RESOLVE_OK;
+  a.addresses = &six;
+  a.count = 1;
+  gnio_lookup_deliver(keeping.lookup, &a);
+  w.run(10);
+  ASSERT_EQ(w.attempts(), AT6 "0");
+  ASSERT_EQ(gnio_dial_cancel(out->dial), GNIO_OK);
+  EXPECT_EQ(w.stats().lookups_in_flight, 0u);
+  a.family = GCU_SOCKET_IPV4;
+  a.addresses = &four;
+  a.final = true;
+  gnio_lookup_deliver(keeping.lookup, &a);
+  EXPECT_EQ(w.stats().lookups_in_flight, 0u);
+  w.run(2000);
+  EXPECT_EQ(out->calls, 0);
+  EXPECT_EQ(w.attempts(), AT6 "0");
+}
+
+// An answer is of one family; an address of the other in it is not taken.
+TEST(DialEngine, AnAddressOfAnotherFamilyInAnAnswerIsIgnored) {
+  World w;
+  w.v6(0, {});
+  w.v4(0, {A6}, true);
+  (void)w.plan(A6, 5);
+  ASSERT_EQ(w.create(), GNIO_OK);
+  Outcome * out = w.dial("host.example");
+  w.run(1000);
+  ASSERT_EQ(out->calls, 1);
+  EXPECT_EQ(out->report.failure, GNIO_DIAL_NOT_FOUND);
+  EXPECT_EQ(w.attempts(), "");
+}
+
 TEST(DialEngine, AResolverThatCannotStartRefusesTheDial) {
   World w;
   gnio_script_resolver_fail_start(w.sr, GNIO_ERR_OOM);

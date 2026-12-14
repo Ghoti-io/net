@@ -2208,6 +2208,12 @@ rules out:
 | `source-deprecated-dropped` | a deprecated source is taken for a current one | `DialEngine.EachAttributeOfASourceReachesTheSort` |
 | `source-tunnel-dropped` | a route through a tunnel is taken for a native one | `DialEngine.EachAttributeOfASourceReachesTheSort` |
 | `source-prefix-dropped` | the length of a source's subnet is not passed on | `DialEngine.EachAttributeOfASourceReachesTheSort` |
+| `resolver-try-again-lost` | a failure the system calls temporary is told as a lasting one | `DialLoop.TheSystemResolversFailuresAreTold` |
+| `resolver-os-error-dropped` | the system's error from a lookup is not passed on | `DialLoop.TheSystemResolversFailuresAreTold` |
+| `answer-after-cancel-taken` | an answer that arrives after its lookup was canceled is taken | `DialEngine.AnAnswerAfterACancelIsIgnored` |
+| `wrong-family-address-taken` | an address of the other family in an answer is taken | `DialEngine.AnAddressOfAnotherFamilyInAnAnswerIsIgnored` |
+| `rule-3-before-rule-2` | RFC 6724 rule 3 decides before rule 2 | `DialSort.AnEarlierRuleDecidesOverALaterOne` |
+| `rule-8-before-rule-7` | rule 8 decides before rule 7 | `DialSort.AnEarlierRuleDecidesOverALaterOne` |
 | `attempt-oom-read-as-network` | an attempt that fails for memory is told as a network failure | `DialEngine.AnAttemptOutOfMemoryIsNotANetworkFailure` |
 | `on-open-destroy-unheld` | a connection destroyed from its `on_open` is freed before the dial is done with it | `DialLoop.OnOpenMayDestroyTheConnection` |
 | `system-resolver-cancel-does-nothing` | the system resolver's cancel leaves the lookup in its queue | `DialLoop.ACanceledDialGivesUpItsPlaceInTheResolver` |
