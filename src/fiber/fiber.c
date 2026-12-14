@@ -75,6 +75,12 @@ static void poke(GNIO_FiberConn * fc) {
   }
 }
 
+/* Bytes that arrived and the fiber has not read: an upgrade over them would
+ * take plaintext for what followed the upgrade command. */
+static bool buffered(const void * ctx) {
+  return ((const GNIO_FiberConn *)ctx)->held > 0;
+}
+
 /* What every callback does first: the first one learns the connection, and
  * starts the fiber. */
 static void enter(GNIO_FiberConn * fc, GNIO_Conn * conn) {
@@ -85,6 +91,7 @@ static void enter(GNIO_FiberConn * fc, GNIO_Conn * conn) {
     fc->clock = *gnio_conn_clock(conn);
     fc->bound = gnio_conn_hold_bytes(conn);
     fc->thread = gcu_thread_get_current_id();
+    gnio_conn_set_buffered(conn, buffered, fc);
   }
 }
 

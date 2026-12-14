@@ -505,6 +505,59 @@ TEST(DialTls, AClientHandshakeIsNotCountedAgainstTheLoop) {
       [&] { return gnio_server_destroy(server, nullptr) == GNIO_OK; }));
 }
 
+// Bytes a fiber adapter holds were read in plaintext, past whatever the
+// fiber has taken: an upgrade over them is refused (RFC 3207, section 4.2).
+TEST(DialTls, AFiberAdaptersUnreadBytesRefuseTheUpgrade) {
+  GNIO_FiberScheduler idle;
+  idle.ctx = nullptr;
+  idle.park = [](void *, GNIO_FiberPark *, uint64_t) {
+    return GNIO_ERR_UNSUPPORTED;
+  };
+  idle.wake = [](void *, GNIO_FiberPark *) {};
+  GNIO_FiberConn * fc = nullptr;
+  ASSERT_EQ(gnio_fiber_conn_create(nullptr, &idle,
+                [](void *, GNIO_FiberConn *) {}, nullptr, &fc),
+      GNIO_OK);
+  GNIO_ConnHandler h;
+  void * ctx = nullptr;
+  ASSERT_EQ(gnio_fiber_conn_handler(fc, &h, &ctx), GNIO_OK);
+  GNIO_VirtualClock * vc = nullptr;
+  GNIO_Script * script = nullptr;
+  ASSERT_EQ(gnio_virtual_clock_create(nullptr, 1000, 1700000000, &vc),
+      GNIO_OK);
+  ASSERT_EQ(gnio_script_create(nullptr, vc, GNIO_SCRIPT_UNLIMITED, &script),
+      GNIO_OK);
+  GNIO_Conn * conn = nullptr;
+  ASSERT_EQ(gnio_conn_create(nullptr, nullptr, gnio_script_transport(script),
+                gnio_virtual_clock_clock(vc), &h, ctx, &conn),
+      GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(conn), GNIO_OK);
+  const std::string reply = "220 go ahead\r\nRCPT TO:<injected>\r\n";
+  ASSERT_EQ(gnio_script_send(script,
+                reinterpret_cast<const uint8_t *>(reply.data()), reply.size()),
+      GNIO_OK);
+  ASSERT_EQ(gnio_script_run(script, conn), GNIO_OK);
+  char buf[14]; // the reply line, and no more
+  size_t n = 0;
+  ASSERT_EQ(gnio_fiber_conn_read(fc, buf, sizeof buf, &n), GNIO_OK);
+  ASSERT_EQ(n, sizeof buf);
+  {
+    ClientEndpoint client;
+    GNIO_TlsStart start;
+    std::memset(&start, 0, sizeof start);
+    start.host = "toy.test";
+    start.host_len = 8;
+    // Refused, which ends the connection; the adapter destroys it at its
+    // end, so the call says it is gone.
+    EXPECT_EQ(gnio_conn_start_tls(conn, client.ep, &start),
+        GNIO_ERR_CANCELLED);
+    EXPECT_EQ(gnio_fiber_conn_end_reason(fc), GNIO_END_TLS_INJECTED);
+    EXPECT_EQ(gnio_fiber_conn_destroy(fc), GNIO_OK);
+  }
+  gnio_script_destroy(script);
+  gnio_virtual_clock_destroy(vc);
+}
+
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

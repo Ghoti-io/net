@@ -116,6 +116,9 @@ struct GNIO_Conn {
 
   unsigned depth;    // calls into this connection in progress
   bool destroy_pending;
+  // A protocol of net's own that buffers says whether it holds bytes.
+  bool (*buffered)(const void * ctx);
+  const void * buffered_ctx;
 
   // Set by the driver that owns the connection (a listener's): told when
   // the next wakeup may have moved, and gnio_conn_destroy() is a close.
@@ -1693,6 +1696,12 @@ size_t gnio_conn_hold_bytes(const GNIO_Conn * c) {
   return c->hold_cap;
 }
 
+void gnio_conn_set_buffered(GNIO_Conn * c,
+    bool (*buffered)(const void * ctx), const void * ctx) {
+  c->buffered = buffered;
+  c->buffered_ctx = ctx;
+}
+
 void gnio_conn_hold(GNIO_Conn * c) {
   enter(c);
 }
@@ -1764,7 +1773,8 @@ GNIO_Result gnio_conn_start_tls(GNIO_Conn * c, GNIO_TlsEndpoint * endpoint,
     // the command in this delivery, or held while paused, end the
     // connection; leaving it open in plaintext would invite a protocol to
     // carry on.
-    if (start->trailing > 0 || c->held > 0) {
+    if (start->trailing > 0 || c->held > 0
+        || (c->buffered && c->buffered(c->buffered_ctx))) {
       enter(c);
       end_conn(c, GNIO_END_TLS_INJECTED);
       return leave(c) ? GNIO_ERR_CANCELLED : GNIO_ERR_REFUSED;

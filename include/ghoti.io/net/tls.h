@@ -418,8 +418,12 @@ typedef struct GNIO_HandshakeCounter {
  *         needed. */
 typedef struct GNIO_TlsStart {
   /**
-   * For an upgrade: how many bytes of the delivery the protocol is in were
-   * past its upgrade command. Any is refused (RFC 3207 section 4.2).
+   * For an upgrade: how many bytes the protocol has received past its upgrade
+   * command and not acted on. Any is refused (RFC 3207 section 4.2). That is
+   * the rest of the delivery it is in, and, for a protocol that buffers what
+   * it is delivered, every byte it still holds from earlier ones: the
+   * connection cannot see those, and only this count keeps them from being
+   * taken for what followed the command.
    */
   size_t trailing;
   /** When the handshake's time starts, on the connection's monotonic clock:

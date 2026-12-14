@@ -34,6 +34,8 @@
 #include <ghoti.io/net/observe.h>
 #include <ghoti.io/net/server.h>
 
+#include <stdbool.h>
+
 #include "../observe/counter_internal.h"
 
 #ifdef __cplusplus
@@ -93,6 +95,14 @@ GNIO_INTERNAL_API const GNIO_Clock * gnio_conn_clock(const GNIO_Conn * conn);
 
 /** Its `hold_bytes`. */
 GNIO_INTERNAL_API size_t gnio_conn_hold_bytes(const GNIO_Conn * conn);
+
+/**
+ * Say how the protocol is asked whether it holds bytes it has not acted on,
+ * for a protocol of net's own that buffers: an upgrade to TLS is refused
+ * while it does, as it is for bytes the connection holds.
+ */
+GNIO_INTERNAL_API void gnio_conn_set_buffered(GNIO_Conn * conn,
+    bool (*buffered)(const void * ctx), const void * ctx);
 
 /** Keep @p conn from being freed until gnio_conn_unhold(), though its
  *  protocol destroys it. */

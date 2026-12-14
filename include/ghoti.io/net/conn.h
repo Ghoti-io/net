@@ -714,9 +714,10 @@ GNIO_API GNIO_EndReason gnio_conn_end_reason(const GNIO_Conn * conn);
  * command (STARTTLS): plaintext the protocol queued before the call is sent
  * first, as it is, and every byte after it is TLS. `on_tls_ready` reports
  * the end of the handshake; until then nothing is delivered, writes are
- * ::GNIO_ERR_REFUSED and `on_drain` waits. Plaintext already read past the command - the bytes
- * of this delivery after it (@p start `trailing`), or bytes held while
- * paused - cannot be trusted (RFC 3207 section 4.2): the upgrade is refused
+ * ::GNIO_ERR_REFUSED and `on_drain` waits. Plaintext already read past the
+ * command - bytes the protocol has and has not acted on (@p start
+ * `trailing`), bytes held while paused, or bytes a `GNIO_FiberConn` has that
+ * its fiber has not read - cannot be trusted (RFC 3207 section 4.2): the upgrade is refused
  * with ::GNIO_ERR_REFUSED and the connection ends at once, abortively, with
  * ::GNIO_END_TLS_INJECTED. No byte the connection read before the upgrade
  * is ever given to TLS, and none is delivered after it. Bytes past the

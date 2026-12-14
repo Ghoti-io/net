@@ -359,6 +359,7 @@
 #define gnio_fiber_scheduler_loop GHOTIIO_NET(gnio_fiber_scheduler_loop)
 #define gnio_conn_clock GHOTIIO_NET(gnio_conn_clock)
 #define gnio_conn_hold_bytes GHOTIIO_NET(gnio_conn_hold_bytes)
+#define gnio_conn_set_buffered GHOTIIO_NET(gnio_conn_set_buffered)
 #define gnio_conn_unhold GHOTIIO_NET(gnio_conn_unhold)
 
 /// @endcond

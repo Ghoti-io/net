@@ -1042,8 +1042,8 @@ under it.
 **Plaintext never crosses the upgrade** (RFC 3207, section 4.2: bytes
 received before the TLS negotiation completes must be discarded, since an
 attacker could have injected them). The bytes of the delivery past the
-command (`GNIO_TlsStart.trailing`), or bytes held while the protocol had
-paused reading, make the upgrade `GNIO_ERR_REFUSED`, and the connection ends
+command (`GNIO_TlsStart.trailing`), bytes held while the protocol had
+paused reading, or bytes a `GNIO_FiberConn` holds unread, make the upgrade `GNIO_ERR_REFUSED`, and the connection ends
 at once, abortively, with `GNIO_END_TLS_INJECTED`. No byte the connection
 read before the upgrade is ever given to `tls`, and none is delivered after
 it. What the connection can see is only what it has read: it reads at most
@@ -1604,6 +1604,14 @@ the bound.
 callbacks run on one. The adapter records it at the first callback; a park or
 a read on another thread is `GNIO_ERR_INVALID` and touches nothing.
 
+**STARTTLS.** What the adapter holds was read in plaintext and the
+connection cannot see it, so the adapter says so: `gnio_conn_start_tls` is
+refused, ending the connection with `GNIO_END_TLS_INJECTED`, while it holds a
+byte the fiber has not read (RFC 3207, section 4.2). A protocol of the
+caller's that buffers what it is delivered, a fiber keeping what it has read
+included, passes the number of bytes it holds past the upgrade command as
+`GNIO_TlsStart.trailing`.
+
 **Ownership.** From its first callback the connection is the adapter's: it is
 destroyed when it ends, and by `gnio_fiber_conn_destroy`, which ends it first
 if need be. The adapter outlives it, so what was read before the end can
@@ -2123,6 +2131,7 @@ rules out:
 | `dial-tls-not-started` | a dial with TLS hands over a connection in plaintext | `DialTls.CompletesAgainstAListener` |
 | `dialed-timer-failure-untold` | a dialed connection whose timer cannot start has its link closed under it | `DialLoop.AConnectionWhoseTimerCannotStartIsEnded` |
 | `dialed-timer-failure-closes-the-link` | the same, from inside a callback of the link | `DialLoop.ATimerThatCannotStartInsideACallbackEndsTheConnection` |
+| `fiber-buffer-unseen-by-upgrade` | an upgrade goes ahead over bytes the adapter holds | `DialTls.AFiberAdaptersUnreadBytesRefuseTheUpgrade` |
 | `fiber-resumed-off-thread` | a park or a read is taken on another thread | `Fiber.ParkOffTheLoopThreadIsRefused` |
 | `fiber-destroy-parked` | an adapter is destroyed with a fiber parked on it | `Fiber.DestroyWhileParkedIsRefused` |
 | `fiber-false-wake` | a wake is believed without checking the condition | `Fiber.WakeWithoutTheConditionParksAgain` |

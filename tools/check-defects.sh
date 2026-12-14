@@ -1145,8 +1145,10 @@ plant trailing-dot-to-tls src/dial/dial.c testDial_tls \
 plant client-starttls-carries-plaintext src/conn/conn.c testDial_tls \
   'DialTls.ClientUpgradeRefusesInjectedServerBytes' \
   'assert: tests/unit/test_dial_tls.cpp: u.upgraded == GNIO_ERR_REFUSED' \
-  '    if (start->trailing > 0 || c->held > 0) {' \
-  '    if ((start->trailing > 0 || c->held > 0) && !client) {'
+  '    if (start->trailing > 0 || c->held > 0
+        || (c->buffered && c->buffered(c->buffered_ctx))) {' \
+  '    if (!client && (start->trailing > 0 || c->held > 0
+        || (c->buffered && c->buffered(c->buffered_ctx)))) {'
 
 # A client's upgrade is taken without a server's name.
 plant client-host-unchecked src/conn/conn.c testDial_tls \
@@ -1236,6 +1238,13 @@ plant dialed-timer-failure-closes-the-link src/server/link.c testDial_loop \
   '  // Last: the link may be freed inside.
   link_close(link, true);'
 
+# A STARTTLS goes ahead over plaintext the fiber adapter holds.
+plant fiber-buffer-unseen-by-upgrade src/fiber/fiber.c testDial_tls \
+  'DialTls.AFiberAdaptersUnreadBytesRefuseTheUpgrade' \
+  'assert: tests/unit/test_dial_tls.cpp: ghotiio_net_0_gnio_conn_start_tls(conn, client.ep, &start) == GNIO_ERR_CANCELLED' \
+  '    gnio_conn_set_buffered(conn, buffered, fc);' \
+  '    (void)buffered;'
+
 # ---- The fiber layer ------------------------------------------------------
 
 # A park or a read is taken on another thread.
@@ -1307,15 +1316,15 @@ plant fiber-loop-wake-ignored src/fiber/scheduler_loop.c testFiber \
 plant upgrade-carries-plaintext src/conn/conn.c testTls_upgrade \
   'TlsUpgrade.PlaintextAfterTheCommandIsRefusedAndTheConnectionEnds' \
   'assert: tests/unit/test_tls_upgrade.cpp: u.t.upgrade_result == GNIO_ERR_REFUSED' \
-  '    if (start->trailing > 0 || c->held > 0) {' \
-  '    if (c->held > 0) {'
+  '    if (start->trailing > 0 || c->held > 0' \
+  '    if (c->held > 0'
 
 # ...or with bytes held while the protocol had paused reading.
 plant upgrade-ignores-held src/conn/conn.c testTls_upgrade \
   'TlsUpgrade.HeldBytesRefuseTheUpgrade' \
   'assert: tests/unit/test_tls_upgrade.cpp: ghotiio_net_0_gnio_conn_start_tls(n.conn, e.ep, &st) == GNIO_ERR_REFUSED' \
-  '    if (start->trailing > 0 || c->held > 0) {' \
-  '    if (start->trailing > 0) {'
+  '    if (start->trailing > 0 || c->held > 0' \
+  '    if (start->trailing > 0'
 
 # A second start of TLS on a connection already in it is taken.
 plant upgrade-twice src/conn/conn.c testTls_upgrade \

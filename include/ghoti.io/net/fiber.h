@@ -36,6 +36,11 @@
  * Which fiber runs when is the scheduler's (::GNIO_FiberScheduler).
  * gnio_fiber_scheduler_loop() is one for fibers resumed by a cutil loop.
  *
+ * **STARTTLS.** gnio_conn_start_tls() on gnio_fiber_conn_conn() is refused,
+ * ending the connection, while the adapter holds a byte the fiber has not
+ * read (RFC 3207, section 4.2). A fiber that keeps bytes it has read and not
+ * acted on passes their count as `GNIO_TlsStart.trailing`.
+ *
  * **One thread.** A connection's callbacks run on one thread, recorded at the
  * first of them, and every park and read is made on it: on another they are
  * ::GNIO_ERR_INVALID and touch nothing.
