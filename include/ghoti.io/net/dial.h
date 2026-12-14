@@ -242,7 +242,8 @@ GNIO_API GNIO_Result gnio_dialer_stats(GNIO_Dialer * dialer,
  * loop (or from gnio_dialer_tick()).
  *
  * @param dialer The dialer.
- * @param loop The calling thread's loop; NULL only with a connector.
+ * @param loop The calling thread's loop; NULL only for a dialer that was given
+ *        a connector and a resolver that need none.
  * @param name The name; copied.
  * @param name_len Its length.
  * @param port The port.

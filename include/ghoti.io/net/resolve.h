@@ -33,7 +33,9 @@
 #include <ghoti.io/net/macros.h>
 
 #include <ghoti.io/cutil/loop.h>
+#include <ghoti.io/cutil/resolver.h>
 #include <ghoti.io/cutil/socket.h>
+#include <ghoti.io/net/allocator.h>
 #include <ghoti.io/net/core.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -116,6 +118,28 @@ GNIO_API void gnio_lookup_set_data(GNIO_Lookup * lookup, void * data);
 
 /** @brief The pointer gnio_lookup_set_data() kept, or NULL. */
 GNIO_API void * gnio_lookup_data(const GNIO_Lookup * lookup);
+
+/**
+ * @brief The system's resolver, through cutil's: each lookup asks for IPv6
+ * first and then IPv4, and delivers each answer as it comes. A name with no
+ * address of a family is an empty answer for that family.
+ *
+ * Its lookups answer on the loop they are started with, so a dial through it
+ * needs a loop. Destroying it (`destroy`) never waits for a lookup the
+ * system still has; see cutil's `resolver.h` for what that leaves running.
+ *
+ * @param allocator Allocates the resolver's own records; NULL is
+ *        gnio_allocator_default().
+ * @param config cutil's resolver settings, or NULL for its defaults. Its
+ *        allocator must outlive every thread it starts, which a budget's does
+ *        not promise.
+ * @param out_resolver Receives the resolver; give it to one dialer with
+ *        `own_resolver`, or call its `destroy` yourself.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID; ::GNIO_ERR_OOM; ::GNIO_ERR_IO; or
+ *         ::GNIO_ERR_UNSUPPORTED where this build has no event loop.
+ */
+GNIO_API GNIO_Result gnio_resolver_system(const GNIO_Allocator * allocator,
+    const GCU_Resolver_Config * config, GNIO_Resolver * out_resolver);
 
 #ifdef __cplusplus
 }

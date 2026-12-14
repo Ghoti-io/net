@@ -2328,6 +2328,31 @@ plant not-found-family-fails-dial src/dial/dial.c testResolver \
   '  if (answer->final || answer->status == GNIO_RESOLVE_NOT_FOUND) {
     lookup->live = false;'
 
+# A canceled attempt closes its socket with its connect in flight.
+plant socket-closed-before-completion src/dial/connector.c testDial_loop \
+  'DialLoop.LoserSocketClosesOnlyAfterItsCompletion' \
+  'assert: tests/unit/test_dial_loop.cpp: seen.pending == 0' \
+  '  (void)gcu_loop_cancel(c->loop, &c->op);
+}' \
+  '  (void)gcu_loop_cancel(c->loop, &c->op);
+  c->state->close_socket(c->state->hook_ctx, c->sock, &c->op);
+  c->sock = NULL;
+}'
+
+# The system resolver asks for IPv4 first.
+plant system-resolver-a-first src/dial/resolver_system.c testResolver \
+  'Resolver.SystemStartsAaaaBeforeA' \
+  'assert: tests/unit/test_resolver.cpp: asked.families == (std::vector<ghotiio_cutil_0_GCU_Socket_Family>{ghotiio_cutil_0_GCU_SOCKET_IPV6, ghotiio_cutil_0_GCU_SOCKET_IPV4})' \
+  '  GCU_Socket_Family families[2] = {GCU_SOCKET_IPV6, GCU_SOCKET_IPV4};' \
+  '  GCU_Socket_Family families[2] = {GCU_SOCKET_IPV4, GCU_SOCKET_IPV6};'
+
+# Destroying a dialed connection only closes it.
+plant dialed-connection-never-freed src/conn/conn.c testDial_loop \
+  'DialLoop.AServerWaitsForADialerThatHoldsItsBudget' \
+  'assert: tests/unit/test_dial_loop.cpp: Value of: loop.until( [&] { return ghotiio_net_0_gnio_server_destroy(other, nullptr) == GNIO_OK; })' \
+  '  if (c->driven && !c->driver.caller_owns) {' \
+  '  if (c->driven) {'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1

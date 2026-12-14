@@ -1453,9 +1453,21 @@ next turn, so neither can recurse into it. A connector may also say which
 source address the system would use for each destination; without that the
 addresses are ordered by their destinations alone. With a `GNIO_VirtualClock`,
 a scripted resolver and a scripted connector, `gnio_script_dial_run` drives a
-dialer with no network and no real time. So far the scripted pair are the only
-ones: a dialer configured without both is `GNIO_ERR_UNSUPPORTED`, as is a dial
-with TLS.
+dialer with no network and no real time. A dial with TLS is not built yet and
+is `GNIO_ERR_UNSUPPORTED`.
+
+**The system's resolver and sockets.** Given no resolver, the dialer makes
+`gnio_resolver_system`, cutil's `getaddrinfo` on threads of the resolver's own:
+IPv6 is asked first and then IPv4 (RFC 8305, section 3), and a family with no
+address is an empty answer. Canceling never waits for the system's call, which
+runs on and is dropped. Given no connector, an attempt is a socket and one
+`gcu_loop_connect` on the dial's loop, so such a dial needs a loop. A canceled
+attempt's socket is closed only once its connect has completed, since the loop
+holds the operation until then. A connected socket is the transport the
+listeners' connections use, but the connection over it is the caller's:
+`gnio_conn_destroy` frees it, and its socket is released on a later turn of the
+loop. A dialer may allocate from a server's budget; that server then cannot be
+destroyed until the dialer is and every dialed connection has been destroyed.
 
 **Names.** A name is 1 to 253 bytes after one trailing dot is dropped, every
 byte visible ASCII: an internationalized name is dialed as its A-labels
@@ -1999,6 +2011,9 @@ rules out:
 | `rule-prefix-ignored` | rule 9 is skipped | `DialSort.TheLongestMatchingPrefixComesFirst` |
 | `rule-prefix-unbounded` | rule 9 compares past the source's subnet | `DialSort.TheLongestMatchingPrefixComesFirst` |
 | `not-found-family-fails-dial` | one family with no address ends the lookup | `Resolver.NotFoundForOneFamilyIsAnEmptyAnswer` |
+| `socket-closed-before-completion` | a canceled attempt closes its socket with its connect in flight | `DialLoop.LoserSocketClosesOnlyAfterItsCompletion` |
+| `system-resolver-a-first` | the system resolver asks for IPv4 first | `Resolver.SystemStartsAaaaBeforeA` |
+| `dialed-connection-never-freed` | destroying a dialed connection only closes it | `DialLoop.AServerWaitsForADialerThatHoldsItsBudget` |
 
 ## Sources
 

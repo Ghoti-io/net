@@ -55,6 +55,9 @@ typedef struct GNIO_ConnDriver {
   /** The handshake deadline gnio_conn_start_tls() uses when it is given
    *  none; 0 for the default. */
   uint64_t handshake_ms;
+  /** The connection is its caller's, not the driver's: destroying it frees
+   *  it. A dialed connection's socket transport. */
+  bool caller_owns;
 } GNIO_ConnDriver;
 
 /** Who is told about a connection, and what its end report says of it: a
@@ -99,6 +102,9 @@ GNIO_INTERNAL_API void gnio_conn_unhold(GNIO_Conn * conn);
  */
 GNIO_INTERNAL_API void gnio_conn_set_driver(GNIO_Conn * conn,
     const GNIO_ConnDriver * driver);
+
+/** Drop @p conn's driver: its transport is closed and the driver is gone. */
+GNIO_INTERNAL_API void gnio_conn_clear_driver(GNIO_Conn * conn);
 
 /** The driver, or NULL for a connection without one. */
 GNIO_INTERNAL_API const GNIO_ConnDriver * gnio_conn_driver(

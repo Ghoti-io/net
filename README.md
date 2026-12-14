@@ -171,8 +171,9 @@ drive.
   what moved; `gnio_server_stats` answers the counts beside it.
 - `dial.h` and `resolve.h`: `GNIO_Dialer`, connecting by name or address
   with Happy Eyeballs (RFC 8305) and RFC 6724's ordering, over a resolver and
-  a connector; so far only the scripted ones of `script.h` exist, and TLS is
-  not yet dialed.
+  a connector: by default the system's resolver (`gnio_resolver_system`) and
+  sockets on the event loop, or the scripted ones of `script.h`. TLS is not
+  yet dialed. `examples/dial.c` shows it.
 - `inherit.h`: `gnio_inherited_from_environment`, the listening sockets a
   service manager passed (`LISTEN_FDS`, `LISTEN_FDNAMES`), taken only when
   `LISTEN_PID` (and, on Linux, `LISTEN_PIDFDID`) names this process.

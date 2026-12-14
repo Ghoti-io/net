@@ -41,6 +41,8 @@
 #include <ghoti.io/net/dial.h>
 #include <ghoti.io/net/script.h>
 
+#include "../server/dialed.h"
+#include "connector_internal.h"
 #include "../conn/conn_internal.h"
 #include "../observe/counter_internal.h"
 #include "sort_internal.h"
@@ -165,9 +167,9 @@ struct GNIO_Dialer {
   const GNIO_Allocator * alloc;
   const GNIO_Clock * clock;
   GNIO_Resolver resolver;
-  bool has_resolver;
   bool own_resolver;
   GNIO_Connector connector;
+  bool system_connector; // `connector` is this dialer's own
   GCU_MUTEX_T lock;
   GNIO_Dial * dials; // (lock)
   size_t dial_count; // (lock)
@@ -372,8 +374,7 @@ GNIO_Result gnio_dialer_create(const GNIO_DialerConfig * config,
   if (!config || !settings_ok(&config->limits, &config->timeouts)) {
     return GNIO_ERR_INVALID;
   }
-  if (!config->resolver || !config->connector) {
-    // The system's resolver and sockets are not built yet.
+  if (!GCU_LOOP_SUPPORTED && (!config->resolver || !config->connector)) {
     return GNIO_ERR_UNSUPPORTED;
   }
   if (gcu_once(&mark_once, mark_make) != 0 || !mark_key_made) {
@@ -399,10 +400,33 @@ GNIO_Result gnio_dialer_create(const GNIO_DialerConfig * config,
   d->timeouts = config->timeouts;
   d->end_hook = config->end_hook;
   d->clock = config->clock ? config->clock : gnio_clock_system();
-  d->resolver = *config->resolver;
-  d->has_resolver = true;
-  d->own_resolver = config->own_resolver;
-  d->connector = *config->connector;
+  GNIO_Result made = GNIO_OK;
+  if (config->resolver) {
+    d->resolver = *config->resolver;
+    d->own_resolver = config->own_resolver;
+  } else {
+    // The default allocator: a lookup canceled may outlive the dialer.
+    made = gnio_resolver_system(NULL, NULL, &d->resolver);
+    d->own_resolver = made == GNIO_OK;
+  }
+  if (made == GNIO_OK) {
+    if (config->connector) {
+      d->connector = *config->connector;
+    } else if (gnio_connector_system_create(alloc, &d->connector)) {
+      d->system_connector = true;
+    } else {
+      made = GNIO_ERR_OOM;
+      if (!config->resolver) {
+        d->resolver.destroy(d->resolver.ctx);
+      }
+    }
+  }
+  if (made != GNIO_OK) {
+    GCU_MUTEX_DESTROY(d->lock);
+    dfree(alloc, shared);
+    dfree(alloc, d);
+    return made;
+  }
   *out_dialer = d;
   return GNIO_OK;
 }
@@ -428,11 +452,18 @@ GNIO_Result gnio_dialer_destroy(GNIO_Dialer * d, size_t * out_outstanding) {
     d->resolver.destroy(d->resolver.ctx);
     mark_leave(&m);
   }
+  if (d->system_connector) {
+    gnio_connector_system_destroy(&d->connector);
+  }
   GCU_MUTEX_DESTROY(d->lock);
   const GNIO_Allocator * alloc = d->alloc;
   shared_release(d->shared);
   dfree(alloc, d);
   return GNIO_OK;
+}
+
+GNIO_SystemConnector * gnio_dialer_system_connector(GNIO_Dialer * d) {
+  return d && d->system_connector ? d->connector.ctx : NULL;
 }
 
 size_t gnio_dialer_outstanding(GNIO_Dialer * d) {
@@ -748,7 +779,14 @@ static void succeed(GNIO_Dial * d, GNIO_Attempt * a) {
   o.owner = dialer->shared;
   (void)gcu_atomic_fetch_add_u32(&dialer->shared->refs, 1);
   gnio_conn_set_observer(conn, &o);
+  r = gnio_link_attach(&a->transport, conn, &dialer->limits,
+      dialer->timeouts.handshake_ms, dialer->clock);
   a->transport.close = NULL; // the connection's now
+  if (r != GNIO_OK) {
+    gnio_conn_destroy(conn);
+    finish(d, r, GNIO_DIAL_NONE, NULL, NULL);
+    return;
+  }
   // Held until on_dialed returns: on_open may destroy it.
   gnio_conn_hold(conn);
   (void)gnio_conn_start(conn);
@@ -1137,6 +1175,9 @@ GNIO_Result gnio_dial_name(GNIO_Dialer * dialer, GCU_Loop * loop,
     *out_dial = NULL;
   }
   GNIO_Result r = dialer ? check_options(options) : GNIO_ERR_INVALID;
+  if (r == GNIO_OK && dialer->system_connector && !loop) {
+    r = GNIO_ERR_INVALID; // a socket is connected on a loop
+  }
   if (r != GNIO_OK) {
     return r;
   }
@@ -1209,6 +1250,9 @@ GNIO_Result gnio_dial_address(GNIO_Dialer * dialer, GCU_Loop * loop,
     *out_dial = NULL;
   }
   GNIO_Result r = dialer ? check_options(options) : GNIO_ERR_INVALID;
+  if (r == GNIO_OK && dialer->system_connector && !loop) {
+    r = GNIO_ERR_INVALID; // a socket is connected on a loop
+  }
   if (r != GNIO_OK) {
     return r;
   }

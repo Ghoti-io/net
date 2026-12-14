@@ -269,14 +269,19 @@ static GNIO_IoStatus write_bytes(GNIO_Conn * c, const uint8_t * data,
 
 /* Bytes the transport took and has not passed on yet. */
 static size_t unsent(const GNIO_Conn * c) {
-  return c->transport.unsent ? c->transport.unsent(c->transport.ctx) : 0;
+  // An ended connection has closed its transport and asks it nothing more.
+  return !c->ended && c->transport.unsent
+      ? c->transport.unsent(c->transport.ctx)
+      : 0;
 }
 
 /* Bytes (and the FIN) the transport passed on that the peer has not yet
  * acknowledged; 0 when it has acknowledged all, or the transport cannot
  * tell. */
 static size_t unacked(const GNIO_Conn * c) {
-  return c->transport.unacked ? c->transport.unacked(c->transport.ctx) : 0;
+  return !c->ended && c->transport.unacked
+      ? c->transport.unacked(c->transport.ctx)
+      : 0;
 }
 
 /* How often a staged close asks the transport whether the peer has
@@ -1359,7 +1364,7 @@ void gnio_conn_destroy(GNIO_Conn * c) {
   if (!c) {
     return;
   }
-  if (c->driven) {
+  if (c->driven && !c->driver.caller_owns) {
     // The driver frees it once its transport is released; for the protocol
     // this is a close.
     if (!c->ended) {
@@ -1686,6 +1691,11 @@ void gnio_conn_hold(GNIO_Conn * c) {
 
 void gnio_conn_unhold(GNIO_Conn * c) {
   (void)leave(c);
+}
+
+void gnio_conn_clear_driver(GNIO_Conn * c) {
+  c->driven = false;
+  memset(&c->driver, 0, sizeof c->driver);
 }
 
 const GNIO_ConnDriver * gnio_conn_driver(const GNIO_Conn * c) {

@@ -21,8 +21,11 @@
 /**
  * @file
  *
- * A link: one accepted socket on the loop it was handed to, as a
- * connection's transport. It reads the PROXY header first on a listener that
+ * A link: one socket on its loop, as a connection's transport. An accepted
+ * socket's link is the server's and owns its connection; a dialed socket's
+ * link (dialed.h) has no server, and its connection is the caller's.
+ *
+ * An accepted link reads the PROXY header first on a listener that
  * takes one, asks the listener's `on_accept` for the protocol, and then
  * moves bytes between the socket and the connection, keeps one timer for the
  * connection's next wakeup, and frees everything once the connection has
@@ -46,6 +49,7 @@
 
 #include "../conn/conn_internal.h"
 #include "../tls/tls_internal.h"
+#include "dialed.h"
 #include "server_internal.h"
 
 #include <stddef.h>
@@ -67,6 +71,10 @@ typedef enum {
 } Phase;
 
 struct GNIO_Link {
+  const GNIO_Allocator * alloc; // the server's, or the dialer's
+  GCU_Loop * gcu;               // the loop the socket is used with
+  const GNIO_Clock * clock;     // the connection's
+  bool dialed;                  // no server: the fields up to sock are unused
   GNIO_Server * server;
   GNIO_Loop * loop;
   GNIO_Listener * listener;
@@ -123,13 +131,12 @@ static uint64_t now_ms(void) {
 }
 
 static void * l_alloc(GNIO_Link * link, size_t n) {
-  const GNIO_Allocator * a = link->server->alloc;
-  return a->malloc_fn(a->ctx, n);
+  return link->alloc->malloc_fn(link->alloc->ctx, n);
 }
 
-static void l_free(GNIO_Server * s, void * p) {
+static void l_free(const GNIO_Allocator * a, void * p) {
   if (p) {
-    s->alloc->free_fn(s->alloc->ctx, p);
+    a->free_fn(a->ctx, p);
   }
 }
 
@@ -138,7 +145,7 @@ static void l_free_link(GNIO_Link * link) {
   if (link->tls) {
     gnio_tls_endpoint_unhold(link->tls);
   }
-  l_free(link->server, link);
+  l_free(link->alloc, link);
 }
 
 GNIO_Link * gnio_link_create(GNIO_Server * s, const GNIO_LinkStart * st) {
@@ -148,6 +155,9 @@ GNIO_Link * gnio_link_create(GNIO_Server * s, const GNIO_LinkStart * st) {
     return NULL;
   }
   memset(link, 0, sizeof *link);
+  link->alloc = a;
+  link->gcu = st->loop->gcu;
+  link->clock = gnio_clock_system();
   link->server = s;
   link->loop = st->loop;
   link->listener = st->listener;
@@ -188,7 +198,7 @@ void gnio_link_discard(GNIO_Link * link) {
 }
 
 GCU_Loop_Result gnio_link_post(GNIO_Link * link) {
-  return gcu_loop_post(link->loop->gcu, &link->post_op);
+  return gcu_loop_post(link->gcu, &link->post_op);
 }
 
 GNIO_Link * gnio_link_next(const GNIO_Link * link) {
@@ -206,7 +216,7 @@ static bool busy(const GNIO_Link * link) {
  * or a free that cannot happen where it was asked for. */
 static bool post_deferred(GNIO_Link * link) {
   gcu_loop_op_init(&link->post_op, deferred_done, link);
-  return gcu_loop_post(link->loop->gcu, &link->post_op) == GCU_LOOP_OK;
+  return gcu_loop_post(link->gcu, &link->post_op) == GCU_LOOP_OK;
 }
 
 static void link_enter(GNIO_Link * link) {
@@ -244,16 +254,18 @@ static void sync_timer(GNIO_Link * link) {
   }
   if (gcu_loop_op_is_pending(&link->timer_op)) {
     if (want < link->timer_at || want == GNIO_NEVER) {
-      (void)gcu_loop_timer_cancel(link->loop->gcu, &link->timer_op);
+      (void)gcu_loop_timer_cancel(link->gcu, &link->timer_op);
     }
     return;
   }
   if (want == GNIO_NEVER) {
     return;
   }
-  uint64_t now = now_ms();
+  uint64_t now = link->phase == PHASE_RUNNING
+      ? gnio_clock_monotonic_ms(link->clock)
+      : now_ms();
   uint64_t delay = want > now ? want - now : 0;
-  if (gcu_loop_timer_start(link->loop->gcu, &link->timer_op, delay)
+  if (gcu_loop_timer_start(link->gcu, &link->timer_op, delay)
       == GCU_LOOP_OK) {
     link->timer_at = want;
     return;
@@ -290,7 +302,7 @@ static GNIO_IoStatus io_status(const GCU_Loop_Op * op) {
 }
 
 static bool start_read(GNIO_Link * link) {
-  return gcu_loop_read(link->loop->gcu, &link->read_op, link->sock,
+  return gcu_loop_read(link->gcu, &link->read_op, link->sock,
              link->rx + link->rx_len, link->rx_cap - link->rx_len)
       == GCU_LOOP_OK;
 }
@@ -337,7 +349,7 @@ static GNIO_IoStatus t_write(void * ctx, const uint8_t * data, size_t len,
   size_t n = len < link->tx_cap ? len : link->tx_cap;
   memcpy(link->tx, data, n);
   if (link->phase != PHASE_RUNNING
-      || gcu_loop_write(link->loop->gcu, &link->write_op, link->sock, link->tx,
+      || gcu_loop_write(link->gcu, &link->write_op, link->sock, link->tx,
              n) != GCU_LOOP_OK) {
     link->tx_status = GNIO_IO_ERROR;
     return GNIO_IO_ERROR;
@@ -388,11 +400,18 @@ static void link_close(GNIO_Link * link, bool abortive) {
     return;
   }
   link->phase = PHASE_CLOSING;
+  bool attached = link->conn != NULL;
+  if (link->dialed && attached) {
+    // The connection is the caller's, and may be destroyed at any time from
+    // now on; it calls its transport no more.
+    gnio_conn_clear_driver(link->conn);
+    link->conn = NULL;
+  }
   if (abortive) {
     // A reset: the peer must not take a stream cut short for a whole one.
     (void)gcu_socket_set_option(link->sock, GCU_SOCKET_OPT_LINGER, 0);
   }
-  GCU_Loop * gcu = link->loop->gcu;
+  GCU_Loop * gcu = link->gcu;
   if (gcu_loop_op_is_pending(&link->read_op)) {
     (void)gcu_loop_cancel(gcu, &link->read_op);
   }
@@ -404,6 +423,10 @@ static void link_close(GNIO_Link * link, bool abortive) {
   }
   if (link->depth > 0 || busy(link)) {
     return; // the outermost callback, or a completion, frees it
+  }
+  if (link->dialed && !attached) {
+    link_free(link); // never given to a connection: nothing calls into it
+    return;
   }
   // Nothing of the link will complete to free it, and this is inside a call
   // into its connection: free it from a timer, or a posted record, of its
@@ -431,6 +454,14 @@ static void unlist(GNIO_Link * link) {
 }
 
 static void link_free(GNIO_Link * link) {
+  if (link->dialed) {
+    link->phase = PHASE_FREEING;
+    (void)gcu_socket_close(link->sock);
+    l_free(link->alloc, link->rx);
+    l_free(link->alloc, link->tx);
+    l_free_link(link);
+    return;
+  }
   GNIO_Server * s = link->server;
   GNIO_Loop * loop = link->loop;
   link->phase = PHASE_FREEING;
@@ -443,10 +474,78 @@ static void link_free(GNIO_Link * link) {
   (void)gcu_socket_close(link->sock);
   unlist(link);
   gnio_server_link_gone(s, loop, link->table, &link->key, true);
-  l_free(s, link->rx);
-  l_free(s, link->tx);
+  l_free(link->alloc, link->rx);
+  l_free(link->alloc, link->tx);
   l_free_link(link);
   gnio_loop_check_drained(loop);
+}
+
+/* The transport's functions over @p link. */
+static void link_transport(GNIO_Link * link, GNIO_Transport * t) {
+  memset(t, 0, sizeof *t);
+  t->ctx = link;
+  t->read = t_read;
+  t->write = t_write;
+  t->shutdown_write = t_shutdown_write;
+  t->close = t_close;
+  t->unsent = t_unsent;
+#ifdef __linux__
+  t->unacked = t_unacked;
+#endif
+}
+
+/* ---- A dialed socket ------------------------------------------------------ */
+
+bool gnio_link_dialed(const GNIO_Allocator * allocator, GCU_Loop * loop,
+    GCU_Socket * socket, GNIO_Transport * out_transport) {
+  GNIO_Link * link = allocator->malloc_fn(allocator->ctx, sizeof *link);
+  if (!link) {
+    return false;
+  }
+  memset(link, 0, sizeof *link);
+  link->alloc = allocator;
+  link->gcu = loop;
+  link->dialed = true;
+  link->sock = socket;
+  link->phase = PHASE_RUNNING;
+  link->proxy_until = GNIO_NEVER;
+  link->timer_at = GNIO_NEVER;
+  gcu_loop_op_init(&link->post_op, deferred_done, link);
+  gcu_loop_op_init(&link->read_op, read_done, link);
+  gcu_loop_op_init(&link->write_op, write_done, link);
+  gcu_loop_op_init(&link->timer_op, timer_done, link);
+  link_transport(link, out_transport);
+  return true;
+}
+
+GNIO_Result gnio_link_attach(const GNIO_Transport * transport,
+    GNIO_Conn * conn, const GNIO_Limits * limits, uint64_t handshake_ms,
+    const GNIO_Clock * clock) {
+  if (transport->close != t_close) {
+    return GNIO_OK;
+  }
+  GNIO_Link * link = transport->ctx;
+  link->hold_bytes = (size_t)limits->hold_bytes;
+  link->max_output_bytes = (size_t)limits->max_output_bytes;
+  link->rx_cap = link->hold_bytes;
+  link->tx_cap = link->max_output_bytes < link->hold_bytes
+      ? link->max_output_bytes
+      : link->hold_bytes;
+  link->rx = l_alloc(link, link->rx_cap);
+  link->tx = l_alloc(link, link->tx_cap);
+  if (!link->rx || !link->tx) {
+    return GNIO_ERR_OOM;
+  }
+  link->clock = clock;
+  link->conn = conn;
+  GNIO_ConnDriver d;
+  memset(&d, 0, sizeof d);
+  d.wakeup_changed = wakeup_changed;
+  d.ctx = link;
+  d.handshake_ms = handshake_ms;
+  d.caller_owns = true;
+  gnio_conn_set_driver(conn, &d);
+  return GNIO_OK;
 }
 
 /* ---- The protocol --------------------------------------------------------- */
@@ -467,16 +566,7 @@ static void begin_protocol(GNIO_Link * link) {
       : link->hold_bytes;
   link->tx = l_alloc(link, link->tx_cap);
   GNIO_Transport t;
-  memset(&t, 0, sizeof t);
-  t.ctx = link;
-  t.read = t_read;
-  t.write = t_write;
-  t.shutdown_write = t_shutdown_write;
-  t.close = t_close;
-  t.unsent = t_unsent;
-#ifdef __linux__
-  t.unacked = t_unacked;
-#endif
+  link_transport(link, &t);
   GNIO_Limits limits;
   gnio_limits_default(&limits);
   limits.hold_bytes = link->hold_bytes;
@@ -497,6 +587,7 @@ static void begin_protocol(GNIO_Link * link) {
   }
   link->phase = PHASE_RUNNING;
   GNIO_ConnDriver d;
+  memset(&d, 0, sizeof d);
   d.wakeup_changed = wakeup_changed;
   d.ctx = link;
   d.info = &link->info;
@@ -576,7 +667,7 @@ static void proxy_bytes(GNIO_Link * link) {
         return;
       }
       memcpy(grown, link->rx, link->rx_len);
-      l_free(link->server, link->rx);
+      l_free(link->alloc, link->rx);
       link->rx = grown;
       link->rx_cap = need;
     }

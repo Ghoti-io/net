@@ -492,8 +492,9 @@ GNIO_API GNIO_Result gnio_server_stop(GNIO_Server * server, uint64_t drain_ms);
  *        not yet closed, attached loops, detached loops whose cutil loop
  *        has not yet let go of the server's timer, threads not joined, and
  *        one more while memory from gnio_server_budget() is held outside
- *        the server (a TLS endpoint allocated from it, say, which must be
- *        destroyed first). May be NULL.
+ *        the server (a TLS endpoint allocated from it, or a dialer made with
+ *        it, say, which must be destroyed first, with every connection that
+ *        dialer made). May be NULL.
  * @return ::GNIO_OK, freed; ::GNIO_ERR_REFUSED while it holds anything
  *         (stop it, let its loops drain, detach them, join its threads, and
  *         free what was allocated from its budget); ::GNIO_ERR_INTERNAL
