@@ -1409,11 +1409,13 @@ The other direction is `examples/dial` against `openssl s_server` (`-rev`,
 so a line comes back reversed) and `gnutls-serv --echo` from the same images,
 with TLS from the first byte over the loopback interface, under a root and a
 leaf for `localhost`, 127.0.0.1 and ::1 that the driver makes at each run
-with the pinned `openssl`. Each peer is dialed four times, each time a server
-of its own: `localhost`, `localhost.`, 127.0.0.1 and [::1]. Each requires the
-line echoed, TLS 1.3 and the protocol `toy` as the client reports them, and
-the `server_name` the server received: `localhost` for both names, without
-the dot, and none for the literals. A client's upgrade mid-stream has no
+with the pinned `openssl`. Each peer is dialed five times, each time a server
+of its own: `localhost`, `localhost.`, 127.0.0.1, [::1] and 127.0.0.2. The
+first four require the line echoed, TLS 1.3 and the protocol `toy` as the
+client reports them, and the `server_name` the server received: `localhost`
+for both names, without the dot, and none for the literals. The certificate
+does not name 127.0.0.2, so the last requires the handshake to fail and
+nothing of the server's to be printed. A client's upgrade mid-stream has no
 case, since neither server speaks a protocol with STARTTLS as a server; it is
 tested on the scripted transport.
 
@@ -1467,7 +1469,8 @@ image's compiler, and is recorded with the commit it ran on.
 | `interop-client-output-dropped` | client containers run with the `none` log driver, which loses the end of a client's output now and then | the flood's log driver |
 | `interop-timeout-leaves-container` | a client that times out leaves its container running | the flood's removal, and the end-of-run sweep |
 | `interop-dial-sni-with-dot` | the dialed name's trailing dot is left on the name TLS is given, which takes none, so the dial is refused | the `localhost.` check, both peers |
-| `interop-dial-alpn-dropped` | a client offers no protocol | every dialing check |
+| `interop-dial-alpn-dropped` | a client offers no protocol | every dialing check that is served |
+| `interop-dial-sni-for-an-address` | a dial to an address verifies the name `localhost` in its place | the server name of the literals, and the refusal of 127.0.0.2 |
 
 ## Dialing
 

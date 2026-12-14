@@ -84,12 +84,14 @@ The dialing cases run examples/dial on this side against `openssl s_server`
 (`-rev`, so a line comes back reversed) and `gnutls-serv --echo` from the same
 images, over the loopback interface, with TLS from the first byte, under a
 root and a leaf for `localhost`, 127.0.0.1 and ::1 that the driver makes at
-each run with the pinned openssl. Each peer is dialed four times, each time a
+each run with the pinned openssl. Each peer is dialed five times, each time a
 server of its own: `localhost` (name), `localhost.` (dot), 127.0.0.1 (ipv4)
 and [::1] (ipv6). Each check requires the line echoed, TLS 1.3 and the
 protocol `toy` as dial reports them, and the server name the server received:
 `localhost` for the two names, without the dot (RFC 6066 section 3), and none
-for the two literals (the same section). A client's upgrade mid-stream has no
+for the two literals (the same section). The fifth dials
+127.0.0.2, which the leaf does not name: dial must fail the handshake and
+print nothing from the server. A client's upgrade mid-stream has no
 case: neither server speaks a protocol with STARTTLS as a server.
 
 The engine may be podman or docker ($GHOTI_CONTAINER_ENGINE). Docker has no
@@ -140,8 +142,11 @@ REFUSED = {"unknown-name": 112, "nist-chacha": 40, "alpn-mismatch": 120}
 BIG_LINES = 4000
 BIG_LINE = "250-" + "x" * 70
 END_WAIT = 10
-DIAL_CHECKS = ["name", "dot", "ipv4", "ipv6"]
-DIAL_HOSTS = {"name": "localhost", "dot": "localhost.", "ipv4": "127.0.0.1", "ipv6": "[::1]"}
+# The last dials an address the certificate does not name, and must be refused.
+DIAL_SERVED = ["name", "dot", "ipv4", "ipv6"]
+DIAL_CHECKS = DIAL_SERVED + ["wrong-name"]
+DIAL_HOSTS = {"name": "localhost", "dot": "localhost.", "ipv4": "127.0.0.1", "ipv6": "[::1]",
+              "wrong-name": "127.0.0.2"}
 DIAL_CASES = [("openssl", "dial"), ("gnutls", "dial")]
 SERVER_WAIT = 20
 
@@ -212,7 +217,7 @@ PLANTS = {
         [("  cfg->alpn = s->alpn;\n  cfg->alpn_count = s->alpn_count;",
           "  cfg->alpn = NULL;\n  cfg->alpn_count = 0;")],
         {**every(ALL_CASES, ["alpn"], r"the protocol chosen was none"),
-         **every(DIAL_CASES, DIAL_CHECKS, r"the protocol chosen was none"),
+         **every(DIAL_CASES, DIAL_SERVED, r"the protocol chosen was none"),
          **every(ALL_CASES, ["alpn-mismatch"], r"^served, where")}),
     # Strict SNI off by default: an unknown name is served.
     "interop-sni-not-strict": (
@@ -276,14 +281,26 @@ PLANTS = {
           "(i == 0 || name[i - 1] == '.')"),
          ("  if (!host || !len || len > 253 || host[len - 1] == '.') {",
           "  if (!host || !len || len > 253) {", "src/conn/conn.c")],
-        every(DIAL_CASES, ["dot"], r"server name|not echoed")),
+        every(DIAL_CASES, ["dot"], r"not echoed.*TLS failed")),
+    # A dial to an address verifies the name localhost in its place: the
+    # server is sent a name, and a certificate without the address passes.
+    "interop-dial-sni-for-an-address": (
+        "src/dial/dial.c",
+        [("          || !tls_name(options->tls_host ? options->tls_host : n.host,\n"
+          "              options->tls_host ? options->tls_host_len : n.host_len,",
+          "          || !tls_name(options->tls_host ? options->tls_host\n"
+          "              : n.literal ? \"localhost\" : n.host,\n"
+          "              options->tls_host ? options->tls_host_len\n"
+          "              : n.literal ? 9 : n.host_len,")],
+        {**every(DIAL_CASES, ["ipv4", "ipv6"], r"the server name 'localhost', not None"),
+         **every(DIAL_CASES, ["wrong-name"], r"^served, where")}),
     # A client's protocols never reach the TLS context: none is offered.
     "interop-dial-alpn-dropped": (
         "src/tls/endpoint.c",
         [("  cfg->alpn = s->alpn;\n  cfg->alpn_count = s->alpn_count;",
           "  cfg->alpn = role == GTLS_ROLE_CLIENT ? NULL : s->alpn;\n"
           "  cfg->alpn_count = role == GTLS_ROLE_CLIENT ? 0 : s->alpn_count;")],
-        every(DIAL_CASES, DIAL_CHECKS, r"the protocol chosen was none")),
+        every(DIAL_CASES, DIAL_SERVED, r"the protocol chosen was none")),
     # The endpoint's ticket keys never reach the context: nothing resumes.
     "interop-no-ticket-keys": (
         "src/tls/endpoint.c",
@@ -925,6 +942,13 @@ def run_dial_check(dial, pki, peer, image, check):
         except subprocess.TimeoutExpired:
             out, err, status = "", "", "timeout"
         want = TOKEN[::-1] if peer == "openssl" else TOKEN
+        if check == "wrong-name":
+            if status == 0 or want in out:
+                return "served, where it must be refused: %s" % err.strip()[-300:]
+            if "TLS failed" not in err:
+                return "refused for another reason (status %s): %s" % (status,
+                                                                       err.strip()[-300:])
+            return None
         if want not in out or status != 0:
             return "the line was not echoed (status %s): %s" % (status, err.strip()[-300:])
         said = re.search(r"^dial: tls ([0-9a-f]+) alpn (\S*)$", err, re.M)
