@@ -247,13 +247,20 @@ PLANTS = {
          ("    if (r == GTLS_ERR_CLOSED) {\n      // The peer's close_notify, after everything it sent before.",
           "    if (false && r == GTLS_ERR_CLOSED) {\n      // The peer's close_notify, after everything it sent before.")],
         # s_client sends its close_notify only after the server's, so its
-        # cases show the end misread. gnutls-cli sends its own as soon as its
-        # input ends, often before the replies are back: the server then
-        # fails the connection at it and the replies are lost.
+        # cases show the end misread, as do the first connections of
+        # gnutls-cli --resume, which closes without waiting. Otherwise
+        # gnutls-cli sends its own as soon as its input ends, often before
+        # the replies are back: the server then fails the connection at it
+        # and the replies are lost. When the replies and the server's
+        # close_notify arrive first it sends none, and the case passes.
         {**every([c for c in ALL_CASES if c[0] == "openssl"], SERVED,
                  r"where the client sent close_notify"),
-         **every([c for c in ALL_CASES if c[0] == "gnutls"], SERVED,
-                 r"where the client sent close_notify|not echoed|lines arrived")}),
+         **every([c for c in ALL_CASES if c[0] == "gnutls"], ["resume", "resume-tls12"],
+                 r"where the client sent close_notify|not echoed")},
+        # What may fail, as the client's timing falls.
+        every([c for c in ALL_CASES if c[0] == "gnutls"],
+              [k for k in SERVED if not k.startswith("resume")],
+              r"where the client sent close_notify|not echoed|lines arrived")),
     # The endpoint drops TLS 1.2 from whatever the configuration enables.
     "interop-tls12-dropped": (
         "src/tls/endpoint.c",
@@ -1042,7 +1049,7 @@ def report(results):
 
 def plant_texts(root, name):
     """The planted files' new texts, {path: text}; or why a pair is stale."""
-    rel, edits, _ = PLANTS[name]
+    rel, edits = PLANTS[name][:2]
     texts = {}
     for edit in edits:
         old, new = edit[0], edit[1]
@@ -1142,6 +1149,7 @@ def plant_run(name, toyline, dial, images):
                   % (name, "; ".join(saved["pin_problems"])))
             return 1
         must = PLANTS[name][2]
+        may = PLANTS[name][3] if len(PLANTS[name]) > 3 else {}
         bad = []
         for key in sorted(results):
             why = results[key]
@@ -1151,15 +1159,19 @@ def plant_run(name, toyline, dial, images):
                 elif not re.search(must[key], why):
                     bad.append("%s failed for another reason (wanted /%s/): %s"
                                % ("/".join(key), must[key], why))
-            elif why is not None:
+            elif why is not None and key not in may:
                 bad.append("%s, outside the plant's checks, failed: %s" % ("/".join(key), why))
-        missing = [k for k in must if k not in results]
+            elif why is not None and not re.search(may[key], why):
+                bad.append("%s failed for another reason (wanted /%s/): %s"
+                           % ("/".join(key), may[key], why))
+        missing = [k for k in [*must, *may] if k not in results]
         bad += ["%s was not run" % "/".join(k) for k in missing]
         if bad:
             print("interop plant %s: NOT shown:\n  %s" % (name, "\n  ".join(bad)))
             return 1
+        failed = sum(1 for why in results.values() if why is not None)
         print("interop plant %s: caught by %d checks, each for its reason; the other %d passed"
-              % (name, len(must), len(results) - len(must)))
+              % (name, failed, len(results) - failed))
         return 0
     finally:
         shutil.rmtree(scratch, ignore_errors=True)

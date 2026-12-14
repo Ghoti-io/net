@@ -1460,7 +1460,7 @@ image's compiler, and is recorded with the commit it ran on.
 | `interop-sni-not-strict` | strict SNI resolves to off | the unknown-name check, every case |
 | `interop-nist-chacha` | the preset lists ChaCha20-Poly1305 | the NIST check, every case |
 | `interop-no-close-notify` | a shutdown sends its FIN without the close_notify | every served check, every case |
-| `interop-client-close-unseen` | the peer's close_notify is not seen, on either path it arrives by, so its clean end is taken for a failure or a truncation | every served check, every case |
+| `interop-client-close-unseen` | the peer's close_notify is not seen, on either path it arrives by, so its clean end is taken for a failure or a truncation | every served check of `s_client`, and both resumption checks of `gnutls-cli`; its other served checks only when it sends a close_notify, which depends on its timing |
 | `interop-tls12-dropped` | the endpoint drops TLS 1.2 from the configuration | both TLS 1.2 checks, every case |
 | `interop-tls-drain-lost` | `on_drain` never comes over TLS | the BIG check, every case |
 | `interop-no-ticket-keys` | the endpoint's ticket keys never reach the context | both resumption checks, every case |
