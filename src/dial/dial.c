@@ -145,8 +145,7 @@ struct GNIO_Dial {
   uint64_t last_start;
   int last_error;
   GNIO_DialFailure last_failure;
-  GNIO_Result last_result; // of the last attempt that failed
-  bool lost;    // addresses there was no memory to keep
+  bool lost;    // addresses there was no memory to keep, or to try
   bool stalled; // no memory to start an attempt
 
   bool canceled;
@@ -790,6 +789,13 @@ static uint64_t attempt_due(const GNIO_Dial * d) {
 
 /* ---- The outcome ----------------------------------------------------------- */
 
+/* Whether some of what there was to try never was, for want of memory: what
+ * the rest failed with then says nothing of it. */
+static bool starved(const GNIO_Dial * d) {
+  return d->stalled || d->lost || d->status[V6] == GNIO_RESOLVE_OOM
+      || d->status[V4] == GNIO_RESOLVE_OOM;
+}
+
 static void finish(GNIO_Dial * d, GNIO_Result result,
     GNIO_DialFailure failure, GNIO_Conn * conn,
     const GCU_Socket_Address * peer) {
@@ -797,6 +803,10 @@ static void finish(GNIO_Dial * d, GNIO_Result result,
   d->done = true;
   cancel_lookup(d);
   cancel_attempts(d);
+  if (result == GNIO_ERR_IO && starved(d)) {
+    result = GNIO_ERR_OOM;
+    failure = GNIO_DIAL_NONE;
+  }
   GNIO_DialReport report;
   memset(&report, 0, sizeof report);
   report.failure = failure;
@@ -875,21 +885,12 @@ static void succeed(GNIO_Dial * d, GNIO_Attempt * a) {
 
 /* Nothing is left to try. */
 static void fail_exhausted(GNIO_Dial * d) {
-  if (d->stalled || d->last_result == GNIO_ERR_OOM
-      || (!d->attempt_number && d->lost)) {
-    finish(d, GNIO_ERR_OOM, GNIO_DIAL_NONE, NULL, NULL);
-    return;
-  }
   GNIO_DialFailure f = d->last_failure;
   if (!d->attempt_number) {
     // No address at all: what the two answers said.
     GNIO_ResolveStatus a = d->status[V6];
     GNIO_ResolveStatus b = d->status[V4];
     d->last_error = d->resolve_error;
-    if (a == GNIO_RESOLVE_OOM || b == GNIO_RESOLVE_OOM) {
-      finish(d, GNIO_ERR_OOM, GNIO_DIAL_NONE, NULL, NULL);
-      return;
-    }
     f = a == GNIO_RESOLVE_TRY_AGAIN || b == GNIO_RESOLVE_TRY_AGAIN
         ? GNIO_DIAL_TRY_AGAIN
         : a == GNIO_RESOLVE_FAILED || b == GNIO_RESOLVE_FAILED
@@ -918,7 +919,9 @@ static void take_completions(GNIO_Dial * d, uint64_t now) {
       d->last_failure = a->result == GNIO_ERR_LIMIT
           ? GNIO_DIAL_LOCAL
           : connect_failure(a->os_error);
-      d->last_result = a->result;
+      if (a->result == GNIO_ERR_OOM) {
+        d->lost = true;
+      }
       // RFC 8305, section 5: the next attempt starts sooner when this one,
       // the latest, fails.
       if (a->number == d->attempt_number) {

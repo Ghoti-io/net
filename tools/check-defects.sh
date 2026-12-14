@@ -1487,8 +1487,26 @@ plant report-timer-dropped src/conn/conn.c testEnd_hook \
 plant attempt-oom-read-as-network src/dial/dial.c testDial_engine \
   'DialEngine.AnAttemptOutOfMemoryIsNotANetworkFailure' \
   'assert: tests/unit/test_dial_engine.cpp: out->result == GNIO_ERR_OOM' \
-  'd->last_result = a->result;' \
-  'd->last_result = GNIO_ERR_IO;'
+  '      if (a->result == GNIO_ERR_OOM) {
+        d->lost = true;
+      }
+' \
+  ''
+
+# A dial that could not try everything says the network refused it.
+plant dial-resolver-oom-read-as-refusal src/dial/dial.c testDial_engine \
+  'DialEngine.ARefusalBesideAResolverOutOfMemoryIsNoMemory' \
+  'assert: tests/unit/test_dial_engine.cpp: out->result == GNIO_ERR_OOM' \
+  'return d->stalled || d->lost || d->status[V6] == GNIO_RESOLVE_OOM
+      || d->status[V4] == GNIO_RESOLVE_OOM;' \
+  'return d->stalled || d->lost;'
+
+plant dial-dropped-addresses-read-as-refusal src/dial/dial.c testDial_engine \
+  'DialEngine.ARefusalAfterAddressesWereDroppedIsNoMemory' \
+  'assert: tests/unit/test_dial_engine.cpp: out->result == GNIO_ERR_OOM' \
+  '      d->lost = true;
+      return;' \
+  '      return;'
 
 # The connection is not held over on_open and on_dialed.
 plant on-open-destroy-unheld src/dial/dial.c testDial_loop \

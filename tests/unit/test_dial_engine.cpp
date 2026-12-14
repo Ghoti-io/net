@@ -15,6 +15,7 @@
 #include "dial_fixture.h"
 
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -527,8 +528,7 @@ TEST(DialEngine, AnswersFromInsideTheStartAreTakenUpLater) {
   EXPECT_EQ(out->peer, A6);
 }
 
-// What the last attempt failed with decides the outcome: no memory is not an
-// unreachable address.
+// No memory is not an unreachable address.
 TEST(DialEngine, AnAttemptOutOfMemoryIsNotANetworkFailure) {
   World w;
   w.v6(0, {A6}, true);
@@ -541,6 +541,100 @@ TEST(DialEngine, AnAttemptOutOfMemoryIsNotANetworkFailure) {
   ASSERT_EQ(w.create(), GNIO_OK);
   Outcome * out = w.dial("host.example");
   w.run(1000);
+  ASSERT_EQ(out->calls, 1);
+  EXPECT_EQ(out->result, GNIO_ERR_OOM);
+  EXPECT_EQ(out->report.failure, GNIO_DIAL_NONE);
+}
+
+// An address never tried for want of memory may have been the good one, so a
+// refusal that comes after does not decide the dial.
+TEST(DialEngine, ARefusalAfterAnAttemptOutOfMemoryIsStillNoMemory) {
+  World w;
+  w.v6(0, {A6});
+  w.v4(0, {A4}, true);
+  GNIO_ScriptAttemptPlan p;
+  std::memset(&p, 0, sizeof p);
+  p.address = at(A6);
+  p.after_ms = 5;
+  p.result = GNIO_ERR_OOM;
+  ASSERT_EQ(gnio_script_connector_plan(w.sc, &p), GNIO_OK);
+  (void)w.plan(A4, 500, E_REFUSED);
+  ASSERT_EQ(w.create(), GNIO_OK);
+  Outcome * out = w.dial("host.example");
+  w.run(5000);
+  ASSERT_EQ(out->calls, 1);
+  EXPECT_EQ(gnio_script_connector_attempts(w.sc), 2u);
+  EXPECT_EQ(out->result, GNIO_ERR_OOM);
+  EXPECT_EQ(out->report.failure, GNIO_DIAL_NONE);
+}
+
+// The same for a family the resolver had no memory to answer.
+TEST(DialEngine, ARefusalBesideAResolverOutOfMemoryIsNoMemory) {
+  World w;
+  GNIO_ResolveAnswer a;
+  std::memset(&a, 0, sizeof a);
+  a.family = GCU_SOCKET_IPV6;
+  a.status = GNIO_RESOLVE_OOM;
+  ASSERT_EQ(gnio_script_resolver_answer(w.sr, 0, &a), GNIO_OK);
+  w.v4(0, {A4}, true);
+  (void)w.plan(A4, 5, E_REFUSED);
+  ASSERT_EQ(w.create(), GNIO_OK);
+  Outcome * out = w.dial("host.example");
+  w.run(5000);
+  ASSERT_EQ(out->calls, 1);
+  EXPECT_EQ(gnio_script_connector_attempts(w.sc), 1u);
+  EXPECT_EQ(out->result, GNIO_ERR_OOM);
+  EXPECT_EQ(out->report.failure, GNIO_DIAL_NONE);
+}
+
+// And for addresses there was no memory to keep: nine are one more than the
+// dial's first room holds.
+TEST(DialEngine, ARefusalAfterAddressesWereDroppedIsNoMemory) {
+  struct Refusing {
+    GNIO_Allocator a;
+    bool on = false;
+  } memory;
+  memory.a = *gnio_allocator_default();
+  memory.a.ctx = &memory;
+  memory.a.malloc_fn = [](void * ctx, size_t n) -> void * {
+    return static_cast<Refusing *>(ctx)->on ? nullptr : std::malloc(n ? n : 1);
+  };
+  memory.a.calloc_fn = [](void * ctx, size_t n, size_t size) -> void * {
+    return static_cast<Refusing *>(ctx)->on ? nullptr
+                                            : std::calloc(n ? n : 1, size);
+  };
+  memory.a.realloc_fn = [](void * ctx, void * p, size_t n) -> void * {
+    return static_cast<Refusing *>(ctx)->on ? nullptr
+                                            : std::realloc(p, n ? n : 1);
+  };
+  memory.a.free_fn = [](void *, void * p) { std::free(p); };
+  World w;
+  w.config.allocator = &memory.a;
+  w.v6(0, {A6});
+  std::vector<std::string> more;
+  for (int i = 1; i <= 9; i++) {
+    more.push_back("192.0.2." + std::to_string(i));
+  }
+  GNIO_ResolveAnswer a;
+  std::memset(&a, 0, sizeof a);
+  GCU_Socket_Address list[9];
+  for (int i = 0; i < 9; i++) {
+    list[i] = at(more[static_cast<size_t>(i)]);
+  }
+  a.family = GCU_SOCKET_IPV4;
+  a.addresses = list;
+  a.count = 9;
+  a.final = true;
+  ASSERT_EQ(gnio_script_resolver_answer(w.sr, 10, &a), GNIO_OK);
+  (void)w.plan(A6, 50, E_REFUSED);
+  ASSERT_EQ(w.create(), GNIO_OK);
+  Outcome * out = w.dial("host.example");
+  w.run(5);
+  // No memory while the nine are taken in, and then plenty.
+  memory.on = true;
+  w.run(15);
+  memory.on = false;
+  w.run(100000);
   ASSERT_EQ(out->calls, 1);
   EXPECT_EQ(out->result, GNIO_ERR_OOM);
   EXPECT_EQ(out->report.failure, GNIO_DIAL_NONE);

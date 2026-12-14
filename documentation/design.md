@@ -1659,6 +1659,11 @@ attempt (no socket to be had, say, with every descriptor spent), kept apart from
 and in the dialer's counts. A failed dial says which of `GNIO_DialFailure` it was, and
 the operating system's error from the last attempt that failed.
 
+A dial that did not connect, and had no memory to keep an address, to start or
+finish an attempt, or (the resolver's answer says) to resolve a family, ends
+`GNIO_ERR_OOM` whatever else failed: an address never tried may have been the
+good one.
+
 **Bounds.** `max_dial_lookups` caps the lookups in flight, and a resolver that
 dials by name on the dialer it serves, from `start`, `cancel` or `destroy`,
 gets `GNIO_ERR_INVALID`; one that does so later, from its own completion, ends
@@ -2315,7 +2320,9 @@ rules out:
 | `rule-3-before-rule-2` | RFC 6724 rule 3 decides before rule 2 | `DialSort.AnEarlierRuleDecidesOverALaterOne` |
 | `rule-8-before-rule-7` | rule 8 decides before rule 7 | `DialSort.AnEarlierRuleDecidesOverALaterOne` |
 | `matrix-loser-socket-kept` | an attempt that connects after another won keeps its socket | `DialEngine.EveryCompletionOrder` |
-| `attempt-oom-read-as-network` | an attempt that fails for memory is told as a network failure | `DialEngine.AnAttemptOutOfMemoryIsNotANetworkFailure` |
+| `attempt-oom-read-as-network` | an attempt that fails for memory is forgotten, and the dial told as a network failure | `DialEngine.AnAttemptOutOfMemoryIsNotANetworkFailure` |
+| `dial-resolver-oom-read-as-refusal` | a family the resolver had no memory to answer is forgotten once another address is refused | `DialEngine.ARefusalBesideAResolverOutOfMemoryIsNoMemory` |
+| `dial-dropped-addresses-read-as-refusal` | addresses there was no memory to keep are forgotten once another is refused | `DialEngine.ARefusalAfterAddressesWereDroppedIsNoMemory` |
 | `on-open-destroy-unheld` | a connection destroyed from its `on_open` is freed before the dial is done with it | `DialLoop.OnOpenMayDestroyTheConnection` |
 | `system-resolver-cancel-does-nothing` | the system resolver's cancel leaves the lookup in its queue | `DialLoop.ACanceledDialGivesUpItsPlaceInTheResolver` |
 | `first-lookup-left-behind` | a second lookup that cannot start leaves the first one running | `DialLoop.ADialWhoseSecondLookupCannotStartLeavesNoneBehind` |
