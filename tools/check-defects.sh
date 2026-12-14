@@ -1695,6 +1695,60 @@ plant idle-links-only-one-ended src/server/server.c testServer \
   '    link = gnio_link_abandon(link) ? loop->link_list : gnio_link_next(link);' \
   '    link = gnio_link_abandon(link) ? NULL : gnio_link_next(link);'
 
+# The callback is kept and never made.
+plant listener-closed-never-told src/server/server.c testServer \
+  'ListenerClosed.ToldOnceWhenAStopClosesIt' \
+  'assert: tests/unit/test_server.cpp: Value of: eventually([&] { return f.closed_calls.load() >= 1; })' \
+  '    l->on_closed(l->ctx, l);
+' \
+  '    (void)0;
+'
+
+# The server does not wait for the callback that is running.
+plant listener-closed-not-outstanding src/server/server.c testServer \
+  'ListenerClosed.ToldOnceWhenAStopClosesIt' \
+  'assert: tests/unit/test_server.cpp: outstanding.load() == 2u' \
+  '  return !l->finished && (listener_open(l) || l->links == 0);' \
+  '  return listener_open(l);'
+
+# A link takes no reference: told while a connection is on its way.
+plant listener-closed-before-handoff src/server/link.c testServer \
+  'ListenerClosed.WaitsForAConnectionNoLoopHasTakenYet' \
+  'assert: tests/unit/test_server.cpp: f.closed_calls.load() == 0' \
+  '  st->listener->refs++; // (lock) held by the caller
+  st->listener->links++;
+' \
+  '' \
+  '    gnio_server_listener_unref(link->listener, true);
+' \
+  '' \
+  '  gnio_server_listener_hold(link->listener);
+  o.release = connection_gone;' \
+  '  o.release = NULL;
+  (void)connection_gone;'
+
+# A connection takes no reference: told inside a call into it.
+plant listener-closed-inside-a-callback src/server/link.c testServer \
+  'ListenerClosed.ToldAfterEveryCallbackOfItsConnections' \
+  'assert: tests/unit/test_server.cpp: ended_first.load() == 1' \
+  '  gnio_server_listener_hold(link->listener);
+  o.release = connection_gone;' \
+  '  o.release = NULL;
+  (void)connection_gone;'
+
+# A failed listener is finished with before anyone hears it failed.
+plant listener-closed-before-failed-event src/server/server.c testServer \
+  'ListenerClosed.ToldAfterTheListenerFailed' \
+  'assert: tests/unit/test_server.cpp: events_before.load() == 1' \
+  '  gnio_server_listener_hold(l);
+  listener_close(l);' \
+  '  listener_close(l);' \
+  '    event(l->server, GNIO_SERVER_EVENT_LISTENER_FAILED, l, os_error, 0);
+  }
+  gnio_server_listener_unref(l, false);' \
+  '    event(l->server, GNIO_SERVER_EVENT_LISTENER_FAILED, l, os_error, 0);
+  }'
+
 # ---- The fiber layer ------------------------------------------------------
 
 # A park or a read is taken on another thread.

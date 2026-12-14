@@ -141,10 +141,18 @@ static void l_free(const GNIO_Allocator * a, void * p) {
   }
 }
 
+static void connection_gone(void * listener) {
+  gnio_server_listener_unref(listener, false);
+}
+
 /* Free the link itself, letting go of its hold on the endpoint. */
 static void l_free_link(GNIO_Link * link) {
   if (link->tls) {
     gnio_tls_endpoint_unhold(link->tls);
+  }
+  // Before the link's memory goes, which holds a destroy off meanwhile.
+  if (link->listener) {
+    gnio_server_listener_unref(link->listener, true);
   }
   l_free(link->alloc, link);
 }
@@ -162,6 +170,8 @@ GNIO_Link * gnio_link_create(GNIO_Server * s, const GNIO_LinkStart * st) {
   link->server = s;
   link->loop = st->loop;
   link->listener = st->listener;
+  st->listener->refs++; // (lock) held by the caller
+  st->listener->links++;
   link->tls = st->listener->tls;
   if (link->tls) {
     gnio_tls_endpoint_hold(link->tls);
@@ -622,6 +632,11 @@ static void begin_protocol(GNIO_Link * link) {
   o.hook = s->config.end_hook;
   o.since_ms = link->accepted_ms;
   o.info = link->info;
+  // The connection's own reference: a link may be freed from inside a call
+  // into its connection, whose callbacks go on after it.
+  gnio_server_listener_hold(link->listener);
+  o.release = connection_gone;
+  o.owner = link->listener;
   gnio_conn_set_driver(link->conn, &d);
   gnio_conn_set_observer(link->conn, &o);
 

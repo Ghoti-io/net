@@ -106,6 +106,12 @@ struct GNIO_Listener {
   char * name;
   GNIO_AcceptCallback on_accept;
   void * ctx;
+  GNIO_ListenerClosedCallback on_closed;
+  // (lock) What keeps on_closed waiting: one while the listener is open, one
+  // for each of its links, one for each of their connections.
+  size_t refs;
+  size_t links;          // (lock) of those, the links
+  bool finished;         // (lock) on_closed has returned, or there is none
   bool proxy;
   GNIO_TlsEndpoint * tls; // held (gnio_tls_endpoint_hold) until closed
   GNIO_AddressPrefix * sources;
@@ -188,7 +194,8 @@ typedef struct GNIO_LinkStart {
   uint64_t handshake_ms;
 } GNIO_LinkStart;
 
-/** Allocate a link for an accepted socket; NULL for want of memory. */
+/** Allocate a link for an accepted socket, which takes a reference of its
+ *  listener's; NULL for want of memory. Under the server's lock. */
 GNIO_INTERNAL_API GNIO_Link * gnio_link_create(GNIO_Server * server,
     const GNIO_LinkStart * start);
 
@@ -228,6 +235,14 @@ GNIO_INTERNAL_API void gnio_server_shed_close(GNIO_Server * server,
 GNIO_INTERNAL_API void gnio_server_link_gone(GNIO_Server * server,
     GNIO_Loop * loop, GNIO_CapTable * table, const GNIO_ClientKey * key,
     bool taken);
+
+/** Take one of @p listener's references for a connection it accepted. */
+GNIO_INTERNAL_API void gnio_server_listener_hold(GNIO_Listener * listener);
+
+/** Give back a reference of @p listener's, a link's when @p link; the last
+ *  one tells on_closed. Under no lock. */
+GNIO_INTERNAL_API void gnio_server_listener_unref(GNIO_Listener * listener,
+    bool link);
 
 /** A loop took a hand-off: it is a link of the loop's now. */
 GNIO_INTERNAL_API void gnio_server_link_taken(GNIO_Loop * loop);

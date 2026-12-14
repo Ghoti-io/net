@@ -743,6 +743,24 @@ lock. The link is made and posted under that lock, and the counts taken only
 once the post is in; with every loop gone there is nothing to hand it to, and
 the connection is closed and counted as refused while stopping.
 
+**A listener that is finished with.** A caller's data for a listener
+(`GNIO_ListenerConfig.ctx`, the TLS endpoint) is in use until the last
+connection the listener accepted is gone, which can be long after it closed:
+a server that drains keeps serving them, and a connection handed to another
+loop may not yet have been offered to `on_accept`. `on_closed` says when:
+once, after the listener closed and the last of those connections was freed.
+The listener counts what keeps it waiting: itself while open, each link from
+the accept to its freeing, and each connection until its own memory is freed,
+which can outlast its link when a loop's destroy ends a connection from
+inside a call into it. The connections' count is what keeps the telling out
+of their own callbacks. The call is made with no lock held, on the loop
+thread that gave up the last of them, so it may listen or stop. A failed
+listener is told after its `GNIO_SERVER_EVENT_LISTENER_FAILED`. The server
+counts a listener as outstanding until the call has returned, so
+`gnio_server_destroy` is refused from inside it and, once it succeeds, every
+listener has been told. A listen that returned an error made no listener, and
+nothing is told.
+
 **Caps at accept.** Under the server's lock, in order: a server that is
 stopping refuses; a PROXY listener refuses a source not on its list; the total
 cap; then the per-client cap (`max_connections_per_address`, or
@@ -2010,6 +2028,11 @@ rules out:
 | `adopt-closes-callers-socket` | a listener that cannot start closes the handle the caller passed to adopt, which the caller still owns | `ServerAdopt.ARefusalLeavesTheSocketOpenAndTheCallers` |
 | `idle-link-left-on-gone-loop` | a connection with nothing in flight is not ended with its loop | `ServerStop.ALoopsDestroyEndsAConnectionWithNothingInFlight` |
 | `idle-links-only-one-ended` | only the first such connection is ended | `ServerStop.ALoopsDestroyEndsAConnectionWithNothingInFlight` |
+| `listener-closed-never-told` | `on_closed` is never called | `ListenerClosed.ToldOnceWhenAStopClosesIt` |
+| `listener-closed-not-outstanding` | the server does not count a listener whose `on_closed` is running | `ListenerClosed.ToldOnceWhenAStopClosesIt` |
+| `listener-closed-before-handoff` | a connection on its way to a loop does not keep its listener waiting | `ListenerClosed.WaitsForAConnectionNoLoopHasTakenYet` |
+| `listener-closed-inside-a-callback` | a connection does not keep its listener waiting until its own callbacks are over | `ListenerClosed.ToldAfterEveryCallbackOfItsConnections` |
+| `listener-closed-before-failed-event` | a failed listener is told as closed before it is reported failed | `ListenerClosed.ToldAfterTheListenerFailed` |
 | `stop-waits-on-connection` | the drain time passes and no connection is ended | `ServerStop.TheDrainTimeEndsEveryConnection` |
 | `drain-time-ignored` | the drain timer is started at 0 ms, so a stop ends every connection at once | `ServerStop.ADrainStillServesAndEndsAtItsTime` |
 | `handoff-after-stop-taken` | a hand-off reaching its loop after the stop is taken and served | `ServerHandOff.AHandOffArrivingAfterTheStopIsRefused` |

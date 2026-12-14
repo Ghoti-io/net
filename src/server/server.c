@@ -347,12 +347,44 @@ static bool listener_open(const GNIO_Listener * l) {
   return !l->closed;
 }
 
+/* Whether @p l holds a destroy off by itself: open, or closed with nothing of
+ * it left to count but its on_closed, waiting or running. While a link of its
+ * is left, the link's memory holds the destroy off. (lock) */
+static bool listener_outstanding(const GNIO_Listener * l) {
+  return !l->finished && (listener_open(l) || l->links == 0);
+}
+
+void gnio_server_listener_hold(GNIO_Listener * l) {
+  lock(l->server);
+  l->refs++;
+  unlock(l->server);
+}
+
+void gnio_server_listener_unref(GNIO_Listener * l, bool link) {
+  GNIO_Server * s = l->server;
+  lock(s);
+  l->links -= link ? 1 : 0;
+  bool last = --l->refs == 0;
+  unlock(s);
+  // Reached once: an open listener holds a reference of its own, and a closed
+  // one accepts nothing that could take another.
+  if (!last) {
+    return;
+  }
+  if (l->on_closed) {
+    l->on_closed(l->ctx, l);
+  }
+  lock(s);
+  l->finished = true;
+  unlock(s);
+}
+
 /* What gnio_server_destroy() would wait on. (lock) */
 static size_t outstanding_locked(GNIO_Server * s) {
   size_t outstanding = (size_t)READ_FIELD(s, connections) + s->loop_count
       + s->loops_releasing + s->threads_unjoined;
   for (GNIO_Listener * l = s->listeners; l; l = l->next) {
-    if (listener_open(l)) {
+    if (listener_outstanding(l)) {
       outstanding++;
     }
   }
@@ -793,6 +825,8 @@ static GNIO_Result listener_prepare(GNIO_Server * s,
   l->forwarder_count = c->forwarding_proxy_count;
   l->on_accept = c->on_accept;
   l->ctx = c->ctx;
+  l->on_closed = c->on_closed;
+  l->refs = 1;
   l->proxy = c->proxy_protocol;
   // The endpoint cannot be destroyed while the listener can serve it.
   l->tls = c->tls;
@@ -1049,7 +1083,9 @@ static void listener_maybe_close(GNIO_Listener * l) {
     gnio_tls_endpoint_unhold(l->tls);
     l->tls = NULL;
   }
-  gnio_loop_check_drained(l->loop);
+  GNIO_Loop * loop = l->loop;
+  gnio_server_listener_unref(l, false); // the open listener's
+  gnio_loop_check_drained(loop);
 }
 
 static void listener_close(GNIO_Listener * l) {
@@ -1074,10 +1110,13 @@ static void arm_accept(GNIO_Listener * l);
  * its socket is closed by then, and a client that connects after the event
  * is refused by the system. */
 static void listener_fail(GNIO_Listener * l, bool report, int os_error) {
+  // Held, so that on_closed comes after the event.
+  gnio_server_listener_hold(l);
   listener_close(l);
   if (report) {
     event(l->server, GNIO_SERVER_EVENT_LISTENER_FAILED, l, os_error, 0);
   }
+  gnio_server_listener_unref(l, false);
 }
 
 /* Pause the listener after a failed accept. @p shed says the accept failed

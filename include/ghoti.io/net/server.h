@@ -134,6 +134,38 @@ typedef GNIO_Result (*GNIO_AcceptCallback)(void * ctx,
     const GNIO_ConnInfo * info, GNIO_ConnHandler * out_handler,
     void ** out_conn_ctx);
 
+/**
+ * @brief A listener is finished with: `ctx` and the TLS endpoint are the
+ *        caller's alone again.
+ *
+ * Called once for each listener gnio_server_listen() or
+ * gnio_server_adopt_listener() returned, and never for a call of theirs that
+ * failed. A listener closes when the server stops, when the loop that accepts
+ * for it is destroyed and when it fails
+ * (::GNIO_SERVER_EVENT_LISTENER_FAILED, which is told first). The call comes
+ * once it has closed and the last connection it accepted has been freed, each
+ * after its `on_end` and the end hook. From then on:
+ *
+ * - its socket is closed and no accept of its is in flight;
+ * - `on_accept` is not called again, and no connection whose handler
+ *   `on_accept` gave is left;
+ * - net holds no use of `GNIO_ListenerConfig.tls` for this listener: the
+ *   endpoint may be destroyed, from inside the call included, unless
+ *   something else of the caller's holds it.
+ *
+ * It is called on a thread of one of the server's loops (the one that runs
+ * it, or that destroys it), under no lock of net's, and never from inside a
+ * callback of one of the listener's connections. From inside it the server
+ * may be listened on, stopped and read; gnio_server_destroy() is
+ * ::GNIO_ERR_REFUSED until it has returned, so every listener's call has
+ * returned once a destroy succeeds. `listener` itself stays valid until then.
+ *
+ * @param ctx `GNIO_ListenerConfig.ctx`.
+ * @param listener The listener.
+ */
+typedef void (*GNIO_ListenerClosedCallback)(void * ctx,
+    GNIO_Listener * listener);
+
 /** @brief How a listener accepts. */
 typedef struct GNIO_ListenerConfig {
   /** A name for logs and `GNIO_ConnInfo`; copied. NULL is "". */
@@ -186,6 +218,9 @@ typedef struct GNIO_ListenerConfig {
    * is ::GNIO_ERR_INVALID.
    */
   GNIO_TlsEndpoint * tls;
+  /** Told once, when the listener has closed and its connections are gone;
+   *  NULL for no telling. See ::GNIO_ListenerClosedCallback. */
+  GNIO_ListenerClosedCallback on_closed;
 } GNIO_ListenerConfig;
 
 /** @brief What a server reports through `on_event`. */

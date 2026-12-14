@@ -40,6 +40,7 @@
 
 /* Public types. GCU_* names are cutil's, and cutil has already renamed them. */
 #define GNIO_AcceptCallback GHOTIIO_NET(GNIO_AcceptCallback)
+#define GNIO_ListenerClosedCallback GHOTIIO_NET(GNIO_ListenerClosedCallback)
 #define GNIO_AddressPolicy GHOTIIO_NET(GNIO_AddressPolicy)
 #define GNIO_AddressPrefix GHOTIIO_NET(GNIO_AddressPrefix)
 #define GNIO_Allocator GHOTIIO_NET(GNIO_Allocator)
