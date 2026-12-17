@@ -444,7 +444,8 @@ INTEROP_PLANTS := interop-starttls-plaintext interop-no-alpn interop-sni-not-str
 	interop-client-output-uncapped interop-client-output-logged \
 	interop-client-output-dropped interop-dial-sni-with-dot interop-dial-alpn-dropped \
 	interop-dial-sni-for-an-address interop-timeout-leaves-container \
-	interop-renegotiation-only-with-data
+	interop-renegotiation-only-with-data interop-container-unbounded \
+	interop-signal-leaves-container
 
 interop-plants: $(INTEROP_PROGRAMS) ## Plant each interop defect in a scratch copy and require check-interop to catch it
 	@status=0; for p in $(INTEROP_PLANTS); do \

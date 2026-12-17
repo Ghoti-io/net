@@ -84,7 +84,15 @@ stdout and stderr are the driver's own pipes, which the driver reads, keeping at
 went. A client still running at its timeout is killed and removed by name
 (`kill`, then `rm -f`), and the driver checks that the container is gone and
 stops, failing loudly, when it is not; at the end it checks that no container
-it started is left. Before the cases a control runs a client that prints
+it started is left.
+
+None of that helps when the driver itself is killed, so every container also
+runs with --init under `timeout --signal=KILL LIFETIME`, and lifetime.py
+removes the ones registered to a driver that exits, fails or gets SIGTERM or
+SIGINT. A control starts a second driver holding the flood's container, kills
+it each of those ways and requires the container to go.
+
+Before the cases a control runs a client that prints
 without end for FLOOD_SECONDS and requires that its output was capped, that
 it was handed to the driver unlogged, and that the container was removed.
 
@@ -109,7 +117,7 @@ and says it was not run under docker.
 
 --plant NAME builds a scratch copy of the tree with one defect planted (see
 PLANTS), runs every case against the planted toyline with the planted copy's
-own driver (three plants are defects in the driver itself), and succeeds only
+own driver (some plants are defects in the driver itself), and succeeds only
 when each check the plant names fails for the reason it names, and every other
 check still passes. --anchors checks that every plant still
 applies exactly once, without building anything.
@@ -129,6 +137,8 @@ import tempfile
 import threading
 import time
 
+import lifetime
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 PKI = os.path.join(ROOT, "tests", "data", "tls")
@@ -141,6 +151,9 @@ CLIENT_TIMEOUT = 40
 OUTPUT_CAP = 8 << 20
 # The flood self-check: a client that prints without end, for this long.
 FLOOD_SECONDS = 5
+# The most any container lives, enforced inside it (lifetime.py): far past the
+# longest a check keeps one, so it ends only a container nothing else will.
+LIFETIME = 600
 TOKEN = "interop-line"
 
 CHECKS = ["alpn", "unknown-name", "absent-name", "nist-chacha", "nist-aes",
@@ -180,6 +193,7 @@ def checks_of(client):
 
 DRIVER = "tools/oracle/interop.py"
 FLOOD = [("driver", "flood", k) for k in ("capped", "no-log", "removed")]
+SAFEGUARDS = "tools/oracle/lifetime.py"
 
 PLANTS = {
     # The driver keeps every byte a client prints.
@@ -192,15 +206,15 @@ PLANTS = {
     "interop-client-output-logged": (
         DRIVER,
         # (The anchors are split so that this entry's own text is not one.)
-        [('    cmd = [ENGINE, "run", "--rm", "--log-' 'driver=passthrough", "--name", name]',
-          '    cmd = [ENGINE, "run", "--rm", "--name", name]')],
+        [('    cmd = [ENGINE' ', "run", "--rm", "--log-' 'driver=passthrough", "--name", name]',
+          '    cmd = [ENGINE' ', "run", "--rm", "--name", name]')],
         {("driver", "flood", "no-log"): r"log driver '(k8s-file|json-file)'"}),
     # Client containers run with the none log driver, which keeps no log but
     # now and then loses the end of a client's output as it exits.
     "interop-client-output-dropped": (
         DRIVER,
-        [('    cmd = [ENGINE, "run", "--rm", "--log-' 'driver=passthrough", "--name", name]',
-          '    cmd = [ENGINE, "run", "--rm", "--log-' 'driver=none", "--name", name]')],
+        [('    cmd = [ENGINE' ', "run", "--rm", "--log-' 'driver=passthrough", "--name", name]',
+          '    cmd = [ENGINE' ', "run", "--rm", "--log-' 'driver=none", "--name", name]')],
         {("driver", "flood", "no-log"): r"log driver 'none'"}),
     # A client that times out leaves its container running.
     "interop-timeout-leaves-container": (
@@ -210,6 +224,16 @@ PLANTS = {
           '')],
         {("driver", "flood", "removed"): r"left after its timeout",
          ("driver", "containers", "left"): r"containers left at the end"}),
+    # A container has no lifetime bound: a killed driver leaves it running.
+    "interop-container-unbounded": (
+        SAFEGUARDS,
+        [('    return ["timeout", ' '"--signal=KILL", str(int(seconds))]', '    return []')],
+        {("driver", "lifetime", "bounded"): r"still there"}),
+    # SIGTERM kills the driver with its containers left running.
+    "interop-signal-leaves-container": (
+        SAFEGUARDS,
+        [('            signal.signal(sig, ' '_on_signal)', '            pass')],
+        {("driver", "lifetime", "sigterm"): r"still there"}),
     # The 220 is sent after the switch, under TLS, so a client waiting for
     # it in the clear never starts the handshake, and no check of a STARTTLS
     # case gets as far as TLS.
@@ -408,7 +432,7 @@ def check_pin(name, pin):
     """None when the image is present and says the pinned version; else why not."""
     try:
         r = subprocess.run(podman_run(container_name(), False)
-                           + [pin["image"], VERSION_COMMAND[name]],
+                           + in_image(pin["image"], [VERSION_COMMAND[name]]),
                            capture_output=True, text=True, timeout=120)
     except (OSError, subprocess.TimeoutExpired) as e:
         return "%s: cannot run %s: %s" % (name, pin["image"], e)
@@ -506,6 +530,7 @@ def container_name():
     CONTAINER_SEQ[0] += 1
     name = "gnio-interop-%d-%d" % (os.getpid(), CONTAINER_SEQ[0])
     CREATED.append(name)
+    lifetime.register(name, ENGINE)
     return name
 
 
@@ -519,7 +544,8 @@ def podman_run(name, interactive=True):
     client exits: 3 of 940 refused gnutls-cli connections reached the
     driver cut short, where the default driver lost none of 900 and
     passthrough none of 900."""
-    cmd = [ENGINE, "run", "--rm", "--log-driver=passthrough", "--name", name]
+    cmd = [ENGINE, "run", "--rm", "--log-driver=passthrough", "--name", name]  # lifetime: bounded
+    cmd.append("--init")
     if engine_is_docker():
         # By value, so that a command without the option is left as it is.
         cmd = ["--log-driver=none" if a == "--log-driver=passthrough" else a
@@ -527,6 +553,11 @@ def podman_run(name, interactive=True):
     if interactive:
         cmd.append("-i")
     return cmd
+
+
+def in_image(image, command):
+    """The image and the command it runs, under the lifetime bound."""
+    return [image] + lifetime.bound(LIFETIME) + command
 
 
 def container_exists(name):
@@ -553,7 +584,6 @@ def client_command(client, pin, mode, port, check, session=None, sess=None):
     base = podman_run(container_name()) + ["--network", "host", "-v", "%s:/pki:ro,z" % PKI]
     if session:
         base += ["-v", "%s:/sess:z" % session]
-    base.append(pin["image"])
     name = {"unknown-name": "unknown.test", "absent-name": None}.get(check, "toy.test")
     tls12 = check in ("tls12", "resume-tls12", RENEGOTIATION)
     if client == "openssl":
@@ -608,7 +638,7 @@ def client_command(client, pin, mode, port, check, session=None, sess=None):
         if check.startswith("resume"):
             cmd += ["--resume", "--waitresumption"]
         cmd += ["127.0.0.1"]
-    return base + cmd
+    return base + in_image(pin["image"], cmd)
 
 
 def echoed(out):
@@ -848,14 +878,27 @@ def run_client(cmd, feed, timeout=CLIENT_TIMEOUT, while_running=None, must_be_go
             "dropped": keep["out"]["dropped"] + keep["err"]["dropped"], "extra": extra}
 
 
+def flood_command(images, seconds):
+    """A client that prints without end, bounded at @p seconds. It ignores
+    SIGPIPE, so that losing its reader does not end it."""
+    line = "x" * 1000
+    return podman_run(container_name()) + [images["openssl"]["image"]] + lifetime.bound(seconds) + [
+        "sh", "-c", "trap '' PIPE; while :; do echo %s; done" % line]
+
+
+def lifetime_checks():
+    """A second driver holding the flood's container is killed: SIGKILL leaves
+    the bound to end it, SIGTERM and SIGINT the driver's own removal."""
+    child = [sys.executable, os.path.abspath(__file__), "--lifetime-child"]
+    return {("driver", "lifetime", k): why for k, why in lifetime.control(ENGINE, child).items()}
+
+
 def flood_checks(images):
     """The driver's own controls, against a client that prints without end
     (a shell loop in the openssl image): its output is capped and the rest
     counted, podman keeps no log of it, and at the timeout its container is
     killed and removed."""
-    line = "x" * 1000
-    cmd = podman_run(container_name()) + [
-        images["openssl"]["image"], "sh", "-c", "while :; do echo %s; done" % line]
+    cmd = flood_command(images, LIFETIME)
 
     def log_driver(name):
         time.sleep(1)
@@ -925,7 +968,7 @@ for f in root.pem leaf.pem leaf.key; do echo "== $f"; cat $f; done
 def make_dial_pki(images, directory):
     """A root and a leaf for this run, written into @p directory."""
     run = run_client(podman_run(container_name())
-                     + [images["openssl"]["image"], "sh", "-c", PKI_SCRIPT], "")
+                     + in_image(images["openssl"]["image"], ["sh", "-c", PKI_SCRIPT]), "")
     parts = re.split(r"^== (\S+)\n", run["out"], flags=re.M)
     if run["status"] != 0 or len(parts) != 7:
         raise RuntimeError("cannot make the dialing certificates: %s" % run["all"][-400:])
@@ -968,8 +1011,8 @@ class PeerServer:
         self.text = ""
         self.lock = threading.Lock()
         self.proc = subprocess.Popen(
-            podman_run(self.name) + ["--network", "host", "-v", "%s:/pki:ro,z" % pki, image]
-            + cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            podman_run(self.name) + ["--network", "host", "-v", "%s:/pki:ro,z" % pki]
+            + in_image(image, cmd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         threading.Thread(target=self._read, daemon=True).start()
         if not self.wait_for(re.compile(ready, re.M)):
             text = self.text
@@ -1078,6 +1121,7 @@ def run_all(toyline, dial, images):
     servers = {}
     try:
         results.update(flood_checks(images))
+        results.update(lifetime_checks())
         for mode in ("implicit", "starttls"):
             for nist in (False, True):
                 servers[(mode, nist)] = Server(toyline, mode == "starttls", nist)
@@ -1160,6 +1204,9 @@ def anchors():
         if isinstance(texts, str):
             print("check-interop-anchors: %s" % texts)
             bad += 1
+    for problem in lifetime.anchor_problems(ROOT):
+        print("check-interop-anchors: %s" % problem)
+        bad += 1
     if bad:
         return 1
     print("check-interop-anchors: each of the %d interop plants applies exactly once" % len(PLANTS))
@@ -1263,8 +1310,14 @@ def main():
     p.add_argument("--dial", help="the dial program to dial with")
     p.add_argument("--anchors", action="store_true", help="check that every plant applies once")
     p.add_argument("--list", action="store_true", help="list the checks and plants")
+    p.add_argument("--lifetime-child", type=int, help=argparse.SUPPRESS)
     p.add_argument("--results-json", help="also write the results here (for a plant run)")
     a = p.parse_args()
+    if a.lifetime_child:
+        # The bound goes in as the flood's own; its output is not read.
+        cmd = flood_command(read_images(), a.lifetime_child)
+        lifetime.hold(cmd)
+        return 0
     if a.anchors:
         return anchors()
     if a.list:

@@ -1511,9 +1511,19 @@ Before each case the client's own version string is read and compared with
 the pin, and the image's local ID with the one recorded beside it: a
 difference in either, or a missing image, fails the case, and nothing is
 skipped (an image rebuilt from the same pins has another ID, and is recorded
-again deliberately). `make interop-plants` plants seventeen defects, one at a
+again deliberately). `make interop-plants` plants nineteen defects, one at a
 time, in a scratch copy; each must fail exactly the checks it names, each
 for the reason it names, and every other check must still pass.
+
+A container belongs to the engine, not to the driver that asked for it, so
+one that is killed or crashes would leave its containers running (the flood
+loop among them). Each therefore runs with `--init`, its command under
+`timeout --signal=KILL` for 600 s, which holds even when the driver gets
+SIGKILL; and `tools/oracle/lifetime.py` removes, by name, the ones the driver
+registered when it exits, fails or gets SIGTERM or SIGINT. A control starts a
+second driver holding the flood's container, kills it each of those ways and
+requires the container to go (with a 20 s bound for the SIGKILL case). `make
+test` checks, without an engine, that the plants of both safeguards apply.
 
 The engine is podman, or docker (`$GHOTI_CONTAINER_ENGINE`). Docker has no
 `passthrough` driver and the driver uses `none` there, which under docker
@@ -1541,6 +1551,8 @@ image's compiler, and is recorded with the commit it ran on.
 | `interop-client-output-logged` | client containers run with podman's default log driver | the flood's log driver |
 | `interop-client-output-dropped` | client containers run with the `none` log driver, which loses the end of a client's output now and then | the flood's log driver |
 | `interop-timeout-leaves-container` | a client that times out leaves its container running | the flood's removal, and the end-of-run sweep |
+| `interop-container-unbounded` | a container has no lifetime bound | the control's SIGKILL check |
+| `interop-signal-leaves-container` | the driver handles no signal | the control's SIGTERM check |
 | `interop-dial-sni-with-dot` | the dialed name's trailing dot is left on the name TLS is given, which takes none, so the dial is refused | the `localhost.` check, both peers |
 | `interop-dial-alpn-dropped` | a client offers no protocol | every dialing check that is served |
 | `interop-dial-sni-for-an-address` | a dial to an address verifies the name `localhost` in its place | the server name of the literals, and the refusal of 127.0.0.2 |
