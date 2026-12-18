@@ -153,6 +153,11 @@ struct GNIO_Conn {
   bool hangup_told;      // on_hangup made for the drained plaintext
   bool notify_sent;      // gtls_conn_close() accepted the close_notify
   bool suspended;        // a revocation suspension is open
+  bool susp_connected;   // ... begun after the handshake (a post-handshake
+                         // authentication's check): the connection is
+                         // connected, and only its identity waits
+  bool pha_pending;      // gnio_conn_tls_request_client_auth() was accepted
+                         // and the outcome has not been told
   uint32_t renegotiations; // tls's count of attempts, as last seen
   GNIO_TlsFetcher fetcher;
   bool has_fetcher;
@@ -732,18 +737,51 @@ size_t gnio_conn_tls_forbidden_calls(void) {
   return gcu_atomic_size_load(&forbidden_calls);
 }
 
+/*
+ * A handshake held for revocation evidence: what tls forbids is forbidden
+ * only then. A suspension begun after the handshake leaves the connection
+ * connected: records are read and processed, application data flows, and
+ * the connection may be closed, so nothing is forbidden.
+ */
+static bool hs_suspended(const GNIO_Conn * c) {
+  return c->suspended && !c->susp_connected;
+}
+
 static GTLS_Result tls_close(GNIO_Conn * c) {
-  if (c->suspended) {
+  if (hs_suspended(c)) {
     gcu_atomic_size_fetch_add(&forbidden_calls, 1);
   }
   return gtls_conn_close(c->tls);
 }
 
 static GTLS_Result tls_stream_eof(GNIO_Conn * c) {
-  if (c->suspended) {
+  if (hs_suspended(c)) {
     gcu_atomic_size_fetch_add(&forbidden_calls, 1);
   }
   return gtls_conn_stream_eof(c->tls);
+}
+
+/*
+ * A post-handshake authentication asked for through
+ * gnio_conn_tls_request_client_auth() whose outcome tls now reports is told
+ * to the protocol, once. Returns the status told, or
+ * GTLS_CLIENT_AUTH_PENDING when nothing was (none asked for, not decided,
+ * or the connection has ended).
+ */
+static GTLS_ClientAuthStatus pha_notify(GNIO_Conn * c) {
+  if (!c->pha_pending || !c->tls || c->ended) {
+    return GTLS_CLIENT_AUTH_PENDING;
+  }
+  GTLS_ClientAuthStatus st = GTLS_CLIENT_AUTH_NOT_REQUESTED;
+  if (gtls_conn_client_auth(c->tls, &st, NULL) != GTLS_OK
+      || st == GTLS_CLIENT_AUTH_PENDING) {
+    return GTLS_CLIENT_AUTH_PENDING;
+  }
+  c->pha_pending = false;
+  if (c->h.on_tls_client_auth) {
+    c->h.on_tls_client_auth(c, c->ctx, st);
+  }
+  return st;
 }
 
 /*
@@ -755,6 +793,14 @@ static GTLS_Result tls_stream_eof(GNIO_Conn * c) {
 static void tls_fail(GNIO_Conn * c, GTLS_Result r) {
   if (c->ended) {
     return;
+  }
+  // A refusal of the certificate a post-handshake request asked for is told
+  // before the connection ends, which is the last thing the protocol hears.
+  if (c->pha_pending) {
+    (void)pha_notify(c);
+    if (c->ended) {
+      return;
+    }
   }
   // GTLS_ERR_FAILED is a later call on a connection tls had already failed:
   // the reason is the one that failed it.
@@ -830,8 +876,10 @@ static bool tls_seal(GNIO_Conn * c) {
       return true;
     }
   }
-  // A suspension is part of the handshake (tls_ready is false through it),
-  // so a shutdown asked for then waits for the guard above, not here.
+  // A suspension of the handshake (tls_ready is false through it) makes a
+  // shutdown asked for then wait for the guard above, not here; one begun
+  // after the handshake leaves the connection connected, and tls takes the
+  // close.
   if (c->shut_requested && c->out_len == 0 && !c->notify_sent
       && !c->truncating) {
     GTLS_Result r = tls_close(c);
@@ -1078,7 +1126,7 @@ static bool tls_renegotiated(GNIO_Conn * c) {
  */
 static bool tls_peer_eof(GNIO_Conn * c) {
   c->t_eof_done = true;
-  if (c->suspended || !c->tls_ready) {
+  if (hs_suspended(c) || !c->tls_ready) {
     end_conn(c, GNIO_END_CLOSED);
     return true;
   }
@@ -1154,6 +1202,7 @@ static bool tls_in(GNIO_Conn * c) {
     (void)gtls_conn_revocation_wanted(c->tls, &w, &wants);
     if (wants > 0) {
       c->suspended = true;
+      c->susp_connected = c->tls_ready;
       if (c->fetcher.start) {
         c->fetcher.start(c->fetcher.ctx, c, c->tls);
       }
@@ -1177,7 +1226,7 @@ static bool tls_in(GNIO_Conn * c) {
     return true;
   }
   // Discarding, in a staged close, once nothing needs tls to read on.
-  bool discarding = c->lingering && c->tls_ready && !c->suspended;
+  bool discarding = c->lingering && c->tls_ready && !hs_suspended(c);
   if (c->tls_ready && !c->paused && !discarding && !c->eof_pending
       && !c->read_eof && !c->truncated) {
     size_t n = 0;
@@ -1189,6 +1238,38 @@ static bool tls_in(GNIO_Conn * c) {
     }
     if (r == GTLS_ERR_CLOSED) {
       // The peer's close_notify, after everything it sent before.
+      c->eof_pending = true;
+      return true;
+    }
+    if (r != GTLS_OK) {
+      tls_fail(c, r);
+      return true;
+    }
+  }
+  // A post-handshake authentication is pending and the protocol has paused
+  // reading: the client's answer may sit behind more plaintext than tls
+  // will hold, so tls's plaintext moves into `phold`, which the protocol is
+  // given when it resumes, up to the holding read's bound. Past it the
+  // answer waits for the protocol, or for its own clock: the one thing that
+  // bounds what a client may send ahead of it.
+  if (c->pha_pending && c->tls_ready && c->paused && !discarding
+      && !c->eof_pending && !c->read_eof && !c->truncated
+      && c->held < c->hold_cap) {
+    if (c->phold_cap == 0 && !phold_grow(c)) {
+      end_conn(c, GNIO_END_OOM);
+      return true;
+    }
+    size_t room = c->hold_cap - c->held;
+    if (room > c->phold_cap - c->held) {
+      room = c->phold_cap - c->held;
+    }
+    size_t n = 0;
+    GTLS_Result r = gtls_conn_read(c->tls, c->phold + c->held, room, &n);
+    if (r == GTLS_OK && n > 0 && n <= room) {
+      c->held += n;
+      return true;
+    }
+    if (r == GTLS_ERR_CLOSED) {
       c->eof_pending = true;
       return true;
     }
@@ -1277,6 +1358,21 @@ static void pump(GNIO_Conn * c) {
     // Ahead of every delivery: nothing the same read brought comes first.
     if (tls_renegotiated(c)) {
       continue;
+    }
+    // So is the outcome of a post-handshake authentication: what follows the
+    // client's answer is read and delivered after the protocol has heard it.
+    if (c->pha_pending) {
+      GTLS_ClientAuthStatus st = pha_notify(c);
+      if (st == GTLS_CLIENT_AUTH_REFUSED && !c->ended) {
+        // tls fails a connection it refuses, which tls_fail has already
+        // ended; one it reports refused and did not fail ends here.
+        c->tls_failed = true;
+        end_conn(c, GNIO_END_TLS_FAILED);
+        break;
+      }
+      if (st != GTLS_CLIENT_AUTH_PENDING) {
+        continue;
+      }
     }
     if (!c->paused && c->held > 0) {
       size_t n = c->held;
@@ -1540,7 +1636,7 @@ static GNIO_Result close_in_stages(GNIO_Conn * c, uint64_t linger_ms,
   // counted, as every byte from here on is.
   c->linger_seen = c->held;
   c->held = 0;
-  if (c->tls && c->tls_ready && !c->suspended) {
+  if (c->tls && c->tls_ready && !hs_suspended(c)) {
     // Ciphertext not yet fed is discarded with the rest.
     c->linger_seen = sat_add(c->linger_seen, c->cin);
     c->cin = 0;
@@ -1921,6 +2017,21 @@ GNIO_Result gnio_conn_start_tls(GNIO_Conn * c, GNIO_TlsEndpoint * endpoint,
   return leave(c) ? GNIO_ERR_CANCELLED : result;
 }
 
+GNIO_Result gnio_conn_tls_request_client_auth(GNIO_Conn * c,
+    GTLS_ClientAuthMode mode, GTLS_Result * result) {
+  if (!c || !result || !c->started || c->ended || !c->tls || !c->tls_ready
+      || c->tls_failed || c->lingering) {
+    return GNIO_ERR_INVALID;
+  }
+  enter(c);
+  GTLS_Result r = gtls_conn_request_client_auth(c->tls, mode);
+  *result = r;
+  if (r == GTLS_OK) {
+    c->pha_pending = true;
+  }
+  return leave(c) ? GNIO_ERR_CANCELLED : GNIO_OK;
+}
+
 GNIO_Result gnio_conn_tls_resume(GNIO_Conn * c) {
   if (!c || c->ended || !c->tls || !c->suspended) {
     return GNIO_ERR_INVALID;
@@ -1931,6 +2042,7 @@ GNIO_Result gnio_conn_tls_resume(GNIO_Conn * c) {
     return GNIO_ERR_INVALID;
   }
   c->suspended = false;
+  c->susp_connected = false;
   enter(c);
   if (r != GTLS_OK) {
     tls_fail(c, r);

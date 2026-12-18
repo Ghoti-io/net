@@ -2368,12 +2368,12 @@ done
 plant eof-while-suspended src/conn/conn.c testTls_suspension \
   'TlsSuspension.PeerEofEndsWithoutStreamEof' \
   'assert: tests/unit/test_tls_suspension.cpp: ghotiio_net_0_gnio_conn_tls_forbidden_calls() == before' \
-  '  if (c->suspended || !c->tls_ready) {
+  '  if (hs_suspended(c) || !c->tls_ready) {
     end_conn(c, GNIO_END_CLOSED);' \
-  '  if (c->suspended) {
+  '  if (hs_suspended(c)) {
     (void)tls_stream_eof(c);
   }
-  if (c->suspended || !c->tls_ready) {
+  if (hs_suspended(c) || !c->tls_ready) {
     end_conn(c, GNIO_END_CLOSED);'
 
 # Nothing is read while a revocation fetch is open.
@@ -2726,12 +2726,12 @@ plant fuzz-tls-context-leak src/conn/conn.c fuzz-replay 'context released' \
 plant fuzz-tls-forbidden-call src/conn/conn.c fuzz-replay \
   'forbidden call while suspended' \
   'assert: fuzz_net_tls: invariant: forbidden call while suspended' \
-  '  if (c->suspended || !c->tls_ready) {
+  '  if (hs_suspended(c) || !c->tls_ready) {
     end_conn(c, GNIO_END_CLOSED);' \
-  '  if (c->suspended) {
+  '  if (hs_suspended(c)) {
     (void)tls_stream_eof(c);
   }
-  if (c->suspended || !c->tls_ready) {
+  if (hs_suspended(c) || !c->tls_ready) {
     end_conn(c, GNIO_END_CLOSED);'
 
 plant fuzz-tls-output-bound src/conn/conn.c fuzz-replay 'output bound' \
@@ -3312,6 +3312,40 @@ plant dialed-connection-never-freed src/conn/conn.c testDial_loop \
   'assert: tests/unit/test_dial_loop.cpp: Value of: loop.until( [&] { return ghotiio_net_0_gnio_server_destroy(other, nullptr) == GNIO_OK; })' \
   '  if (c->driven && !c->driver.caller_owns) {' \
   '  if (c->driven) {'
+
+# The request for a post-handshake authentication reaches tls.
+plant net-pha-passthrough-dropped src/conn/conn.c testTls_pha \
+  'TlsPha.TheRequestIsTlssOwnAnswer' \
+  'assert: tests/unit/test_tls_pha.cpp: p.status() == GTLS_CLIENT_AUTH_PENDING' \
+  '  GTLS_Result r = gtls_conn_request_client_auth(c->tls, mode);' \
+  '  GTLS_Result r = GTLS_OK; (void)mode;'
+
+# A suspension begun after the handshake is a connected connection's: the
+# peer's end of stream is not the handshake's close.
+plant net-eof-ends-connected src/conn/conn.c testTls_pha \
+  'TlsPha.ASuspensionAfterTheHandshakeLeavesTheConnectionConnected' \
+  'assert: tests/unit/test_tls_pha.cpp: p.r.end_reason == GNIO_END_TLS_TRUNCATED' \
+  '  if (hs_suspended(c) || !c->tls_ready) {
+    end_conn(c, GNIO_END_CLOSED);' \
+  '  if (c->suspended || !c->tls_ready) {
+    end_conn(c, GNIO_END_CLOSED);'
+
+# The protocol is told the outcome of a post-handshake authentication.
+plant net-pha-no-notify src/conn/conn.c testTls_pha \
+  'TlsPha.TheOutcomeIsToldOnceAfterTheAnswer' \
+  'assert: tests/unit/test_tls_pha.cpp: p.r.told.size() == 1u' \
+  '  if (c->h.on_tls_client_auth) {
+    c->h.on_tls_client_auth(c, c->ctx, st);
+  }' \
+  '  (void)c->h.on_tls_client_auth;'
+
+# While a request is outstanding and the protocol has paused reading, the
+# plaintext in front of the client's answer is moved out of tls's way.
+plant net-pha-reads-paused src/conn/conn.c testTls_pha \
+  'TlsPha.TheAnswerBehindPipelinedDataIsReachedWhilePaused' \
+  'assert: tests/unit/test_tls_pha.cpp: p.r.told.size() == 1u' \
+  '      && c->held < c->hold_cap) {' \
+  '      && c->held < c->hold_cap && false) {'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2

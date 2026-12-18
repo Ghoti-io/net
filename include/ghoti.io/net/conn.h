@@ -339,6 +339,24 @@ typedef struct GNIO_ConnHandler {
    * connection, one past the cap included. May be NULL.
    */
   void (*on_tls_renegotiation)(GNIO_Conn * conn, void * ctx);
+  /**
+   * A post-handshake authentication asked for with
+   * gnio_conn_tls_request_client_auth() has an outcome: @p status is
+   * ::GTLS_CLIENT_AUTH_AUTHENTICATED, ::GTLS_CLIENT_AUTH_DECLINED or
+   * ::GTLS_CLIENT_AUTH_REFUSED. Called once for each request that is
+   * decided, on the loop thread, after the answer has been taken and before
+   * anything that followed it is read: plaintext `tls` held when the answer
+   * completed is delivered after this call, and may have preceded the
+   * answer on the wire. gnio_conn_tls_peer_chain(), gnio_conn_tls_client_auth()
+   * and gnio_conn_tls_revocation() report the new identity from here on.
+   * After a refusal the connection ends with ::GNIO_END_TLS_FAILED once this
+   * returns. Not called for a request the connection's end abandons (a
+   * Finished that failed to verify leaves ::GTLS_CLIENT_AUTH_PENDING and
+   * fails the connection), nor for a connection that ended first.
+   * May be NULL.
+   */
+  void (*on_tls_client_auth)(GNIO_Conn * conn, void * ctx,
+      GTLS_ClientAuthStatus status);
 } GNIO_ConnHandler;
 
 /**
@@ -824,7 +842,8 @@ GNIO_API GNIO_Result gnio_conn_start_tls(GNIO_Conn * conn,
     GNIO_TlsEndpoint * endpoint, const GNIO_TlsStart * start);
 
 /**
- * @brief Resume a handshake suspended for revocation evidence, once the
+ * @brief Resume a handshake suspended for revocation evidence (or a
+ *        post-handshake authentication's check), once the
  *        fetcher has answered every want (`gtls_conn_revocation_answer()`)
  *        or marked it unavailable.
  *
@@ -838,6 +857,35 @@ GNIO_API GNIO_Result gnio_conn_start_tls(GNIO_Conn * conn,
  *         ::GNIO_ERR_CANCELLED.
  */
 GNIO_API GNIO_Result gnio_conn_tls_resume(GNIO_Conn * conn);
+
+/**
+ * @brief Ask the client for a certificate after the handshake (TLS 1.3, a
+ *        server; `gtls_conn_request_client_auth()`).
+ *
+ * A pass-through, on the connection's loop thread: @p result is what `tls`
+ * says, with the meanings its header gives (::GTLS_ERR_UNSUPPORTED when the
+ * client did not offer the extension or ALPN selected `h2`,
+ * ::GTLS_ERR_INVALID for TLS 1.2 or a context that does not allow it, an
+ * outstanding request or an authenticated client, ::GTLS_ERR_LIMIT past the
+ * context's bound or for lack of output room, and so on). The request is
+ * written out by the call. While it is outstanding the connection goes on
+ * reading and feeding `tls` whatever the protocol's pause (plaintext `tls`
+ * would not hold is kept for the protocol, up to the holding bound), so the
+ * client's answer stays reachable; the outcome is `on_tls_client_auth`. A
+ * revocation check of the answer that waits for a fetcher suspends the
+ * connection while it stays connected: reading, writing and closing go on,
+ * and only the identity is withheld; gnio_conn_tls_resume() ends it.
+ *
+ * @param conn The connection.
+ * @param mode ::GTLS_CLIENT_AUTH_REQUEST or ::GTLS_CLIENT_AUTH_REQUIRE.
+ * @param result Receives tls's result when ::GNIO_OK is returned.
+ * @return ::GNIO_OK (tls was asked; read @p result); ::GNIO_ERR_INVALID (a
+ *         NULL argument, a connection not started, ended, closing, failed,
+ *         without TLS, or whose handshake has not completed);
+ *         ::GNIO_ERR_CANCELLED.
+ */
+GNIO_API GNIO_Result gnio_conn_tls_request_client_auth(GNIO_Conn * conn,
+    GTLS_ClientAuthMode mode, GTLS_Result * result);
 
 /** @brief Whether gnio_conn_start_tls() took the connection. NULL gives
  *         false. */

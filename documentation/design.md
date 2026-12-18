@@ -1113,12 +1113,27 @@ handshake has completed; `on_drain` waits for it too, and comes once
 after `on_tls_ready`). The peer's end of stream during the handshake ends
 the connection with `GNIO_END_CLOSED`, abortively, and neither `on_open`
 nor `on_tls_ready` is called: the handshake cannot complete without the
-peer, and a FIN carries no `close_notify` to answer. During a revocation
-suspension after the handshake (a client certificate checked
-post-handshake) the end is the same, and a request the peer sent before its
-FIN is dropped with the connection, since nothing is delivered until the
-verdict; net offers no post-handshake authentication today, so this case is
-not reachable yet, and is stated so that it is decided when it is. The transport is read and fed to
+peer, and a FIN carries no `close_notify` to answer. A revocation
+suspension begun after the handshake (a client certificate checked by a
+post-handshake authentication) is not the handshake's: the connection is
+connected, its peer's end of stream is the ordinary one, and the connection
+ends in the ordinary way, with the `close_notify` it owes; what the peer sent
+before its FIN waits in `tls` for the verdict, as it does for any suspension.
+
+**Post-handshake authentication.** `gnio_conn_tls_request_client_auth`
+passes a request for the client's certificate to `tls` and returns `tls`'s own
+result in its out-parameter (`GNIO_ERR_INVALID` for a connection with no
+completed TLS, a failed or lingering one). The outcome comes to
+`on_tls_client_auth` once, after the answer is processed and before anything
+the client sent after it is delivered: authenticated, declined, or refused.
+A refusal is told before the connection's end. A connection that ends before
+an answer tells nothing. While a request is outstanding and the protocol has
+paused reading, the connection still moves the plaintext `tls` holds into
+its own hold buffer (at most `hold_bytes`), because `tls` takes a following
+record only while a record's worth of room is left in its application
+buffer, and the client's answer may sit behind pipelined data; past that the
+answer waits for the protocol, or for the clock the request was made under.
+The transport is read and fed to
 `tls` whatever the protocol's pause, so that a protocol paused before its
 greeting cannot stall its own handshake; when `tls` takes fewer bytes than
 offered, the rest is kept and the transport is not read again until `tls`

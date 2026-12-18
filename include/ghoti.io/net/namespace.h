@@ -136,6 +136,7 @@
 #define gnio_conn_tls_identity GHOTIIO_NET(gnio_conn_tls_identity)
 #define gnio_conn_tls_local_certificate GHOTIIO_NET(gnio_conn_tls_local_certificate)
 #define gnio_conn_tls_peer_chain GHOTIIO_NET(gnio_conn_tls_peer_chain)
+#define gnio_conn_tls_request_client_auth GHOTIIO_NET(gnio_conn_tls_request_client_auth)
 #define gnio_conn_tls_resume GHOTIIO_NET(gnio_conn_tls_resume)
 #define gnio_conn_tls_revocation GHOTIIO_NET(gnio_conn_tls_revocation)
 #define gnio_conn_tls_server_name GHOTIIO_NET(gnio_conn_tls_server_name)
