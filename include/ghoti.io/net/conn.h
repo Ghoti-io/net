@@ -871,7 +871,12 @@ GNIO_API GNIO_Result gnio_conn_tls_resume(GNIO_Conn * conn);
  * written out by the call. While it is outstanding the connection goes on
  * reading and feeding `tls` whatever the protocol's pause (plaintext `tls`
  * would not hold is kept for the protocol, up to the holding bound), so the
- * client's answer stays reachable; the outcome is `on_tls_client_auth`. A
+ * client's answer stays reachable behind about 64 KiB of application data
+ * sent ahead of it (48 KiB held by `tls`, `hold_bytes` by the connection)
+ * and waits for the protocol to read behind more; the outcome is
+ * `on_tls_client_auth`, told before the plaintext held behind the answer is
+ * delivered, so that plaintext is the new identity's to parse, and a
+ * protocol that serves several users on one connection must not ask. A
  * revocation check of the answer that waits for a fetcher suspends the
  * connection while it stays connected: reading, writing and closing go on,
  * and only the identity is withheld; gnio_conn_tls_resume() ends it.

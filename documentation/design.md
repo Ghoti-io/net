@@ -1131,8 +1131,21 @@ an answer tells nothing. While a request is outstanding and the protocol has
 paused reading, the connection still moves the plaintext `tls` holds into
 its own hold buffer (at most `hold_bytes`), because `tls` takes a following
 record only while a record's worth of room is left in its application
-buffer, and the client's answer may sit behind pipelined data; past that the
-answer waits for the protocol, or for the clock the request was made under.
+buffer, and the client's answer may sit behind pipelined data. The figure
+is the one a client can rely on: `tls` holds up to 48 KiB of its 64 KiB
+application buffer ahead of a following record, and the connection 16 KiB
+(`hold_bytes`, its default), so an answer is reached behind about 64 KiB of
+application data the client sent first, with the protocol paused, and not
+behind much more (the tests send 60,000 and 70,000 bytes ahead). Past that
+the answer waits for the protocol to read, or for the clock the request was
+made under, which ends a client that sends more than it can be answered
+behind; a protocol that pipelines should keep reading. The outcome is told
+before the held plaintext is delivered, so a protocol that parses what it
+held after the outcome parses it under the new identity, though the client
+sent it first: a request pipelined behind the one that asked takes the
+identity of the answer, which is the same peer's. A gateway that carries
+several users' requests on one connection must not use post-handshake
+authentication, because the identity it establishes is the connection's.
 The transport is read and fed to
 `tls` whatever the protocol's pause, so that a protocol paused before its
 greeting cannot stall its own handshake; when `tls` takes fewer bytes than

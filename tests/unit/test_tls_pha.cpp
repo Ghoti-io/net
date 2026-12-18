@@ -57,7 +57,8 @@ struct Pha {
   GNIO_ScriptFetcher * f = nullptr;
   Pha(bool client_offers = true, bool client_cert = true,
       bool policy_refuses = false, bool revocation = false,
-      GNIO_ScriptFetchMode mode = GNIO_SCRIPT_FETCH_NEVER) {
+      GNIO_ScriptFetchMode mode = GNIO_SCRIPT_FETCH_NEVER,
+      bool complete = true) {
     GNIO_TlsRef * trust = nullptr;
     EXPECT_EQ(gnio_tls_ref_create(nullptr, pki().trust, nullptr, nullptr,
         &trust), GNIO_OK);
@@ -86,7 +87,9 @@ struct Pha {
         client_cert));
     c->step(n);
     EXPECT_EQ(start_tls(n, e), GNIO_OK);
-    exchange(n, *c);
+    if (complete) {
+      exchange(n, *c);
+    }
   }
   ~Pha() {
     gnio_conn_destroy(n.conn);
@@ -281,6 +284,9 @@ TEST(TlsPha, WhatIsKeptWhilePausedIsBounded) {
   EXPECT_TRUE(p.r.told.empty());
   EXPECT_TRUE(p.r.data.empty());
   EXPECT_LT(gnio_budget_in_use(p.n.budget), 400000u);
+  // What the connection keeps for the protocol is exactly its holding bound
+  // (`hold_bytes`): full, and not a byte past it.
+  EXPECT_EQ(gnio_conn_held(p.n.conn), p.n.limits.hold_bytes);
   EXPECT_FALSE(p.r.ended);
 }
 
@@ -361,6 +367,109 @@ TEST(TlsPha, AnAnsweredFetchGivesTheVerdict) {
   p.c->write("after");
   exchange(p.n, *p.c);
   EXPECT_EQ(p.r.data, "after");
+}
+
+// The call is refused, with nothing changed, before the handshake has
+// completed; the same connection takes it once it has.
+TEST(TlsPha, ARequestIsRefusedBeforeTheHandshakeHasCompleted) {
+  GTLS_Result res = GTLS_OK;
+  Pha p(true, true, false, false, GNIO_SCRIPT_FETCH_NEVER, false);
+  ASSERT_TRUE(gnio_conn_tls_handshaking(p.n.conn));
+  EXPECT_EQ(gnio_conn_tls_request_client_auth(p.n.conn,
+      GTLS_CLIENT_AUTH_REQUEST, &res), GNIO_ERR_INVALID);
+  exchange(p.n, *p.c);
+  ASSERT_FALSE(gnio_conn_tls_handshaking(p.n.conn));
+  // The refusal left nothing pending: a request now is the first.
+  EXPECT_EQ(p.status(), GTLS_CLIENT_AUTH_NOT_REQUESTED);
+  EXPECT_EQ(p.ask(), GTLS_OK);
+}
+
+// ... and once the connection is closing, with nothing changed.
+TEST(TlsPha, ARequestIsRefusedOnAConnectionThatIsClosing) {
+  GTLS_Result res = GTLS_OK;
+  Pha p;
+  ASSERT_EQ(gnio_conn_close_staged(p.n.conn, 1000, 65536), GNIO_OK);
+  ASSERT_FALSE(p.r.ended) << "the close has not finished";
+  EXPECT_EQ(gnio_conn_tls_request_client_auth(p.n.conn,
+      GTLS_CLIENT_AUTH_REQUEST, &res), GNIO_ERR_INVALID);
+  EXPECT_EQ(p.status(), GTLS_CLIENT_AUTH_NOT_REQUESTED);
+}
+
+// A staged close that begins with a request outstanding ends as any staged
+// close does, and the protocol, which closed, is told nothing of it.
+TEST(TlsPha, AStagedCloseWithARequestPendingEndsInTheOrdinaryWayAndTellsNothing) {
+  Pha p;
+  ASSERT_EQ(p.ask(), GTLS_OK);
+  ASSERT_EQ(gnio_conn_close_staged(p.n.conn, 1000, 65536), GNIO_OK);
+  exchange(p.n, *p.c);
+  ASSERT_EQ(gnio_script_fin(p.n.script), GNIO_OK);
+  p.n.run();
+  ASSERT_EQ(gnio_script_advance(p.n.script, 5000), GNIO_OK);
+  p.n.run();
+  ASSERT_TRUE(p.r.ended);
+  EXPECT_EQ(p.r.end_reason, GNIO_END_CLOSED);
+  EXPECT_TRUE(p.r.told.empty());
+  EXPECT_EQ(p.r.callbacks_after_end, 0u);
+}
+
+// The handshake's deadline is the handshake's: a revocation wait that
+// begins after it is not under it.
+TEST(TlsPha, TheHandshakeDeadlineDoesNotApplyToASuspensionAfterIt) {
+  Pha p(true, true, false, true, GNIO_SCRIPT_FETCH_NEVER);
+  ASSERT_EQ(p.ask(), GTLS_OK);
+  for (int i = 0; i < 50 && gnio_script_fetcher_counts(p.f).starts == 0; i++) {
+    p.n.run();
+    p.c->step(p.n);
+  }
+  ASSERT_EQ(gnio_script_fetcher_counts(p.f).starts, 1u);
+  // Three times the default handshake bound.
+  ASSERT_EQ(gnio_script_advance(p.n.script, 30000), GNIO_OK);
+  p.n.run();
+  EXPECT_FALSE(p.r.ended);
+  EXPECT_EQ(p.status(), GTLS_CLIENT_AUTH_PENDING);
+}
+
+// The outcome is told before what the client sent ahead of its answer and
+// the protocol held back (a pause): a protocol that parses what follows
+// takes the new identity for it. See `on_tls_client_auth`.
+TEST(TlsPha, TheOutcomeIsToldBeforeWhatWasHeldBehindTheAnswer) {
+  Pha p;
+  ASSERT_EQ(gnio_conn_pause_read(p.n.conn), GNIO_OK);
+  ASSERT_EQ(p.ask(), GTLS_OK);
+  send_ahead(p, 5000, 'x');
+  exchange(p.n, *p.c);
+  ASSERT_EQ(p.r.told.size(), 1u);
+  ASSERT_TRUE(p.r.data.empty());
+  ASSERT_EQ(gnio_conn_resume_read(p.n.conn), GNIO_OK);
+  exchange(p.n, *p.c);
+  EXPECT_EQ(p.r.data.size(), 5000u);
+  const std::string pha =
+      "pha:" + std::to_string(static_cast<int>(GTLS_CLIENT_AUTH_AUTHENTICATED));
+  auto at = [&](const std::string & e) {
+    return std::find(p.r.events.begin(), p.r.events.end(), e) -
+        p.r.events.begin();
+  };
+  EXPECT_LT(at(pha), at("data"));
+}
+
+// Just past what tls and the connection can hold between them (48 KiB of
+// tls's 64 KiB, which takes a following record only while a record's worth
+// of room is left, and the 16 KiB `hold_bytes`: about 64 KiB), the answer
+// is not reached while the protocol stays paused, and is once it reads.
+TEST(TlsPha, AnAnswerBehindMoreThanTheBuffersHoldWaitsForTheProtocol) {
+  Pha p;
+  ASSERT_EQ(gnio_conn_pause_read(p.n.conn), GNIO_OK);
+  ASSERT_EQ(p.ask(), GTLS_OK);
+  send_ahead(p, 70000, 'x');
+  exchange(p.n, *p.c);
+  EXPECT_TRUE(p.r.told.empty()) << "reached with the protocol paused";
+  EXPECT_EQ(gnio_conn_held(p.n.conn), p.n.limits.hold_bytes);
+  EXPECT_FALSE(p.r.ended);
+  ASSERT_EQ(gnio_conn_resume_read(p.n.conn), GNIO_OK);
+  exchange(p.n, *p.c);
+  EXPECT_EQ(p.r.data.size(), 70000u);
+  ASSERT_EQ(p.r.told.size(), 1u) << "the answer was lost behind the data";
+  EXPECT_EQ(p.r.told[0], GTLS_CLIENT_AUTH_AUTHENTICATED);
 }
 
 int main(int argc, char ** argv) {

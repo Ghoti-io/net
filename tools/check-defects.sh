@@ -3347,6 +3347,66 @@ plant net-pha-reads-paused src/conn/conn.c testTls_pha \
   '      && c->held < c->hold_cap) {' \
   '      && c->held < c->hold_cap && false) {'
 
+# A request taken before the handshake has completed.
+plant net-pha-before-ready src/conn/conn.c testTls_pha \
+  'TlsPha.ARequestIsRefusedBeforeTheHandshakeHasCompleted' \
+  'assert: tests/unit/test_tls_pha.cpp: ghotiio_net_0_gnio_conn_tls_request_client_auth(p.n.conn, GTLS_CLIENT_AUTH_REQUEST, &res) == GNIO_ERR_INVALID' \
+  '  if (!c || !result || !c->started || c->ended || !c->tls || !c->tls_ready
+      || c->tls_failed || c->lingering) {' \
+  '  if (!c || !result || !c->started || c->ended || !c->tls
+      || c->tls_failed || c->lingering) {'
+
+# A request taken on a connection that is closing.
+plant net-pha-while-closing src/conn/conn.c testTls_pha \
+  'TlsPha.ARequestIsRefusedOnAConnectionThatIsClosing' \
+  'assert: tests/unit/test_tls_pha.cpp: ghotiio_net_0_gnio_conn_tls_request_client_auth(p.n.conn, GTLS_CLIENT_AUTH_REQUEST, &res) == GNIO_ERR_INVALID' \
+  '      || c->tls_failed || c->lingering) {' \
+  '      || c->tls_failed) {'
+
+# A staged close that still reads the answer to a request and tells the
+# protocol, which has closed.
+plant net-pha-staged-close-tells src/conn/conn.c testTls_pha \
+  'TlsPha.AStagedCloseWithARequestPendingEndsInTheOrdinaryWayAndTellsNothing' \
+  'assert: tests/unit/test_tls_pha.cpp: p.r.end_reason == GNIO_END_CLOSED' \
+  '  bool discarding = c->lingering && c->tls_ready && !hs_suspended(c);' \
+  '  bool discarding = false;'
+
+# The handshake's deadline applied to a suspension after the handshake.
+plant net-pha-deadline-applies src/conn/conn.c testTls_pha \
+  'TlsPha.TheHandshakeDeadlineDoesNotApplyToASuspensionAfterIt' \
+  'assert: tests/unit/test_tls_pha.cpp: Value of: p.r.ended' \
+  '  if (c->tls && !c->tls_ready && !c->hs_armed_now && now >= c->hs_deadline) {' \
+  '  if (c->tls && (!c->tls_ready || c->suspended) && !c->hs_armed_now
+      && now >= c->hs_deadline) {' \
+  '  c->hs_deadline = GNIO_NEVER;
+  if (c->hs_counted) {' \
+  '  if (c->hs_counted) {'
+
+# The outcome told after the plaintext the protocol held back.
+plant net-pha-outcome-after-data src/conn/conn.c testTls_pha \
+  'TlsPha.TheOutcomeIsToldBeforeWhatWasHeldBehindTheAnswer' \
+  'assert: tests/unit/test_tls_pha.cpp: p.r.told.size() == 1u' \
+  '    if (c->pha_pending) {
+      GTLS_ClientAuthStatus st = pha_notify(c);' \
+  '    if (c->pha_pending && c->held == 0) {
+      GTLS_ClientAuthStatus st = pha_notify(c);'
+
+# The pause's drain allowed eight times the holding bound.
+plant net-pha-hold-unbounded src/conn/conn.c testTls_pha \
+  'TlsPha.WhatIsKeptWhilePausedIsBounded' \
+  'assert: tests/unit/test_tls_pha.cpp: ghotiio_net_0_gnio_conn_held(p.n.conn) == p.n.limits.hold_bytes' \
+  '      && c->held < c->hold_cap) {' \
+  '      && c->held < 8 * c->hold_cap) {' \
+  '    size_t room = c->hold_cap - c->held;
+    if (room > c->phold_cap - c->held) {
+      room = c->phold_cap - c->held;
+    }' \
+  '    if (c->held == c->phold_cap && !phold_grow(c)) {
+      end_conn(c, GNIO_END_OOM);
+      return true;
+    }
+    size_t room = c->phold_cap - c->held;'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1
