@@ -2265,8 +2265,8 @@ plant truncated-reply-dropped src/conn/conn.c testTls_wrap \
 plant truncated-ends-before-reply-sent src/conn/conn.c testTls_wrap \
   'TlsWrap.ATruncatedStreamEndsOnlyOnceTheReplyIsSent' \
   'assert: tests/unit/test_tls_wrap.cpp: Value of: s.r.ended' \
-  '    if (c->truncated && c->held == 0 && !output_waiting(c)) {' \
-  '    if (c->truncated && c->held == 0) {'
+  '        && !output_waiting(c)) {' \
+  '        ) {'
 
 # The transport is read only while the protocol reads, the handshake too.
 plant tls-stalled-by-backpressure src/conn/conn.c testTls_wrap \
@@ -3406,6 +3406,116 @@ plant net-pha-hold-unbounded src/conn/conn.c testTls_pha \
       return true;
     }
     size_t room = c->phold_cap - c->held;'
+
+# TLS early data. Behind the ordinary bytes: read out of tls only once nothing
+# else moves.
+plant early-net-after-data src/conn/conn.c testTls_early \
+  'TlsEarly.APauseHoldsThemAndTheyComeFirstWhenReadingResumes' \
+  'assert: tests/unit/test_tls_early.cpp: t.r.first("data") == 1 + t.r.pieces.size()' \
+  '    if (tls_early(c)) {
+      continue;
+    }
+' \
+  '' \
+  'if (c->tls ? tls_in(c) : (c->may_read && read_once(c))) {' \
+  'if (c->tls ? (tls_in(c) || tls_early(c)) : (c->may_read && read_once(c))) {'
+
+# The member set, and the bytes of the handshake go the ordinary way.
+plant early-net-ordinary-path src/conn/conn.c testTls_early \
+  'TlsEarly.TheMemberTakesThemBeforeOnOpenAndOrdinaryBytesFollow' \
+  'assert: tests/unit/test_tls_early.cpp: t.r.early == early' \
+  '  if (c->h.on_early_data) {
+    c->h.on_early_data' \
+  '  if (c->h.on_early_data && c->tls_ready) {
+    c->h.on_early_data'
+
+# Without the member, delivered before the handshake has finished.
+plant early-net-default-early src/conn/conn.c testTls_early \
+  'TlsEarly.WithoutTheMemberTheyComeThroughOnDataAfterOnOpen' \
+  'assert: tests/unit/test_tls_early.cpp: t.r.first("open") == 0u' \
+  '
+      || (!c->h.on_early_data && !c->tls_ready)' \
+  ''
+
+# One piece delivered, and ordinary data read while more early bytes wait.
+plant early-net-read-before-drain src/conn/conn.c testTls_early \
+  'TlsEarly.APauseHoldsThemAndTheyComeFirstWhenReadingResumes' \
+  'assert: tests/unit/test_tls_early.cpp: t.r.first("data") == 1 + t.r.pieces.size()' \
+  '    c->h.on_data(c, c->ctx, c->pbuf, n);
+  }
+  return true;
+}' \
+  '    c->h.on_data(c, c->ctx, c->pbuf, n);
+  }
+  return gtls_conn_early_pending(c->tls) == 0;
+}'
+
+plant early-net-uncounted src/conn/conn.c testTls_early \
+  'TlsEarly.TheReadRateCountsThemOnce' \
+  'assert: tests/unit/test_tls_early.cpp: Value of: t.r.ended' \
+  '  tracker_bytes(&c->rd, now_ms(c), n);
+  if (c->h.on_early_data) {' \
+  '  if (c->h.on_early_data) {'
+plant early-net-doublecount src/conn/conn.c testTls_early \
+  'TlsEarly.TheReadRateCountsThemOnce' \
+  'assert: tests/unit/test_tls_early.cpp: Value of: t.r.ended' \
+  '  tracker_bytes(&c->rd, now_ms(c), n);
+  if (c->h.on_early_data) {' \
+  '  tracker_bytes(&c->rd, now_ms(c), n);
+  tracker_bytes(&c->rd, now_ms(c), n);
+  if (c->h.on_early_data) {'
+
+# Every piece handed over at once, whatever the protocol did inside one.
+plant early-net-after-end src/conn/conn.c testTls_early \
+  'TlsEarly.AConnectionClosedInsideTheCallGetsNoFurtherOne' \
+  'assert: tests/unit/test_tls_early.cpp: t.r.pieces.size() == 1u' \
+  '    c->h.on_early_data(c, c->ctx, c->pbuf, n);' \
+  '    do {
+      c->h.on_early_data(c, c->ctx, c->pbuf, n);
+    } while (gtls_conn_read_early(c->tls, c->pbuf, c->hold_cap, &n) == GTLS_OK
+        && n > 0);'
+
+# Unread early bytes forgotten, where the connection counts what it holds.
+plant early-net-held src/conn/conn.c testTls_early \
+  'TlsEarly.APauseHoldsThemAndTheyComeFirstWhenReadingResumes' \
+  'assert: tests/unit/test_tls_early.cpp: ghotiio_net_0_gnio_conn_held(t.n.conn) == early.size()' \
+  'return c && !c->ended ? c->held + early_unread(c) : 0;' \
+  'return c && !c->ended ? c->held : 0;'
+plant early-net-hangup-held src/conn/conn.c testTls_early \
+  'TlsEarly.APeerThatGoesWhilePausedIsReportedWithThemHeld' \
+  'assert: tests/unit/test_tls_early.cpp: t.r.count("hangup:40") == 1u' \
+  'c->h.on_hangup(c, c->ctx, c->held + early_unread(c));' \
+  'c->h.on_hangup(c, c->ctx, c->held);'
+plant early-net-orderly src/conn/conn.c testTls_early \
+  'TlsEarly.AClosedConnectionWithEarlyBytesUnreadIsNotOrderly' \
+  'assert: tests/unit/test_tls_early.cpp: ghotiio_net_0_gnio_script_closed_abortively(t.n.script) == unread' \
+  '      && early_unread(c) == 0 && reason' \
+  '      && reason'
+plant early-net-truncated src/conn/conn.c testTls_early \
+  'TlsEarly.APeerThatGoesWhilePausedIsReportedWithThemHeld' \
+  'assert: tests/unit/test_tls_early.cpp: Value of: t.r.ended' \
+  '    if (c->truncated && c->held == 0 && early_unread(c) == 0
+' \
+  '    if (c->truncated && c->held == 0
+'
+
+# A staged close: what it discards is counted, not delivered, and not a
+# reason to abort.
+plant early-net-linger-uncounted src/conn/conn.c testTls_early \
+  'TlsEarly.AStagedCloseDiscardsThemAgainstItsBound' \
+  'assert: tests/unit/test_tls_early.cpp: Value of: t.r.ended' \
+  'c->linger_seen = sat_add(c->held, c->tls ? gtls_conn_early_pending(c->tls) : 0);' \
+  'c->linger_seen = c->held;'
+plant early-net-linger-delivers src/conn/conn.c testTls_early \
+  'TlsEarly.AStagedCloseDiscardsThemAgainstItsBound' \
+  'assert: tests/unit/test_tls_early.cpp: Value of: t.r.early.empty()' \
+  '!c->tls || c->paused || c->lingering || c->tls_failed' \
+  '!c->tls || c->paused || c->tls_failed'
+plant early-net-linger-abortive src/conn/conn.c testTls_early \
+  'TlsEarly.AStagedCloseDiscardsThemAgainstItsBound' \
+  'assert: tests/unit/test_tls_early.cpp: Value of: ghotiio_net_0_gnio_script_closed_abortively(t.n.script)' \
+  'return c->tls && !c->lingering ? gtls_conn_early_pending(c->tls) : 0;' \
+  'return c->tls ? gtls_conn_early_pending(c->tls) : 0;'
 
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2

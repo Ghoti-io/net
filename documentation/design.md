@@ -1120,6 +1120,24 @@ connected, its peer's end of stream is the ordinary one, and the connection
 ends in the ordinary way, with the `close_notify` it owes; what the peer sent
 before its FIN waits in `tls` for the verdict, as it does for any suspension.
 
+**Early data.** A TLS 1.3 server whose configuration accepts early data
+(0-RTT, RFC 9846 section 2.3) receives application bytes with the client's
+first flight, which may be a replay of an earlier one. The connection hands
+them over apart from ordinary data, through `on_early_data`, as they arrive:
+during the handshake, before `on_open` or `on_tls_ready`, when writes are still
+refused. A protocol without that member gets them through `on_data` after the
+handshake, so that nothing is acted on until the peer has been shown to be live
+(RFC 8470 section 3's delay). In both cases no ordinary byte is delivered while
+`tls` still holds an early one. A pause holds them in `tls`, bounded by the
+allowance the ticket carries, and the connection counts them as held: in
+`gnio_conn_held` and `on_hangup`, against a staged close's byte bound, in
+whether a close is orderly (RFC 9293: bytes thrown away unread make it an
+abort), and in when a truncated stream is over. Each call carries at most
+`hold_bytes`, so a protocol that pauses or closes inside one gets no further
+one. The read progress rule counts them as plaintext delivered, once; the
+transport's byte counts are of ciphertext and saw them as they were read.
+`gnio_conn_tls_early_status` says what became of the client's offer.
+
 **Post-handshake authentication.** `gnio_conn_tls_request_client_auth`
 passes a request for the client's certificate to `tls` and returns `tls`'s own
 result in its out-parameter (`GNIO_ERR_INVALID` for a connection with no
@@ -2407,6 +2425,20 @@ rules out:
 | `fiber-freed-inside-callback` | the adapter is freed under the callbacks still to come | `Fiber.DestroyedInTheStartItIsFreedAfterTheCallbacks` |
 | `fiber-unbounded` | what arrives is buffered without bound | `Fiber.WhatIsBufferedIsBounded` |
 | `fiber-loop-wake-ignored` | the loop's scheduler leaves a woken fiber to its deadline | `Fiber.TheLoopSchedulerResumesOnBytesAndTheDeadline` |
+| `early-net-after-data` | early bytes are read out of `tls` only when nothing else moves | `TlsEarly.APauseHoldsThemAndTheyComeFirstWhenReadingResumes` |
+| `early-net-ordinary-path` | early bytes of the handshake go to `on_data` although `on_early_data` is set | `TlsEarly.TheMemberTakesThemBeforeOnOpenAndOrdinaryBytesFollow` |
+| `early-net-default-early` | without the member, early bytes are delivered before the handshake is done | `TlsEarly.WithoutTheMemberTheyComeThroughOnDataAfterOnOpen` |
+| `early-net-read-before-drain` | ordinary data is read while early bytes still wait | `TlsEarly.APauseHoldsThemAndTheyComeFirstWhenReadingResumes` |
+| `early-net-uncounted` | early bytes are not counted by the read rule | `TlsEarly.TheReadRateCountsThemOnce` |
+| `early-net-doublecount` | early bytes are counted twice | `TlsEarly.TheReadRateCountsThemOnce` |
+| `early-net-after-end` | every early piece is handed over, whatever the protocol did inside one | `TlsEarly.AConnectionClosedInsideTheCallGetsNoFurtherOne` |
+| `early-net-held` | unread early bytes are not in the held count | `TlsEarly.APauseHoldsThemAndTheyComeFirstWhenReadingResumes` |
+| `early-net-hangup-held` | `on_hangup` leaves them out | `TlsEarly.APeerThatGoesWhilePausedIsReportedWithThemHeld` |
+| `early-net-orderly` | a close with early bytes unread is orderly | `TlsEarly.AClosedConnectionWithEarlyBytesUnreadIsNotOrderly` |
+| `early-net-truncated` | a truncated stream ends before they are delivered | `TlsEarly.APeerThatGoesWhilePausedIsReportedWithThemHeld` |
+| `early-net-linger-uncounted` | a staged close's bound does not count them | `TlsEarly.AStagedCloseDiscardsThemAgainstItsBound` |
+| `early-net-linger-delivers` | a staged close delivers them | `TlsEarly.AStagedCloseDiscardsThemAgainstItsBound` |
+| `early-net-linger-abortive` | what a staged close discarded makes it an abort | `TlsEarly.AStagedCloseDiscardsThemAgainstItsBound` |
 
 ## Sources
 

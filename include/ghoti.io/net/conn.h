@@ -357,6 +357,28 @@ typedef struct GNIO_ConnHandler {
    */
   void (*on_tls_client_auth)(GNIO_Conn * conn, void * ctx,
       GTLS_ClientAuthStatus status);
+  /**
+   * The next @p len bytes `tls` accepted as early data (a TLS 1.3 server;
+   * 0-RTT, RFC 9846 section 2.3), in order. **These bytes may have been
+   * replayed**: whoever recorded the connection can send them again, so a
+   * protocol acts on them only where doing it twice does no harm (RFC 8470).
+   * They come before any byte `on_data` delivers, at most `hold_bytes` a
+   * call, and valid only during it.
+   *
+   * Called while the handshake runs, and so **before `on_open`** (before
+   * `on_tls_ready` for an upgrade), when what `tls` has of them arrives ahead
+   * of the client's Finished; and after it for what was received then and not
+   * yet delivered because reading was paused. A write made before the
+   * handshake completes is ::GNIO_ERR_REFUSED, as every write then is.
+   * A connection that fails in the handshake ends with `on_end` and no
+   * further call of this one.
+   *
+   * NULL, the default, delivers them through `on_data` instead, after
+   * `on_open` or `on_tls_ready`: nothing is acted on until the handshake has
+   * shown the peer to be live.
+   */
+  void (*on_early_data)(GNIO_Conn * conn, void * ctx, const uint8_t * data,
+      size_t len);
 } GNIO_ConnHandler;
 
 /**
@@ -754,8 +776,13 @@ GNIO_API size_t gnio_conn_output_room(const GNIO_Conn * conn);
 /**
  * @brief Bytes held while reading is paused.
  *
+ * Over TLS this includes early data received and not yet delivered
+ * (GNIO_ConnHandler::on_early_data), which `tls` holds, bounded by the
+ * allowance it grants.
+ *
  * @param conn The connection; NULL gives 0.
- * @return The count, never above `hold_bytes`.
+ * @return The count: never above `hold_bytes`, plus the early data `tls`
+ *         holds.
  */
 GNIO_API size_t gnio_conn_held(const GNIO_Conn * conn);
 
@@ -925,6 +952,21 @@ GNIO_API GTLS_Result gnio_conn_tls_local_certificate(const GNIO_Conn * conn,
 /** @brief The client's certificate chain (`gtls_conn_peer_chain()`). */
 GNIO_API GTLS_Result gnio_conn_tls_peer_chain(const GNIO_Conn * conn,
     GTLS_PeerChain * out);
+/**
+ * @brief What became of a client's offer of early data.
+ *
+ * ::gtls_conn_early_status on the connection's `tls`; which bytes were early is
+ * said by the call that delivers them (GNIO_ConnHandler::on_early_data).
+ *
+ * @param conn The connection.
+ * @param out_status Receives a ::GTLS_EarlyStatus. Not NULL.
+ * @return ::GTLS_OK, or ::GTLS_ERR_EARLY_REJECTED when it was offered and not
+ *         accepted; ::GTLS_ERR_FAILED; ::GTLS_ERR_INVALID for NULL or a
+ *         connection without TLS.
+ */
+GNIO_API GTLS_Result gnio_conn_tls_early_status(const GNIO_Conn * conn,
+    GTLS_EarlyStatus * out_status);
+
 /** @brief The outcome of client authentication
  *         (`gtls_conn_client_auth()`): what tells a certificate that was not
  *         asked for from one the client declined to send, which an empty

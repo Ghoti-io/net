@@ -37,7 +37,10 @@ What the library is for, as planned:
   plaintext past the upgrade point has already been read (RFC 3207, section
   4.2). The negotiated ALPN protocol is reported to the protocol above, and a
   handshake suspended while the TLS library waits for revocation evidence, and
-  a replacement of the TLS configuration, are carried through to it.
+  a replacement of the TLS configuration, are carried through to it. TLS 1.3
+  early data, when the configuration accepts it, reaches a protocol apart from
+  ordinary data and ahead of it, because it may have been replayed; a protocol
+  that does not ask for it apart gets it only once the handshake is done.
 - **Dialing**, through a resolver interface: asynchronous, cancelable, and
   delivering answers per address family as they arrive. The default resolver is
   cutil's system resolver; [dns-client](https://github.com/Ghoti-io/dns-client)

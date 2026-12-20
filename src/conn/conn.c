@@ -493,6 +493,13 @@ static void end_conn(GNIO_Conn * c, GNIO_EndReason reason) {
   end_conn_as(c, reason, reason == GNIO_END_HANDSHAKE_DEADLINE);
 }
 
+/* Early data tls holds and the protocol has not had: the peer's bytes, so
+ * they count as held and keep a close from being orderly. A staged close
+ * discards them, as it does what is held here. */
+static size_t early_unread(const GNIO_Conn * c) {
+  return c->tls && !c->lingering ? gtls_conn_early_pending(c->tls) : 0;
+}
+
 static void end_conn_as(GNIO_Conn * c, GNIO_EndReason reason,
     bool handshake_cut) {
   if (c->ended) {
@@ -504,7 +511,7 @@ static void end_conn_as(GNIO_Conn * c, GNIO_EndReason reason,
   // takes a truncated stream for a whole one (RFC 9293, sections 3.6 and
   // 3.6.1).
   bool orderly = c->write_shut && c->out_len == 0 && c->held == 0
-      && reason != GNIO_END_RESET && reason != GNIO_END_IO
+      && early_unread(c) == 0 && reason != GNIO_END_RESET && reason != GNIO_END_IO
       && reason != GNIO_END_LINGER_LIMIT && reason != GNIO_END_STOPPED
       && reason != GNIO_END_TLS_INJECTED;
   // A handshake cut short (its deadline, or a staged close during it)
@@ -1180,9 +1187,37 @@ static bool tls_peer_eof(GNIO_Conn * c) {
     c->truncated = true;
   }
   if (c->paused && !c->lingering && c->h.on_hangup) {
-    c->h.on_hangup(c, c->ctx, c->held);
+    c->h.on_hangup(c, c->ctx, c->held + early_unread(c));
   }
   check_finish(c);
+  return true;
+}
+
+/*
+ * Early data tls has accepted, to the protocol: one piece, ahead of every
+ * ordinary byte. It goes to on_early_data as it arrives, in the handshake or
+ * after it; without that member it waits for the handshake and goes to
+ * on_data, after on_open. True when something was delivered, and the protocol
+ * may have changed anything.
+ */
+static bool tls_early(GNIO_Conn * c) {
+  if (!c->tls || c->paused || c->lingering || c->tls_failed || hs_suspended(c)
+      || (!c->h.on_early_data && !c->tls_ready)
+      || gtls_conn_early_pending(c->tls) == 0) {
+    return false;
+  }
+  size_t n = 0;
+  GTLS_Result r = gtls_conn_read_early(c->tls, c->pbuf, c->hold_cap, &n);
+  if (r != GTLS_OK) {
+    tls_fail(c, r);
+    return true;
+  }
+  tracker_bytes(&c->rd, now_ms(c), n);
+  if (c->h.on_early_data) {
+    c->h.on_early_data(c, c->ctx, c->pbuf, n);
+  } else {
+    c->h.on_data(c, c->ctx, c->pbuf, n);
+  }
   return true;
 }
 
@@ -1377,13 +1412,18 @@ static void pump(GNIO_Conn * c) {
         continue;
       }
     }
+    // Early data was sent before anything else the peer sent.
+    if (tls_early(c)) {
+      continue;
+    }
     if (!c->paused && c->held > 0) {
       size_t n = c->held;
       c->held = 0;
       c->h.on_data(c, c->ctx, c->tls ? c->phold : c->hold, n);
       continue;
     }
-    if (c->truncated && c->held == 0 && !output_waiting(c)) {
+    if (c->truncated && c->held == 0 && early_unread(c) == 0
+        && !output_waiting(c)) {
       // Every byte has been delivered and every reply sent; the stream was
       // cut short, and the protocol never hears it ended cleanly.
       end_conn(c, GNIO_END_TLS_TRUNCATED);
@@ -1637,7 +1677,7 @@ static GNIO_Result close_in_stages(GNIO_Conn * c, uint64_t linger_ms,
   c->linger_bytes = linger_bytes;
   // Bytes held while paused are the protocol's no longer: discarded, and
   // counted, as every byte from here on is.
-  c->linger_seen = c->held;
+  c->linger_seen = sat_add(c->held, c->tls ? gtls_conn_early_pending(c->tls) : 0);
   c->held = 0;
   if (c->tls && c->tls_ready && !hs_suspended(c)) {
     // Ciphertext not yet fed is discarded with the rest.
@@ -1822,7 +1862,7 @@ size_t gnio_conn_output_room(const GNIO_Conn * c) {
 }
 
 size_t gnio_conn_held(const GNIO_Conn * c) {
-  return c ? c->held : 0;
+  return c && !c->ended ? c->held + early_unread(c) : 0;
 }
 
 bool gnio_conn_is_paused(const GNIO_Conn * c) {
@@ -2094,6 +2134,12 @@ GTLS_Result gnio_conn_tls_local_certificate(const GNIO_Conn * c,
 GTLS_Result gnio_conn_tls_peer_chain(const GNIO_Conn * c,
     GTLS_PeerChain * out) {
   return c && c->tls ? gtls_conn_peer_chain(c->tls, out) : GTLS_ERR_INVALID;
+}
+
+GTLS_Result gnio_conn_tls_early_status(const GNIO_Conn * c,
+    GTLS_EarlyStatus * out_status) {
+  return c && c->tls ? gtls_conn_early_status(c->tls, out_status)
+                     : GTLS_ERR_INVALID;
 }
 
 GTLS_Result gnio_conn_tls_client_auth(const GNIO_Conn * c,
