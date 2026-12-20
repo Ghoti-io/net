@@ -26,6 +26,10 @@ int accept_all(void *, const GTLS_EarlyOffer *) {
   return 1;
 }
 
+int refuse_all(void *, const GTLS_EarlyOffer *) {
+  return 0;
+}
+
 void offer_early(GTLS_ContextConfig * cfg) {
   cfg->max_early_data = kAllowance;
 }
@@ -77,9 +81,10 @@ std::string bytes_of(size_t n, unsigned seed) {
 struct Server {
   Endpoint e{true, 0, false};
   GTLS_Session * session = nullptr;
-  Server() {
+  explicit Server(
+      int (*replay)(void *, const GTLS_EarlyOffer *) = accept_all) {
     e.sc->cfg.max_early_data = kAllowance;
-    e.sc->cfg.anti_replay = accept_all;
+    e.sc->cfg.anti_replay = replay;
     EXPECT_EQ(e.make(), GNIO_OK);
     GTLS_TicketKey key;
     std::memset(&key, 0, sizeof key);
@@ -354,6 +359,127 @@ TEST(TlsEarly, TheReadRateCountsThemOnce) {
         EXPECT_EQ(t.r.end_reason, GNIO_END_READ_RATE);
       }
     }
+  }
+}
+
+// Ordinary bytes drained into the held buffer, because the peer closed while
+// reading was paused, were still sent after the early ones.
+TEST(TlsEarly, BytesHeldAtThePeersCloseStillFollowTheEarlyOnes) {
+  Server s;
+  const std::string early = bytes_of(40, 11);
+  for (bool member : {true, false}) {
+    SCOPED_TRACE(member);
+    Resumed t(s, early, member);
+    ASSERT_EQ(gnio_conn_pause_read(t.n.conn), GNIO_OK);
+    exchange(t.n, t.c);
+    ASSERT_TRUE(t.c.connected());
+    t.c.write("late");
+    ASSERT_EQ(gtls_conn_close(t.c.conn), GTLS_OK);
+    t.c.step(t.n);
+    ASSERT_EQ(gnio_script_fin(t.n.script), GNIO_OK);
+    t.n.run();
+    ASSERT_FALSE(t.r.ended);
+    // Both are held: the ordinary bytes out of tls, the early ones in it.
+    ASSERT_EQ(gnio_conn_held(t.n.conn), early.size() + 4);
+    ASSERT_EQ(gnio_conn_resume_read(t.n.conn), GNIO_OK);
+    t.n.run();
+    if (member) {
+      EXPECT_EQ(t.r.early, early);
+      EXPECT_EQ(t.r.data, "late");
+      EXPECT_LT(t.r.first("early"), t.r.first("data"))
+          << "[check: early-before-held]";
+    } else {
+      EXPECT_EQ(t.r.data, early + "late") << "[check: early-before-held]";
+    }
+  }
+}
+
+// On a connection upgraded from plaintext the early bytes come as they
+// arrive, before on_tls_ready.
+TEST(TlsEarly, AnUpgradeHandsThemOverBeforeTlsReady) {
+  Server s;
+  const std::string early = bytes_of(40, 12);
+  EarlyRec r;
+  Net n;
+  Client c("toy.test", {}, offer_early, false, s.session);
+  size_t w = 0;
+  ASSERT_EQ(gtls_conn_write_early(c.conn, early.data(), early.size(), &w),
+      GTLS_OK);
+  GNIO_ConnHandler h = EarlyRec::handler(true);
+  h.on_tls_ready = [](GNIO_Conn *, void * ctx) {
+    static_cast<EarlyRec *>(Recorder::self(ctx))->note("ready");
+  };
+  ASSERT_EQ(n.open(h, &r), GNIO_OK);
+  ASSERT_EQ(gnio_conn_start(n.conn), GNIO_OK);
+  n.run();
+  ASSERT_EQ(start_tls(n, s.e), GNIO_OK);
+  c.step(n);
+  // The server has the first flight only: the handshake is not complete.
+  n.run();
+  EXPECT_EQ(r.early, early) << "[check: early-upgrade]";
+  EXPECT_EQ(r.count("ready"), 0u);
+  exchange(n, c);
+  ASSERT_TRUE(c.connected());
+  EXPECT_EQ(r.early, early);
+  EXPECT_EQ(r.count("ready"), 1u);
+  EXPECT_LT(r.first("early"), r.first("ready"));
+  ASSERT_EQ(gnio_conn_close(n.conn, GNIO_END_LOCAL), GNIO_OK);
+}
+
+TEST(TlsEarly, ARefusedOfferIsReportedAsRejected) {
+  Server s(refuse_all);
+  Resumed t(s, bytes_of(40, 13));
+  exchange(t.n, t.c);
+  ASSERT_TRUE(t.c.connected());
+  EXPECT_TRUE(t.r.early.empty());
+  EXPECT_TRUE(t.r.data.empty());
+  GTLS_EarlyStatus st = GTLS_EARLY_NONE;
+  EXPECT_EQ(gnio_conn_tls_early_status(t.n.conn, &st),
+      GTLS_ERR_EARLY_REJECTED);
+  EXPECT_EQ(st, GTLS_EARLY_REJECTED) << "[check: early-status]";
+  ASSERT_EQ(gnio_conn_close(t.n.conn, GNIO_END_LOCAL), GNIO_OK);
+}
+
+TEST(TlsEarly, AnEndedConnectionHoldsNoneOfThem) {
+  Server s;
+  const std::string early = bytes_of(40, 14);
+  Resumed t(s, early);
+  static size_t held_at_end;
+  held_at_end = SIZE_MAX;
+  t.r.conn = t.n.conn;
+  t.r.on_end_hook = [](Recorder * r) {
+    held_at_end = gnio_conn_held(r->conn);
+  };
+  ASSERT_EQ(gnio_conn_pause_read(t.n.conn), GNIO_OK);
+  t.n.run();
+  ASSERT_EQ(gnio_conn_held(t.n.conn), early.size());
+  ASSERT_EQ(gnio_conn_close(t.n.conn, GNIO_END_LOCAL), GNIO_OK);
+  ASSERT_TRUE(t.r.ended);
+  EXPECT_EQ(held_at_end, 0u) << "[check: early-held-ended]";
+}
+
+// The exception to "unread bytes make a close an abort": nothing of the
+// protocol's has crossed under TLS when a handshake is cut short.
+TEST(TlsEarly, AHandshakeCutShortClosesWithAFinWithThemUnread) {
+  Server s;
+  const std::string early = bytes_of(40, 15);
+  for (bool deadline : {false, true}) {
+    SCOPED_TRACE(deadline);
+    Resumed t(s, early);
+    ASSERT_EQ(gnio_conn_pause_read(t.n.conn), GNIO_OK);
+    t.n.run();
+    ASSERT_EQ(gnio_conn_held(t.n.conn), early.size());
+    if (deadline) {
+      ASSERT_EQ(gnio_script_advance(t.n.script, 3600000), GNIO_OK);
+      t.n.run();
+    } else {
+      ASSERT_EQ(gnio_conn_close_staged(t.n.conn, 1000, 100000), GNIO_OK);
+    }
+    ASSERT_TRUE(t.r.ended);
+    EXPECT_EQ(t.r.end_reason,
+        deadline ? GNIO_END_HANDSHAKE_DEADLINE : GNIO_END_LOCAL);
+    EXPECT_FALSE(gnio_script_closed_abortively(t.n.script))
+        << "[check: early-cut-fin]";
   }
 }
 

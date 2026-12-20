@@ -1132,11 +1132,19 @@ handshake, so that nothing is acted on until the peer has been shown to be live
 allowance the ticket carries, and the connection counts them as held: in
 `gnio_conn_held` and `on_hangup`, against a staged close's byte bound, in
 whether a close is orderly (RFC 9293: bytes thrown away unread make it an
-abort), and in when a truncated stream is over. Each call carries at most
-`hold_bytes`, so a protocol that pauses or closes inside one gets no further
-one. The read progress rule counts them as plaintext delivered, once; the
-transport's byte counts are of ciphertext and saw them as they were read.
+abort; a handshake cut short is the exception, below), and in when a
+truncated stream is over. Each call carries at most `hold_bytes`, so a
+protocol that pauses or closes inside one gets no further one. The read
+progress rule counts them as plaintext delivered, once; the transport's
+byte counts are of ciphertext and saw them as they were read.
 `gnio_conn_tls_early_status` says what became of the client's offer.
+
+The exception: a handshake cut short, by its deadline or by a staged close
+during it, closes with a FIN and no alert whether or not early bytes are
+unread (*`close_notify`*, below). No plaintext of the protocol's has crossed
+under TLS, so the peer cannot take anything for a complete answer. Its early
+request is discarded unanswered, and it may send that again: it may only
+have sent early what is safe to repeat (RFC 8470).
 
 **Post-handshake authentication.** `gnio_conn_tls_request_client_auth`
 passes a request for the client's certificate to `tls` and returns `tls`'s own
@@ -2439,6 +2447,11 @@ rules out:
 | `early-net-linger-uncounted` | a staged close's bound does not count them | `TlsEarly.AStagedCloseDiscardsThemAgainstItsBound` |
 | `early-net-linger-delivers` | a staged close delivers them | `TlsEarly.AStagedCloseDiscardsThemAgainstItsBound` |
 | `early-net-linger-abortive` | what a staged close discarded makes it an abort | `TlsEarly.AStagedCloseDiscardsThemAgainstItsBound` |
+| `early-net-held-first` | ordinary bytes already held are delivered before the early ones | `TlsEarly.BytesHeldAtThePeersCloseStillFollowTheEarlyOnes` |
+| `early-net-upgrade-waits` | on an upgraded connection the early bytes wait for the handshake | `TlsEarly.AnUpgradeHandsThemOverBeforeTlsReady` |
+| `early-net-status-accepted` | a refused offer is reported as accepted | `TlsEarly.ARefusedOfferIsReportedAsRejected` |
+| `early-net-held-after-end` | an ended connection still counts its unread early bytes | `TlsEarly.AnEndedConnectionHoldsNoneOfThem` |
+| `early-net-cut-abortive` | unread early bytes make a cut handshake's close a reset | `TlsEarly.AHandshakeCutShortClosesWithAFinWithThemUnread` |
 
 ## Sources
 

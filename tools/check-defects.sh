@@ -3517,6 +3517,53 @@ plant early-net-linger-abortive src/conn/conn.c testTls_early \
   'return c->tls && !c->lingering ? gtls_conn_early_pending(c->tls) : 0;' \
   'return c->tls ? gtls_conn_early_pending(c->tls) : 0;'
 
+# Early bytes were sent ahead of the ordinary ones already held.
+plant early-net-held-first src/conn/conn.c testTls_early \
+  'TlsEarly.BytesHeldAtThePeersCloseStillFollowTheEarlyOnes' \
+  'assert: tests/unit/test_tls_early.cpp: Expected: (t.r.first("early")) < (t.r.first("data"))' \
+  '    if (tls_early(c)) {
+      continue;
+    }
+' \
+  '' \
+  '      c->h.on_data(c, c->ctx, c->tls ? c->phold : c->hold, n);
+      continue;
+    }
+' \
+  '      c->h.on_data(c, c->ctx, c->tls ? c->phold : c->hold, n);
+      continue;
+    }
+    if (tls_early(c)) {
+      continue;
+    }
+'
+
+# The member waits for the handshake on an upgraded connection.
+plant early-net-upgrade-waits src/conn/conn.c testTls_early \
+  'TlsEarly.AnUpgradeHandsThemOverBeforeTlsReady' \
+  'assert: tests/unit/test_tls_early.cpp: r.early == early' \
+  '(!c->h.on_early_data && !c->tls_ready)' \
+  '((!c->h.on_early_data || !c->tls_implicit) && !c->tls_ready)'
+
+plant early-net-status-accepted src/conn/conn.c testTls_early \
+  'TlsEarly.ARefusedOfferIsReportedAsRejected' \
+  'assert: tests/unit/test_tls_early.cpp: st == GTLS_EARLY_REJECTED' \
+  'return c && c->tls ? gtls_conn_early_status(c->tls, out_status)' \
+  'return c && c->tls ? (*out_status = GTLS_EARLY_ACCEPTED, GTLS_OK)'
+
+plant early-net-held-after-end src/conn/conn.c testTls_early \
+  'TlsEarly.AnEndedConnectionHoldsNoneOfThem' \
+  'assert: tests/unit/test_tls_early.cpp: held_at_end == 0u' \
+  'return c && !c->ended ? c->held + early_unread(c) : 0;' \
+  'return c ? c->held + early_unread(c) : 0;'
+
+# Unread early bytes turn a cut handshake's FIN into a reset.
+plant early-net-cut-abortive src/conn/conn.c testTls_early \
+  'TlsEarly.AHandshakeCutShortClosesWithAFinWithThemUnread' \
+  'assert: tests/unit/test_tls_early.cpp: Value of: ghotiio_net_0_gnio_script_closed_abortively(t.n.script)' \
+  'if (handshake_cut && c->raw_len == 0) {' \
+  'if (handshake_cut && c->raw_len == 0 && early_unread(c) == 0) {'
+
 if [ $fail -ne 0 ]; then
   printf '\033[0;31mcheck-defects: FAILED\033[0m\n' >&2
   exit 1
