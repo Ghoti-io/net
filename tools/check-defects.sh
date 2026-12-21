@@ -1122,10 +1122,12 @@ plant reconfigure-applies-half src/server/server.c testServer \
   'ServerReconfigure.AppliesBothOrNeither' \
   'assert: tests/unit/test_server.cpp: Value of: same(is_l, was_l)' \
   '  if (!s || (limits && !limits_valid(limits))
-      || (timeouts && !timeouts_valid(timeouts))) {
+      || (timeouts && !timeouts_valid(timeouts))
+      || (settings && !settings->data)) {
     return GNIO_ERR_INVALID;
   }' \
-  '  if (!s || (limits && !limits_valid(limits))) {
+  '  if (!s || (limits && !limits_valid(limits))
+      || (settings && !settings->data)) {
     return GNIO_ERR_INVALID;
   }
   if (timeouts && !timeouts_valid(timeouts)) {
@@ -1155,6 +1157,62 @@ plant open-connection-takes-new-proxy-time src/server/link.c testServer \
   'assert: tests/unit/test_server.cpp: old_one.read_to_end(got, 5000) == Got::RESET' \
   'now_ms() >= link->proxy_until) {' \
   'now_ms() >= link->accepted_ms + link->server->timeouts.proxy_header_ms) {'
+
+# The two structs change in two holds of the lock, and an accept between them
+# takes one of each change.
+plant reconfigure-in-two-steps src/server/server.c testServer \
+  'ServerReconfigure.NoAcceptSeesPartOfAChange' \
+  'assert: tests/unit/test_server.cpp: mixed == 0u' \
+  '  if (timeouts) {
+    s->timeouts = *timeouts;
+  }' \
+  '  unlock(s);
+  lock(s);
+  if (timeouts) {
+    s->timeouts = *timeouts;
+  }'
+
+# A connection whose TLS starts after its PROXY header takes the handshake
+# time in force then.
+plant handshake-time-read-late src/server/link.c testServer \
+  'ServerReconfigure.AWaitingConnectionKeepsItsHandshakeTime' \
+  'assert: tests/unit/test_server.cpp: Expected: (old_one.read_to_end(got, 5000)) != (Got::TIMEOUT)' \
+  '  d.handshake_ms = link->handshake_ms;' \
+  '  d.handshake_ms = link->server->timeouts.handshake_ms;'
+
+# on_accept is told the settings in force when it is called.
+plant settings-read-late src/server/link.c testServer \
+  'ServerReconfigure.AConnectionIsToldTheSettingsItWasAcceptedUnder' \
+  'assert: tests/unit/test_server.cpp: f.peer(1)->info.settings == &first' \
+  '  link->info.settings = link->settings ? link->settings->given.data : NULL;' \
+  '  link->info.settings = link->server->settings
+      ? link->server->settings->given.data : NULL;'
+
+# The connection goes on naming settings that may have been released.
+plant settings-named-after-accept src/server/link.c testServer \
+  'ServerReconfigure.AConnectionIsToldTheSettingsItWasAcceptedUnder' \
+  'assert: tests/unit/test_server.cpp: Value of: f.peer(1)->settings_gone' \
+  '  link->info.settings = NULL;
+' \
+  ''
+
+# A connection that ends before its protocol is asked keeps them for good.
+plant settings-kept-by-a-refused-link src/server/link.c testServer \
+  'ServerReconfigure.AConnectionIsToldTheSettingsItWasAcceptedUnder' \
+  'assert: tests/unit/test_server.cpp: Value of: eventually([&] { return first.released == 1; })' \
+  '  settings_done(link);
+  // Before' \
+  '  // Before'
+
+# A change refused for want of memory has applied its limits.
+plant settings-refused-half-applied src/server/server.c testServer \
+  'ServerReconfigure.SettingsThatCannotBeHeldChangeNothing' \
+  'assert: tests/unit/test_server.cpp: f.s->limits.max_connections == cfg.limits.max_connections' \
+  '    if (!held) {
+      return GNIO_ERR_OOM;' \
+  '    if (!held) {
+      s->limits = *limits;
+      return GNIO_ERR_OOM;'
 
 # A connection not started counts its age from the clock's zero.
 plant conn-age-before-start src/conn/conn.c testEnd_hook \

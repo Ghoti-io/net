@@ -794,9 +794,9 @@ stops a listener. `gnio_server_set_limits` changes the caps for connections
 accepted from then on; open ones are not closed.
 
 **Changing a running server.** `gnio_server_reconfigure` takes new limits, new
-timeouts or both (NULL leaves one as it is), checks both and applies both or
-neither under the lock an accept holds, the budget's limit and pressure share
-with them. A connection keeps the handshake and PROXY header times it was
+timeouts, an application's own settings, or any of the three (NULL leaves one
+as it is), checks all and applies all or none under the lock an accept holds,
+the budget's limit and pressure share with them. A connection keeps the handshake and PROXY header times it was
 accepted with; only new ones take the new values. A lowered cap closes
 nothing. `gnio_server_limits` and `gnio_server_timeouts` say what is in force,
 so that a layer above has one place to read it from and keeps no copy that
@@ -804,6 +804,17 @@ could differ. The one rule among the timeouts a server reads is that
 `proxy_header_ms` is at least 1, at creation as later: at 0 every PROXY
 connection was refused the moment it was accepted. A `handshake_ms` of 0
 selects the default.
+
+The application's settings are there because a connection is not asked for its
+protocol when it is accepted: the hand-off to its loop comes first, and on a
+PROXY listener so does the header, whose delay the client chooses. A layer
+above that read its own settings in `on_accept` would give a connection
+accepted before a change this library's old times and its own new ones. So the
+server keeps a pointer for it (`GNIO_SettingsData`), each accept takes a
+reference with the limits and times it snapshots, and `on_accept` is told that
+one in `GNIO_ConnInfo.settings`. The reference ends when `on_accept` returns or
+the connection ends unasked; the pointer is NULL from then on, and the last
+reference calls the application's release, outside the server's lock.
 
 **Accept errors.** An accept that fails is sorted by what it means, from
 POSIX `accept`, the Linux accept(2) page and Winsock's error codes:
@@ -2336,6 +2347,12 @@ rules out:
 | `conn-bytes-nothing-over-tls` | the byte accessor answers nothing for a TLS connection | `EndHook.TheAccessorsSayWhatTheReportSaysOverTls` |
 | `reconfigure-applies-half` | a change refused for its timeouts has applied its limits | `ServerReconfigure.AppliesBothOrNeither` |
 | `reconfigure-timeouts-unlocked` | the timeouts are written without the server's lock | `ServerReconfigure.IsAppliedUnderTheServersLock` |
+| `reconfigure-in-two-steps` | the timeouts change in a second hold of the lock | `ServerReconfigure.NoAcceptSeesPartOfAChange` |
+| `handshake-time-read-late` | a connection whose TLS follows its PROXY header takes the handshake time in force then | `ServerReconfigure.AWaitingConnectionKeepsItsHandshakeTime` |
+| `settings-read-late` | `on_accept` is told the settings in force when it is called | `ServerReconfigure.AConnectionIsToldTheSettingsItWasAcceptedUnder` |
+| `settings-named-after-accept` | a connection goes on naming settings that may be gone | `ServerReconfigure.AConnectionIsToldTheSettingsItWasAcceptedUnder` |
+| `settings-kept-by-a-refused-link` | a connection that ends unasked never lets go of its settings | `ServerReconfigure.AConnectionIsToldTheSettingsItWasAcceptedUnder` |
+| `settings-refused-half-applied` | a change refused for memory has applied its limits | `ServerReconfigure.SettingsThatCannotBeHeldChangeNothing` |
 | `conn-age-before-start` | a connection not started has an age | `EndHook.TheAccessorsSayWhatTheReportSays` |
 | `open-connection-takes-new-proxy-time` | an open connection is held to the PROXY time in force now | `ServerReconfigure.AnOpenConnectionKeepsItsProxyHeaderTime` |
 | `dial-own-time-ignored` | a dial's own time is not used | `DialEngine.ADialsOwnTimeReplacesTheDialers` |

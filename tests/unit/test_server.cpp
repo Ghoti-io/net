@@ -378,6 +378,8 @@ struct Peer {
   std::atomic<bool> told_stop{false};
   bool info_from_conn = false; // gnio_conn_info() gave what on_accept was told
   size_t room_at_open = 0;     // gnio_conn_output_room() in on_open
+  // gnio_conn_info() in on_open names no settings: they were on_accept's.
+  std::atomic<bool> settings_gone{false};
   // gnio_loop_cutil() of the connection's loop, and the thread on_open ran
   // on.
   GCU_Loop * cutil_at_open = nullptr;
@@ -558,6 +560,7 @@ struct Fixture {
       p->info_from_conn = i && i->loop == p->info.loop
           && i->peer.port == p->info.peer.port;
       p->room_at_open = gnio_conn_output_room(c);
+      p->settings_gone = i && i->settings == nullptr;
       p->cutil_at_open = i ? gnio_loop_cutil(i->loop) : nullptr;
       p->open_thread = std::this_thread::get_id();
       if (p->f->deadline_ms) {
@@ -2929,28 +2932,28 @@ TEST(ServerReconfigure, AppliesBothOrNeither) {
   bad_l.hold_bytes = 0;
   GNIO_Timeouts bad_t = t;
   bad_t.proxy_header_ms = 0;
-  EXPECT_EQ(gnio_server_reconfigure(f.s, &bad_l, &t), GNIO_ERR_INVALID);
-  EXPECT_EQ(gnio_server_reconfigure(f.s, &l, &bad_t), GNIO_ERR_INVALID);
-  EXPECT_EQ(gnio_server_reconfigure(nullptr, &l, &t), GNIO_ERR_INVALID);
+  EXPECT_EQ(gnio_server_reconfigure(f.s, &bad_l, &t, nullptr), GNIO_ERR_INVALID);
+  EXPECT_EQ(gnio_server_reconfigure(f.s, &l, &bad_t, nullptr), GNIO_ERR_INVALID);
+  EXPECT_EQ(gnio_server_reconfigure(nullptr, &l, &t, nullptr), GNIO_ERR_INVALID);
   ASSERT_EQ(gnio_server_limits(f.s, &is_l), GNIO_OK);
   ASSERT_EQ(gnio_server_timeouts(f.s, &is_t), GNIO_OK);
   EXPECT_TRUE(same(is_l, was_l)) << "a refused call changed the limits";
   EXPECT_TRUE(same(is_t, was_t)) << "a refused call changed the timeouts";
   EXPECT_EQ(gnio_budget_pressure(gnio_server_budget(f.s)), 875u);
 
-  ASSERT_EQ(gnio_server_reconfigure(f.s, nullptr, &t), GNIO_OK);
+  ASSERT_EQ(gnio_server_reconfigure(f.s, nullptr, &t, nullptr), GNIO_OK);
   ASSERT_EQ(gnio_server_limits(f.s, &is_l), GNIO_OK);
   ASSERT_EQ(gnio_server_timeouts(f.s, &is_t), GNIO_OK);
   EXPECT_TRUE(same(is_l, was_l));
   EXPECT_TRUE(same(is_t, t));
-  ASSERT_EQ(gnio_server_reconfigure(f.s, &l, nullptr), GNIO_OK);
+  ASSERT_EQ(gnio_server_reconfigure(f.s, &l, nullptr, nullptr), GNIO_OK);
   ASSERT_EQ(gnio_server_limits(f.s, &is_l), GNIO_OK);
   ASSERT_EQ(gnio_server_timeouts(f.s, &is_t), GNIO_OK);
   EXPECT_TRUE(same(is_l, l));
   EXPECT_TRUE(same(is_t, t));
   EXPECT_EQ(gnio_budget_limit(gnio_server_budget(f.s)), 1u << 22);
   EXPECT_EQ(gnio_budget_pressure(gnio_server_budget(f.s)), 600u);
-  EXPECT_EQ(gnio_server_reconfigure(f.s, nullptr, nullptr), GNIO_OK);
+  EXPECT_EQ(gnio_server_reconfigure(f.s, nullptr, nullptr, nullptr), GNIO_OK);
 
   EXPECT_EQ(gnio_server_limits(f.s, nullptr), GNIO_ERR_INVALID);
   EXPECT_EQ(gnio_server_limits(nullptr, &is_l), GNIO_ERR_INVALID);
@@ -2979,7 +2982,7 @@ TEST(ServerReconfigure, IsAppliedUnderTheServersLock) {
   GCU_MUTEX_LOCK(f.s->lock);
   std::atomic<bool> done{false};
   std::thread changer([&] {
-    EXPECT_EQ(gnio_server_reconfigure(f.s, &l, &t), GNIO_OK);
+    EXPECT_EQ(gnio_server_reconfigure(f.s, &l, &t, nullptr), GNIO_OK);
     done = true;
   });
   std::this_thread::sleep_for(100ms);
@@ -3010,7 +3013,7 @@ TEST(ServerReconfigure, AnOpenConnectionKeepsItsProxyHeaderTime) {
   EXPECT_TRUE(eventually([&] { return stats_of(f.s).connections == 1; }));
   GNIO_Timeouts t = cfg.timeouts;
   t.proxy_header_ms = 60000;
-  ASSERT_EQ(gnio_server_reconfigure(f.s, nullptr, &t), GNIO_OK);
+  ASSERT_EQ(gnio_server_reconfigure(f.s, nullptr, &t, nullptr), GNIO_OK);
   std::string got;
   EXPECT_EQ(old_one.read_to_end(got, 5000), Got::RESET);
   EXPECT_EQ(stats_of(f.s).refused_header, 1u);
@@ -3021,7 +3024,7 @@ TEST(ServerReconfigure, AnOpenConnectionKeepsItsProxyHeaderTime) {
   ASSERT_TRUE(kept.send_text("PROXY TCP4 192.0.2.1"));
   EXPECT_TRUE(eventually([&] { return stats_of(f.s).connections == 1; }));
   t.proxy_header_ms = 100;
-  ASSERT_EQ(gnio_server_reconfigure(f.s, nullptr, &t), GNIO_OK);
+  ASSERT_EQ(gnio_server_reconfigure(f.s, nullptr, &t, nullptr), GNIO_OK);
   Client new_one;
   ASSERT_TRUE(new_one.connect_to(a));
   ASSERT_TRUE(new_one.send_text("PROXY TCP4 192.0.2.1"));
@@ -3042,7 +3045,7 @@ TEST(ServerReconfigure, AnOpenConnectionKeepsItsHandshakeTime) {
   GNIO_Timeouts t;
   ASSERT_EQ(gnio_server_timeouts(f.s, &t), GNIO_OK);
   t.handshake_ms = 500;
-  ASSERT_EQ(gnio_server_reconfigure(f.s, nullptr, &t), GNIO_OK);
+  ASSERT_EQ(gnio_server_reconfigure(f.s, nullptr, &t, nullptr), GNIO_OK);
   GNIO_ListenerConfig c = f.listener_config();
   c.tls = e.ep;
   GCU_Socket_Address a = f.listen(&c);
@@ -3050,7 +3053,7 @@ TEST(ServerReconfigure, AnOpenConnectionKeepsItsHandshakeTime) {
   ASSERT_TRUE(old_one.connect_to(a)); // and says nothing
   EXPECT_TRUE(eventually([&] { return stats_of(f.s).connections == 1; }));
   t.handshake_ms = 60000;
-  ASSERT_EQ(gnio_server_reconfigure(f.s, nullptr, &t), GNIO_OK);
+  ASSERT_EQ(gnio_server_reconfigure(f.s, nullptr, &t, nullptr), GNIO_OK);
   Client kept;
   ASSERT_TRUE(kept.connect_to(a));
   EXPECT_TRUE(eventually([&] { return stats_of(f.s).connections == 2; }));
@@ -3059,6 +3062,190 @@ TEST(ServerReconfigure, AnOpenConnectionKeepsItsHandshakeTime) {
   EXPECT_TRUE(
       eventually([&] { return stats_of(f.s).handshakes_timed_out == 1; }));
   EXPECT_EQ(stats_of(f.s).connections, 1u);
+}
+
+// The same for the handshake time of a connection whose TLS starts only when
+// its PROXY header has arrived, after the change.
+TEST(ServerReconfigure, AWaitingConnectionKeepsItsHandshakeTime) {
+  tlsfx::Endpoint e;
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GNIO_Timeouts t;
+  ASSERT_EQ(gnio_server_timeouts(f.s, &t), GNIO_OK);
+  t.handshake_ms = 500;
+  ASSERT_EQ(gnio_server_reconfigure(f.s, nullptr, &t, nullptr), GNIO_OK);
+  GNIO_AddressPrefix src = prefix("127.0.0.0", 8);
+  GNIO_ListenerConfig c = proxy_config(f, &src);
+  c.tls = e.ep;
+  GCU_Socket_Address a = f.listen(&c);
+  Client old_one;
+  ASSERT_TRUE(old_one.connect_to(a));
+  EXPECT_TRUE(eventually([&] { return stats_of(f.s).connections == 1; }));
+  t.handshake_ms = 60000;
+  ASSERT_EQ(gnio_server_reconfigure(f.s, nullptr, &t, nullptr), GNIO_OK);
+  ASSERT_TRUE(old_one.send_text("PROXY TCP4 192.0.2.1 198.51.100.1 1000 443\r\n"));
+  std::string got;
+  EXPECT_NE(old_one.read_to_end(got, 5000), Got::TIMEOUT);
+  EXPECT_TRUE(
+      eventually([&] { return stats_of(f.s).handshakes_timed_out == 1; }));
+}
+
+namespace {
+
+// An application's settings, and how often they were released.
+struct Held {
+  std::atomic<int> released{0};
+  GNIO_SettingsData data() {
+    GNIO_SettingsData d;
+    d.data = this;
+    d.release = [](void * p) { static_cast<Held *>(p)->released++; };
+    return d;
+  }
+};
+
+} // namespace
+
+// A connection is told the application's settings that were in force when it
+// was accepted, however late its protocol is asked, and they are released
+// once, after that.
+TEST(ServerReconfigure, AConnectionIsToldTheSettingsItWasAcceptedUnder) {
+  Held first, second, third;
+  {
+    Fixture f;
+    f.make();
+    f.add_loop();
+    GNIO_AddressPrefix src = prefix("127.0.0.0", 8);
+    GNIO_ListenerConfig lc = proxy_config(f, &src);
+    GCU_Socket_Address a = f.listen(&lc);
+    const std::string head = "PROXY TCP4 192.0.2.1 198.51.100.1 1000 443\r\nx";
+    std::string got;
+
+    Client none;
+    ASSERT_TRUE(none.connect_to(a));
+    ASSERT_TRUE(eventually([&] { return stats_of(f.s).accepted == 1; }));
+    GNIO_SettingsData d = first.data();
+    ASSERT_EQ(gnio_server_reconfigure(f.s, nullptr, nullptr, &d), GNIO_OK);
+    Client old_one, gone;
+    ASSERT_TRUE(old_one.connect_to(a));
+    ASSERT_TRUE(eventually([&] { return stats_of(f.s).accepted == 2; }));
+    ASSERT_TRUE(gone.connect_to(a));
+    ASSERT_TRUE(eventually([&] { return stats_of(f.s).accepted == 3; }));
+    d = second.data();
+    ASSERT_EQ(gnio_server_reconfigure(f.s, nullptr, nullptr, &d), GNIO_OK);
+    EXPECT_EQ(first.released, 0) << "two connections are still to be told";
+
+    ASSERT_TRUE(none.send_text(head));
+    EXPECT_EQ(none.read_exactly(got, 1), Got::DATA);
+    ASSERT_TRUE(f.wait_accepted(1));
+    EXPECT_EQ(f.peer(0)->info.settings, nullptr);
+    ASSERT_TRUE(old_one.send_text(head));
+    EXPECT_EQ(old_one.read_exactly(got, 1), Got::DATA);
+    ASSERT_TRUE(f.wait_accepted(2));
+    EXPECT_EQ(f.peer(1)->info.settings, &first);
+    EXPECT_TRUE(f.peer(1)->settings_gone) << "still named after on_accept";
+    EXPECT_EQ(first.released, 0) << "one connection is still to be told";
+    ASSERT_TRUE(gone.send_text("not a header\r\n")); // never asked
+    EXPECT_TRUE(eventually([&] { return first.released == 1; }));
+
+    Client new_one;
+    ASSERT_TRUE(new_one.connect_to(a));
+    ASSERT_TRUE(new_one.send_text(head));
+    EXPECT_EQ(new_one.read_exactly(got, 1), Got::DATA);
+    ASSERT_TRUE(f.wait_accepted(3));
+    EXPECT_EQ(f.peer(2)->info.settings, &second);
+
+    // A change that names none leaves them; a refused one takes none.
+    GNIO_Limits l;
+    ASSERT_EQ(gnio_server_limits(f.s, &l), GNIO_OK);
+    ASSERT_EQ(gnio_server_set_limits(f.s, &l), GNIO_OK);
+    EXPECT_EQ(second.released, 0);
+    d = third.data();
+    l.hold_bytes = 0;
+    EXPECT_EQ(gnio_server_reconfigure(f.s, &l, nullptr, &d), GNIO_ERR_INVALID);
+    d.data = nullptr;
+    EXPECT_EQ(
+        gnio_server_reconfigure(f.s, nullptr, nullptr, &d), GNIO_ERR_INVALID);
+    EXPECT_EQ(second.released, 0);
+  }
+  EXPECT_EQ(first.released, 1);
+  EXPECT_EQ(second.released, 1) << "the server's destruction releases them";
+  EXPECT_EQ(third.released, 0) << "never taken";
+}
+
+// Settings that cannot be held for want of memory change nothing.
+TEST(ServerReconfigure, SettingsThatCannotBeHeldChangeNothing) {
+  static std::atomic<bool> dry;
+  dry = false;
+  GNIO_Allocator a = *gnio_allocator_default();
+  a.malloc_fn = [](void * ctx, size_t n) -> void * {
+    return dry ? nullptr
+               : gnio_allocator_default()->malloc_fn(
+                     ctx, n);
+  };
+  GNIO_ServerConfig cfg;
+  gnio_server_config_default(&cfg);
+  cfg.allocator = &a;
+  Fixture f;
+  f.make(&cfg);
+  Held held;
+  GNIO_SettingsData d = held.data();
+  GNIO_Limits l = cfg.limits;
+  l.max_connections = 7;
+  GNIO_Timeouts t = cfg.timeouts;
+  t.handshake_ms = 1234;
+  dry = true;
+  EXPECT_EQ(gnio_server_reconfigure(f.s, &l, &t, &d), GNIO_ERR_OOM);
+  dry = false;
+  EXPECT_EQ(f.s->limits.max_connections, cfg.limits.max_connections);
+  EXPECT_EQ(f.s->timeouts.handshake_ms, cfg.timeouts.handshake_ms);
+  EXPECT_EQ(f.s->settings, nullptr);
+  EXPECT_EQ(held.released, 0);
+}
+
+// Whoever holds the lock an accept holds sees one change's limits, timeouts
+// and settings, never some of two.
+TEST(ServerReconfigure, NoAcceptSeesPartOfAChange) {
+  Fixture f;
+  f.make();
+  GNIO_Limits l[2];
+  GNIO_Timeouts t[2];
+  Held h[2];
+  for (int i = 0; i < 2; i++) {
+    gnio_limits_default(&l[i]);
+    gnio_timeouts_default(&t[i]);
+    l[i].max_connections = 100u + i;
+    t[i].handshake_ms = 100u + i;
+  }
+  GNIO_SettingsData d = h[0].data();
+  ASSERT_EQ(gnio_server_reconfigure(f.s, &l[0], &t[0], &d), GNIO_OK);
+  std::atomic<bool> stop{false};
+  std::thread changer([&] {
+    for (unsigned n = 1; !stop.load(); n++) {
+      GNIO_SettingsData give = h[n % 2].data();
+      EXPECT_EQ(gnio_server_reconfigure(f.s, &l[n % 2], &t[n % 2], &give),
+          GNIO_OK);
+    }
+  });
+  size_t mixed = 0;
+  size_t changes = 0;
+  uint64_t last = 100;
+  const auto until = std::chrono::steady_clock::now() + 10s;
+  while (changes < 20000 && mixed == 0
+      && std::chrono::steady_clock::now() < until) {
+    GCU_MUTEX_LOCK(f.s->lock);
+    const uint64_t a = f.s->limits.max_connections;
+    const uint64_t b = f.s->timeouts.handshake_ms;
+    const void * s = f.s->settings->given.data;
+    GCU_MUTEX_UNLOCK(f.s->lock);
+    mixed += a != b || s != &h[a - 100];
+    changes += a != last;
+    last = a;
+  }
+  stop = true;
+  changer.join();
+  EXPECT_EQ(mixed, 0u) << "part of a change was seen";
+  EXPECT_GT(changes, 100u) << "too few changes were seen to say anything";
 }
 
 // Two threads changing everything while connections are accepted: each
@@ -3080,13 +3267,13 @@ TEST(ServerReconfigure, ConcurrentChangesAreNeverMixed) {
     t[i].handshake_ms = 30000u + i;
     t[i].proxy_header_ms = 40000u + i;
   }
-  ASSERT_EQ(gnio_server_reconfigure(f.s, &l[0], &t[0]), GNIO_OK);
+  ASSERT_EQ(gnio_server_reconfigure(f.s, &l[0], &t[0], nullptr), GNIO_OK);
   std::atomic<bool> stop{false};
   std::vector<std::thread> changers;
   for (int i = 0; i < 2; i++) {
     changers.emplace_back([&, i] {
       while (!stop.load()) {
-        EXPECT_EQ(gnio_server_reconfigure(f.s, &l[i], &t[i]), GNIO_OK);
+        EXPECT_EQ(gnio_server_reconfigure(f.s, &l[i], &t[i], nullptr), GNIO_OK);
         std::this_thread::yield();
       }
     });

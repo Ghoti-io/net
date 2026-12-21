@@ -117,6 +117,11 @@ typedef struct GNIO_ConnInfo {
   const char * listener_name;
   /** The loop the connection runs on. */
   GNIO_Loop * loop;
+  /** The application's settings (`GNIO_SettingsData.data`) that were in
+   *  force when the connection was accepted, with the limits and timeouts it
+   *  was accepted under; NULL when there were none. **Valid only during
+   *  `on_accept`**, and NULL afterwards: a protocol copies what it needs. */
+  const void * settings;
 } GNIO_ConnInfo;
 
 /**
@@ -503,9 +508,32 @@ GNIO_API GNIO_Result gnio_server_set_limits(GNIO_Server * server,
     const GNIO_Limits * limits);
 
 /**
- * @brief Change the server's limits, its timeouts or both, as one step: both
- *        are checked before either is applied, and no accept takes part of a
- *        change. Callable from any thread.
+ * @brief An application's own settings, kept with the server's: a layer above
+ *        the server that has settings of its own gives them here, so that a
+ *        connection is told the ones that were in force when it was accepted.
+ *
+ * A connection is asked for its protocol some time after its accept: on
+ * another loop, and on a PROXY listener only once the header has arrived,
+ * which the client times. A change made in between is not that connection's.
+ */
+typedef struct GNIO_SettingsData {
+  /** Handed to `on_accept` as `GNIO_ConnInfo.settings`. Not NULL. */
+  void * data;
+  /**
+   * Called once with @p data, when a later change has replaced it and every
+   * connection accepted under it has been asked for its protocol or has
+   * ended, or when the server is destroyed. It may run on any loop's thread
+   * and inside gnio_server_reconfigure() and gnio_server_destroy(), never
+   * under a lock of the server's. NULL for no call.
+   */
+  void (*release)(void * data);
+} GNIO_SettingsData;
+
+/**
+ * @brief Change the server's limits, its timeouts, the application's
+ *        settings, or any of the three, as one step: all are checked before
+ *        any is applied, and no accept takes part of a change. Callable from
+ *        any thread.
  *
  * The limits apply as gnio_server_set_limits() says. A server reads two of
  * the timeouts, `handshake_ms` and `proxy_header_ms`, when it accepts a
@@ -518,11 +546,16 @@ GNIO_API GNIO_Result gnio_server_set_limits(GNIO_Server * server,
  * @param timeouts The new timeouts, copied; NULL to leave them.
  *        `proxy_header_ms` is at least 1; a `handshake_ms` of 0 selects the
  *        default.
+ * @param settings The application's settings, the server's to release from a
+ *        success on; NULL to leave the ones it has. See ::GNIO_SettingsData.
  * @return ::GNIO_OK; ::GNIO_ERR_INVALID for a NULL server or settings that
- *         are refused, and then neither struct has changed.
+ *         are refused, and ::GNIO_ERR_OOM for want of memory to hold
+ *         @p settings (never without them). After a failure nothing has
+ *         changed and `settings->data` is still the caller's.
  */
 GNIO_API GNIO_Result gnio_server_reconfigure(GNIO_Server * server,
-    const GNIO_Limits * limits, const GNIO_Timeouts * timeouts);
+    const GNIO_Limits * limits, const GNIO_Timeouts * timeouts,
+    const GNIO_SettingsData * settings);
 
 /**
  * @brief The limits in force. Callable from any thread.

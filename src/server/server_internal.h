@@ -51,6 +51,13 @@ extern "C" {
 
 typedef struct GNIO_Link GNIO_Link;
 
+/** An application's settings, held by the server while they are in force and
+ *  by each link accepted under them until its protocol has been asked. */
+typedef struct GNIO_Settings {
+  GNIO_SettingsData given;
+  size_t refs; // (lock)
+} GNIO_Settings;
+
 /** The server's counts: GNIO_ServerStats, each an atomic. */
 #define GNIO_SERVER_COUNTS(X) \
   X(connections) X(handoffs) X(accepted) X(refused_total) X(refused_address) \
@@ -144,6 +151,7 @@ struct GNIO_Server {
   // (lock)
   GNIO_Limits limits;
   GNIO_Timeouts timeouts;
+  GNIO_Settings * settings; // or NULL
   GNIO_CapTable by_address;
   GNIO_CapTable by_proxy;
   GNIO_Loop * loops;
@@ -222,6 +230,11 @@ GNIO_INTERNAL_API void gnio_link_end(GNIO_Link * link);
 GNIO_INTERNAL_API GNIO_Link * gnio_link_next(const GNIO_Link * link);
 
 /* ---- Shared by the two --------------------------------------------------- */
+
+/** Let go of a reference to an application's settings, releasing them with the
+ *  last; NULL does nothing. Without the server's lock. */
+GNIO_INTERNAL_API void gnio_server_settings_unref(GNIO_Server * server,
+    GNIO_Settings * settings);
 
 /** Close a socket at once with a reset (`SO_LINGER` 0). */
 GNIO_INTERNAL_API void gnio_server_reset_socket(GCU_Socket * sock);

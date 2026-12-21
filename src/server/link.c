@@ -90,6 +90,7 @@ struct GNIO_Link {
   GNIO_CapTable * table; // the table its cap is counted in, or NULL
   GNIO_ClientKey key;
   GNIO_ConnInfo info;
+  GNIO_Settings * settings; // as at the accept, until the protocol is asked
   GNIO_Conn * conn;
   GNIO_ConnHandler handler; // the protocol's, for on_stop
   void * conn_ctx;
@@ -147,11 +148,21 @@ static void connection_gone(void * listener) {
   gnio_server_listener_unref(listener, false);
 }
 
+/* The protocol has been asked, or never will be: the application's settings
+ * the link was accepted under are done with. */
+static void settings_done(GNIO_Link * link) {
+  GNIO_Settings * settings = link->settings;
+  link->info.settings = NULL;
+  link->settings = NULL;
+  gnio_server_settings_unref(link->server, settings);
+}
+
 /* Free the link itself, letting go of its hold on the endpoint. */
 static void l_free_link(GNIO_Link * link) {
   if (link->tls) {
     gnio_tls_endpoint_unhold(link->tls);
   }
+  settings_done(link);
   // Before the link's memory goes, which holds a destroy off meanwhile.
   if (link->listener) {
     gnio_server_listener_unref(link->listener, true);
@@ -174,6 +185,10 @@ GNIO_Link * gnio_link_create(GNIO_Server * s, const GNIO_LinkStart * st) {
   link->listener = st->listener;
   st->listener->refs++; // (lock) held by the caller
   st->listener->links++;
+  link->settings = s->settings; // (lock)
+  if (link->settings) {
+    link->settings->refs++;
+  }
   link->tls = st->listener->tls;
   if (link->tls) {
     gnio_tls_endpoint_hold(link->tls);
@@ -656,8 +671,10 @@ static void begin_protocol(GNIO_Link * link) {
   GNIO_ConnHandler h;
   memset(&h, 0, sizeof h);
   void * conn_ctx = NULL;
+  link->info.settings = link->settings ? link->settings->given.data : NULL;
   GNIO_Result r = link->listener->on_accept(link->listener->ctx, &link->info,
       &h, &conn_ctx);
+  settings_done(link);
   if (r != GNIO_OK || !h.on_data) {
     gnio_server_count(s,
         &s->counts.refused_by_protocol);

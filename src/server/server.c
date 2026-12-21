@@ -452,6 +452,8 @@ GNIO_Result gnio_server_destroy(GNIO_Server * s, size_t * out_outstanding) {
     l = next;
   }
   s->listeners = NULL;
+  gnio_server_settings_unref(s, s->settings); // the last: no link is left
+  s->settings = NULL;
   s_free(s, s->threads);
   s->threads = NULL;
   s->thread_count = 0;
@@ -474,13 +476,39 @@ GNIO_Budget * gnio_server_budget(GNIO_Server * s) {
   return s ? s->budget : NULL;
 }
 
+void gnio_server_settings_unref(GNIO_Server * s, GNIO_Settings * settings) {
+  if (!settings) {
+    return;
+  }
+  lock(s);
+  bool last = --settings->refs == 0;
+  unlock(s);
+  if (last) {
+    if (settings->given.release) {
+      settings->given.release(settings->given.data);
+    }
+    s_free(s, settings);
+  }
+}
+
 GNIO_Result gnio_server_reconfigure(GNIO_Server * s,
-    const GNIO_Limits * limits, const GNIO_Timeouts * timeouts) {
+    const GNIO_Limits * limits, const GNIO_Timeouts * timeouts,
+    const GNIO_SettingsData * settings) {
   if (!s || (limits && !limits_valid(limits))
-      || (timeouts && !timeouts_valid(timeouts))) {
+      || (timeouts && !timeouts_valid(timeouts))
+      || (settings && !settings->data)) {
     return GNIO_ERR_INVALID;
   }
-  // Both structs and the budget's two settings change under the one lock an
+  GNIO_Settings * held = NULL;
+  if (settings) {
+    held = s_alloc(s, sizeof *held);
+    if (!held) {
+      return GNIO_ERR_OOM;
+    }
+    held->given = *settings;
+    held->refs = 1;
+  }
+  // The structs and the budget's two settings change under the one lock an
   // accept holds, so no accept sees part of a change, and two callers cannot
   // leave the budget with one's figures and the server with the other's.
   lock(s);
@@ -493,7 +521,13 @@ GNIO_Result gnio_server_reconfigure(GNIO_Server * s,
   if (timeouts) {
     s->timeouts = *timeouts;
   }
+  GNIO_Settings * replaced = NULL;
+  if (held) {
+    replaced = s->settings;
+    s->settings = held;
+  }
   unlock(s);
+  gnio_server_settings_unref(s, replaced);
   return GNIO_OK;
 }
 
@@ -501,7 +535,7 @@ GNIO_Result gnio_server_set_limits(GNIO_Server * s, const GNIO_Limits * limits) 
   if (!limits) {
     return GNIO_ERR_INVALID;
   }
-  return gnio_server_reconfigure(s, limits, NULL);
+  return gnio_server_reconfigure(s, limits, NULL, NULL);
 }
 
 GNIO_Result gnio_server_limits(GNIO_Server * s, GNIO_Limits * out) {
