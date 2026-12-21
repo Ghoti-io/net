@@ -1156,6 +1156,19 @@ plant open-connection-takes-new-proxy-time src/server/link.c testServer \
   'now_ms() >= link->proxy_until) {' \
   'now_ms() >= link->accepted_ms + link->server->timeouts.proxy_header_ms) {'
 
+# A connection not started counts its age from the clock's zero.
+plant conn-age-before-start src/conn/conn.c testEnd_hook \
+  'EndHook.TheAccessorsSayWhatTheReportSays' \
+  'assert: tests/unit/test_end_hook.cpp: ghotiio_net_0_gnio_conn_age_ms(d.n.conn) == 0u' \
+  '  if (!c || !c->started) {
+    return 0;
+  }
+  uint64_t now = c->end_reported' \
+  '  if (!c) {
+    return 0;
+  }
+  uint64_t now = c->end_reported'
+
 # The cutil loop handed back is the first loop's, whichever was asked for.
 plant loop-cutil-wrong-loop src/server/server.c testServer \
   'ServerLoops.TheCutilLoopOfARunThreadsLoopRunsWorkOnItsThread' \

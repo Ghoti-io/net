@@ -117,6 +117,8 @@ TEST(EndHook, TheAccessorsSayWhatTheReportSays) {
     seen = Seen{};
     seen.clock = d.n.vc;
     d.open();
+    // Not started, it has no age, whatever the clock says.
+    ASSERT_EQ(gnio_virtual_clock_advance(d.n.vc, 40), GNIO_OK);
     EXPECT_EQ(gnio_conn_age_ms(d.n.conn), 0u);
     ASSERT_EQ(gnio_conn_start(d.n.conn), GNIO_OK);
     d.n.send("hello");

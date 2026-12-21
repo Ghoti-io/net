@@ -2336,6 +2336,7 @@ rules out:
 | `conn-bytes-nothing-over-tls` | the byte accessor answers nothing for a TLS connection | `EndHook.TheAccessorsSayWhatTheReportSaysOverTls` |
 | `reconfigure-applies-half` | a change refused for its timeouts has applied its limits | `ServerReconfigure.AppliesBothOrNeither` |
 | `reconfigure-timeouts-unlocked` | the timeouts are written without the server's lock | `ServerReconfigure.IsAppliedUnderTheServersLock` |
+| `conn-age-before-start` | a connection not started has an age | `EndHook.TheAccessorsSayWhatTheReportSays` |
 | `open-connection-takes-new-proxy-time` | an open connection is held to the PROXY time in force now | `ServerReconfigure.AnOpenConnectionKeepsItsProxyHeaderTime` |
 | `dial-own-time-ignored` | a dial's own time is not used | `DialEngine.ADialsOwnTimeReplacesTheDialers` |
 | `end-hook-gets-server-name` | the report carries the name the client asked for | `Observability.NoSentinelReachesAHookOrCounter` |
