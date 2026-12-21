@@ -1863,7 +1863,11 @@ named by their reasons); the TLS failure and the alert sent; bytes in and out;
 the time since the accept; the two addresses, the client's behind a PROXY
 listener; and the listener's configured name. A connection refused at accept
 or by `on_accept` was never a connection to the protocol: it is counted and
-not reported. A test sends a marked payload and a server name through a TLS
+not reported. The same figures can be read while the connection lives:
+`gnio_conn_bytes_in()`, `gnio_conn_bytes_out()` and `gnio_conn_age_ms()` are
+what the report will say, and from inside `on_end` on they are what it says,
+so that a protocol can account for its connection without the hook, which
+carries no pointer to it. A test sends a marked payload and a server name through a TLS
 connection and looks for them in everything the hook and the counts hold.
 
 ## The test seam
@@ -2314,6 +2318,8 @@ rules out:
 | `counter-changed-plainly` | a count is changed outside its functions | `check-counters` |
 | `counter-changed-by-memcpy` | a count is changed through its memory | `check-counters` |
 | `end-hook-twice` | the end hook is called twice for one connection | `EndHook.CalledOncePerConnection` |
+| `conn-age-running-after-end` | the age goes on counting while the end is told | `EndHook.TheAccessorsSayWhatTheReportSays` |
+| `conn-bytes-nothing-over-tls` | the byte accessor answers nothing for a TLS connection | `EndHook.TheAccessorsSayWhatTheReportSaysOverTls` |
 | `end-hook-gets-server-name` | the report carries the name the client asked for | `Observability.NoSentinelReachesAHookOrCounter` |
 | `handshake-timeout-counted-as-failure` | a handshake the deadline ended counts as one that failed | `EndHook.CountsAHandshakeThatTimedOut` |
 | `bytes-out-not-counted` | what the transport took is not counted | `EndHook.CalledOncePerConnection` |

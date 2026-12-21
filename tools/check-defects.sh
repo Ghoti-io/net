@@ -2899,6 +2899,20 @@ plant end-hook-twice src/conn/conn.c testEnd_hook \
   '    c->observer.hook.fn(c->observer.hook.user, &report);
     c->observer.hook.fn(c->observer.hook.user, &report);'
 
+# The age goes on counting while the end is being told.
+plant conn-age-running-after-end src/conn/conn.c testEnd_hook \
+  'EndHook.TheAccessorsSayWhatTheReportSays' \
+  'assert: tests/unit/test_end_hook.cpp: seen.age_ms == d.reports[0].duration_ms' \
+  '  uint64_t now = c->end_reported ? c->ended_ms : now_ms(c);' \
+  '  uint64_t now = now_ms(c);'
+
+# The byte accessor answers nothing for a TLS connection.
+plant conn-bytes-nothing-over-tls src/conn/conn.c testEnd_hook \
+  'EndHook.TheAccessorsSayWhatTheReportSaysOverTls' \
+  'assert: tests/unit/test_end_hook.cpp: seen.bytes_out == d.reports[0].bytes_out' \
+  '  return c ? c->bytes_out : 0;' \
+  '  return c && !c->tls ? c->bytes_out : 0;'
+
 # The report carries the name the client asked for.
 plant end-hook-gets-server-name src/conn/conn.c testEnd_hook \
   'Observability.NoSentinelReachesAHookOrCounter' \

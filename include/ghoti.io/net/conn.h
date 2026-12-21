@@ -760,6 +760,41 @@ GNIO_API uint64_t gnio_conn_now_ms(const GNIO_Conn * conn);
 GNIO_API size_t gnio_conn_output_buffered(const GNIO_Conn * conn);
 
 /**
+ * @brief Bytes read from the transport so far: ciphertext, over TLS. A PROXY
+ *        header is read before the connection exists and is not among them.
+ *
+ * What ::GNIO_EndReport.bytes_in reports for this connection; inside `on_end`
+ * it is already that figure.
+ *
+ * @param conn The connection; NULL gives 0.
+ * @return The count.
+ */
+GNIO_API uint64_t gnio_conn_bytes_in(const GNIO_Conn * conn);
+
+/**
+ * @brief Bytes the transport has taken so far: ciphertext, over TLS.
+ *
+ * What ::GNIO_EndReport.bytes_out reports for this connection; inside
+ * `on_end` it is already that figure.
+ *
+ * @param conn The connection; NULL gives 0.
+ * @return The count.
+ */
+GNIO_API uint64_t gnio_conn_bytes_out(const GNIO_Conn * conn);
+
+/**
+ * @brief Milliseconds on the connection's clock since it was accepted (or,
+ *        dialed, since its connection was made).
+ *
+ * It stops when the connection ends: inside `on_end` and afterwards it is
+ * ::GNIO_EndReport.duration_ms.
+ *
+ * @param conn The connection; NULL, or one not started, gives 0.
+ * @return The age.
+ */
+GNIO_API uint64_t gnio_conn_age_ms(const GNIO_Conn * conn);
+
+/**
  * @brief The most bytes gnio_conn_write() would accept now: the room left
  *        under `max_output_bytes`.
  *

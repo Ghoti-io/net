@@ -71,6 +71,102 @@ struct Observed {
 
 } // namespace
 
+namespace {
+
+// What the accessors answered inside on_end, after the clock had moved on:
+// the connection has ended, so its age has stopped.
+struct Seen {
+  uint64_t bytes_in = 0;
+  uint64_t bytes_out = 0;
+  uint64_t age_ms = 0;
+  GNIO_VirtualClock * clock = nullptr;
+  int calls = 0;
+} seen;
+
+void look(Recorder * r) {
+  if (seen.clock != nullptr) {
+    EXPECT_EQ(gnio_virtual_clock_advance(seen.clock, 70), GNIO_OK);
+  }
+  seen.bytes_in = gnio_conn_bytes_in(r->conn);
+  seen.bytes_out = gnio_conn_bytes_out(r->conn);
+  seen.age_ms = gnio_conn_age_ms(r->conn);
+  seen.calls++;
+}
+
+void expect_report_seen(const Observed & d) {
+  ASSERT_EQ(d.reports.size(), 1u);
+  EXPECT_EQ(seen.calls, 1);
+  EXPECT_EQ(seen.bytes_in, d.reports[0].bytes_in);
+  EXPECT_EQ(seen.bytes_out, d.reports[0].bytes_out);
+  EXPECT_EQ(seen.age_ms, d.reports[0].duration_ms);
+}
+
+} // namespace
+
+// The connection's own figures are the end hook's, live: while it runs, inside
+// on_end and afterwards; plaintext, a staged close and a reset.
+TEST(EndHook, TheAccessorsSayWhatTheReportSays) {
+  EXPECT_EQ(gnio_conn_bytes_in(nullptr), 0u);
+  EXPECT_EQ(gnio_conn_bytes_out(nullptr), 0u);
+  EXPECT_EQ(gnio_conn_age_ms(nullptr), 0u);
+  enum { kLocal, kStaged, kReset };
+  for (int how : {kLocal, kStaged, kReset}) {
+    SCOPED_TRACE(how);
+    Observed d;
+    d.r.on_end_hook = look;
+    seen = Seen{};
+    seen.clock = d.n.vc;
+    d.open();
+    EXPECT_EQ(gnio_conn_age_ms(d.n.conn), 0u);
+    ASSERT_EQ(gnio_conn_start(d.n.conn), GNIO_OK);
+    d.n.send("hello");
+    d.n.run();
+    ASSERT_EQ(gnio_conn_write(d.n.conn, u8("goodbye"), 7), GNIO_OK);
+    d.n.run();
+    ASSERT_EQ(gnio_virtual_clock_advance(d.n.vc, 250), GNIO_OK);
+    EXPECT_EQ(gnio_conn_bytes_in(d.n.conn), 5u);
+    EXPECT_EQ(gnio_conn_bytes_out(d.n.conn), 7u);
+    EXPECT_EQ(gnio_conn_age_ms(d.n.conn), 250u);
+    if (how == kLocal) {
+      ASSERT_EQ(gnio_conn_close(d.n.conn, GNIO_END_LOCAL), GNIO_OK);
+    } else if (how == kStaged) {
+      ASSERT_EQ(gnio_conn_close_staged(d.n.conn, 100, 100), GNIO_OK);
+      ASSERT_EQ(gnio_script_advance(d.n.script, 100), GNIO_OK);
+      d.n.run();
+    } else {
+      ASSERT_EQ(gnio_script_reset(d.n.script), GNIO_OK);
+      d.n.run();
+    }
+    expect_report_seen(d);
+    EXPECT_EQ(seen.bytes_in, 5u);
+    EXPECT_EQ(seen.bytes_out, 7u);
+    ASSERT_EQ(gnio_virtual_clock_advance(d.n.vc, 1000), GNIO_OK);
+    EXPECT_EQ(gnio_conn_age_ms(d.n.conn), d.reports[0].duration_ms);
+  }
+}
+
+// Over TLS they are the ciphertext the transport carried, as the report's are.
+TEST(EndHook, TheAccessorsSayWhatTheReportSaysOverTls) {
+  Observed d;
+  Endpoint e;
+  Client c;
+  d.r.on_end_hook = look;
+  seen = Seen{};
+  seen.clock = d.n.vc;
+  d.open();
+  c.step(d.n);
+  ASSERT_EQ(start_tls(d.n, e), GNIO_OK);
+  exchange(d.n, c);
+  ASSERT_TRUE(c.connected());
+  size_t sent = 0;
+  (void)gnio_script_received(d.n.script, &sent);
+  EXPECT_EQ(gnio_conn_bytes_out(d.n.conn), sent);
+  EXPECT_GT(gnio_conn_bytes_in(d.n.conn), 200u);
+  ASSERT_EQ(gnio_conn_close(d.n.conn, GNIO_END_LOCAL), GNIO_OK);
+  expect_report_seen(d);
+  EXPECT_GT(seen.bytes_in, 200u);
+}
+
 TEST(EndHook, CalledOncePerConnection) {
   Observed d;
   d.start();

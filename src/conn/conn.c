@@ -171,6 +171,7 @@ struct GNIO_Conn {
   GNIO_ConnObserver observer;
   uint64_t bytes_in;
   uint64_t bytes_out;
+  uint64_t ended_ms; // when the end was finalized, for the age
   bool hs_pending;       // a handshake counted as started and not yet settled
   bool in_timer;         // on_timeout, or the default end, is running
   GNIO_Timeout timer;    // the timer of `in_timer` or `timed_out`
@@ -572,8 +573,7 @@ static void end_report(const GNIO_Conn * c, GNIO_EndReport * r) {
   r->tls_alert = c->tls ? gtls_conn_alert(c->tls) : 0;
   r->bytes_in = c->bytes_in;
   r->bytes_out = c->bytes_out;
-  uint64_t now = now_ms(c);
-  r->duration_ms = now > c->observer.since_ms ? now - c->observer.since_ms : 0;
+  r->duration_ms = gnio_conn_age_ms(c);
   r->peer = c->observer.info.peer;
   r->local = c->observer.info.local;
   r->dialed = c->observer.dialed;
@@ -585,6 +585,9 @@ static void finalize(GNIO_Conn * c) {
     return;
   }
   c->end_reported = true;
+  // Stamped before anything is told of the end, so that the age read inside
+  // on_end, or after it, is the report's.
+  c->ended_ms = now_ms(c);
   conn_free(c, c->hold);
   c->hold = NULL;
   conn_free(c, c->out);
@@ -1846,6 +1849,22 @@ GNIO_Result gnio_conn_tick(GNIO_Conn * c) {
 
 uint64_t gnio_conn_now_ms(const GNIO_Conn * c) {
   return c ? now_ms(c) : 0;
+}
+
+uint64_t gnio_conn_bytes_in(const GNIO_Conn * c) {
+  return c ? c->bytes_in : 0;
+}
+
+uint64_t gnio_conn_bytes_out(const GNIO_Conn * c) {
+  return c ? c->bytes_out : 0;
+}
+
+uint64_t gnio_conn_age_ms(const GNIO_Conn * c) {
+  if (!c || !c->started) {
+    return 0;
+  }
+  uint64_t now = c->end_reported ? c->ended_ms : now_ms(c);
+  return now > c->observer.since_ms ? now - c->observer.since_ms : 0;
 }
 
 size_t gnio_conn_output_buffered(const GNIO_Conn * c) {
