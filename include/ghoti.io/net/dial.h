@@ -155,6 +155,13 @@ typedef struct GNIO_DialOptions {
   size_t hop_count;         ///< Must be 0.
   GNIO_DialedFn on_dialed;  ///< Told the outcome; required.
   void * user;              ///< Passed to `on_dialed`.
+  /**
+   * This dial's own time from the call to its outcome, in place of the
+   * dialer's ::GNIO_Timeouts.dial_ms; 0 takes the dialer's. For a caller
+   * whose bound changes while its dialer lives, or differs from dial to
+   * dial.
+   */
+  uint64_t dial_ms;
 } GNIO_DialOptions;
 
 /**

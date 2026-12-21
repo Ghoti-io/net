@@ -1724,7 +1724,9 @@ empty. Each later attempt starts `connection_attempt_delay_ms` after the one
 before, or at once when the latest attempt fails, and never within 10 ms of
 the last start. An answer that arrives while attempts are running is sorted
 into what is not yet tried. `dial_ms` is one deadline for the whole dial, the
-lookup included.
+lookup included. One dial may be given a time of its own
+(`GNIO_DialOptions.dial_ms`; 0 takes the dialer's), for a caller whose bound
+differs from dial to dial or changes while its dialer lives.
 
 **The end of a dial.** The first attempt to connect wins. The pending lookup
 and every other attempt are canceled; an attempt that had already connected is
@@ -2335,6 +2337,7 @@ rules out:
 | `reconfigure-applies-half` | a change refused for its timeouts has applied its limits | `ServerReconfigure.AppliesBothOrNeither` |
 | `reconfigure-timeouts-unlocked` | the timeouts are written without the server's lock | `ServerReconfigure.IsAppliedUnderTheServersLock` |
 | `open-connection-takes-new-proxy-time` | an open connection is held to the PROXY time in force now | `ServerReconfigure.AnOpenConnectionKeepsItsProxyHeaderTime` |
+| `dial-own-time-ignored` | a dial's own time is not used | `DialEngine.ADialsOwnTimeReplacesTheDialers` |
 | `end-hook-gets-server-name` | the report carries the name the client asked for | `Observability.NoSentinelReachesAHookOrCounter` |
 | `handshake-timeout-counted-as-failure` | a handshake the deadline ended counts as one that failed | `EndHook.CountsAHandshakeThatTimedOut` |
 | `bytes-out-not-counted` | what the transport took is not counted | `EndHook.CalledOncePerConnection` |

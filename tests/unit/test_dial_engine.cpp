@@ -319,6 +319,29 @@ TEST(DialEngine, DeadlineIsOneForTheWholeDial) {
   }
 }
 
+// A dial given its own time has that, shorter or longer than the dialer's,
+// and the next one given none has the dialer's.
+TEST(DialEngine, ADialsOwnTimeReplacesTheDialers) {
+  World w;
+  w.config.timeouts.dial_ms = 700;
+  ASSERT_EQ(w.create(), GNIO_OK);
+  uint64_t until = 0;
+  for (uint64_t own : {uint64_t{100}, uint64_t{900}, uint64_t{0}}) {
+    SCOPED_TRACE(own);
+    GNIO_DialOptions o = w.options();
+    Outcome * out = &w.outcomes.back();
+    o.dial_ms = own;
+    ASSERT_EQ(gnio_dial_name(w.dialer, nullptr, "host.example", 12, 80, &o,
+                  &out->dial),
+        GNIO_OK);
+    until += 10000; // the script's time, from its start
+    w.run(until);
+    ASSERT_EQ(out->calls, 1);
+    EXPECT_EQ(out->report.failure, GNIO_DIAL_DEADLINE);
+    EXPECT_EQ(out->report.duration_ms, own != 0 ? own : 700u);
+  }
+}
+
 TEST(DialEngine, TheDeadlineCoversTheLookup) {
   World w;
   w.config.timeouts.dial_ms = 700;

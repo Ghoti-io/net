@@ -3050,6 +3050,13 @@ plant deadline-reset-per-attempt src/dial/dial.c testDial_engine \
   d->deadline = after(now, dialer->timeouts.dial_ms);
 '
 
+# A dial's own time is read and not used.
+plant dial-own-time-ignored src/dial/dial.c testDial_engine \
+  'DialEngine.ADialsOwnTimeReplacesTheDialers' \
+  'assert: tests/unit/test_dial_engine.cpp: out->report.duration_ms == own != 0 ? own : 700u' \
+  '      options->dial_ms ? options->dial_ms : dialer->timeouts.dial_ms);' \
+  '      dialer->timeouts.dial_ms);'
+
 # A resolver may dial by name on the dialer it serves.
 plant resolver-reentrancy-recursing src/dial/dial.c testDial_engine \
   'Reentrancy.ResolverDialingByNameGetsInvalid' \

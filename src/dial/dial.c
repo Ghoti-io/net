@@ -1221,7 +1221,8 @@ static GNIO_Dial * new_dial(GNIO_Dialer * dialer, GCU_Loop * loop,
   d->lookup.dial = d;
   d->last_family = V4; // the first is chosen by the order, not by this
   d->started_ms = now_ms(dialer);
-  d->deadline = after(d->started_ms, dialer->timeouts.dial_ms);
+  d->deadline = after(d->started_ms,
+      options->dial_ms ? options->dial_ms : dialer->timeouts.dial_ms);
   d->resolution_at = GNIO_NEVER;
   d->timer_at = GNIO_NEVER;
   d->input = true;
