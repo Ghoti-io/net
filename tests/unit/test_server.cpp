@@ -3061,7 +3061,8 @@ TEST(ServerReconfigure, AnOpenConnectionKeepsItsHandshakeTime) {
   EXPECT_NE(old_one.read_to_end(got, 5000), Got::TIMEOUT);
   EXPECT_TRUE(
       eventually([&] { return stats_of(f.s).handshakes_timed_out == 1; }));
-  EXPECT_EQ(stats_of(f.s).connections, 1u);
+  // Its place is given back a little after its end is counted.
+  EXPECT_TRUE(eventually([&] { return stats_of(f.s).connections == 1; }));
 }
 
 // The same for the handshake time of a connection whose TLS starts only when
@@ -3119,7 +3120,11 @@ TEST(ServerReconfigure, AConnectionIsToldTheSettingsItWasAcceptedUnder) {
     GNIO_ListenerConfig lc = proxy_config(f, &src);
     GCU_Socket_Address a = f.listen(&lc);
     const std::string head = "PROXY TCP4 192.0.2.1 198.51.100.1 1000 443\r\nx";
-    std::string got;
+    // The first byte a connection is answered with: it is open by then.
+    const auto answered = [](Client & c) {
+      std::string got;
+      return c.read_exactly(got, 1) == Got::DATA;
+    };
 
     Client none;
     ASSERT_TRUE(none.connect_to(a));
@@ -3136,11 +3141,11 @@ TEST(ServerReconfigure, AConnectionIsToldTheSettingsItWasAcceptedUnder) {
     EXPECT_EQ(first.released, 0) << "two connections are still to be told";
 
     ASSERT_TRUE(none.send_text(head));
-    EXPECT_EQ(none.read_exactly(got, 1), Got::DATA);
+    EXPECT_TRUE(answered(none));
     ASSERT_TRUE(f.wait_accepted(1));
     EXPECT_EQ(f.peer(0)->info.settings, nullptr);
     ASSERT_TRUE(old_one.send_text(head));
-    EXPECT_EQ(old_one.read_exactly(got, 1), Got::DATA);
+    EXPECT_TRUE(answered(old_one));
     ASSERT_TRUE(f.wait_accepted(2));
     EXPECT_EQ(f.peer(1)->info.settings, &first);
     EXPECT_TRUE(f.peer(1)->settings_gone) << "still named after on_accept";
@@ -3151,7 +3156,7 @@ TEST(ServerReconfigure, AConnectionIsToldTheSettingsItWasAcceptedUnder) {
     Client new_one;
     ASSERT_TRUE(new_one.connect_to(a));
     ASSERT_TRUE(new_one.send_text(head));
-    EXPECT_EQ(new_one.read_exactly(got, 1), Got::DATA);
+    EXPECT_TRUE(answered(new_one));
     ASSERT_TRUE(f.wait_accepted(3));
     EXPECT_EQ(f.peer(2)->info.settings, &second);
 
