@@ -1113,9 +1113,48 @@ plant pressure-not-set-at-create src/server/server.c testServer \
 plant pressure-not-changed-by-set-limits src/server/server.c testServer \
   'ServerLimits.ThePressureShareIsTheBudgets' \
   'assert: tests/unit/test_server.cpp: ghotiio_net_0_gnio_budget_pressure(ghotiio_net_0_gnio_server_budget(f.s)) == 320u' \
-  '  (void)gnio_budget_set_pressure(s->budget,
-      pressure_of(limits)); // validated above' \
+  '    (void)gnio_budget_set_pressure(s->budget,
+        pressure_of(limits)); // validated above' \
   ''
+
+# A refused change has applied its limits before the timeouts are checked.
+plant reconfigure-applies-half src/server/server.c testServer \
+  'ServerReconfigure.AppliesBothOrNeither' \
+  'assert: tests/unit/test_server.cpp: Value of: same(is_l, was_l)' \
+  '  if (!s || (limits && !limits_valid(limits))
+      || (timeouts && !timeouts_valid(timeouts))) {
+    return GNIO_ERR_INVALID;
+  }' \
+  '  if (!s || (limits && !limits_valid(limits))) {
+    return GNIO_ERR_INVALID;
+  }
+  if (timeouts && !timeouts_valid(timeouts)) {
+    lock(s);
+    if (limits) {
+      s->limits = *limits;
+    }
+    unlock(s);
+    return GNIO_ERR_INVALID;
+  }'
+
+# The timeouts are written without the lock an accept reads them under.
+plant reconfigure-timeouts-unlocked src/server/server.c testServer \
+  'ServerReconfigure.IsAppliedUnderTheServersLock' \
+  'assert: tests/unit/test_server.cpp: f.s->timeouts.handshake_ms == 10000u' \
+  '  lock(s);
+  if (limits) {' \
+  '  if (timeouts) {
+    s->timeouts = *timeouts;
+  }
+  lock(s);
+  if (limits) {'
+
+# A connection already open is held to the time in force now, not its own.
+plant open-connection-takes-new-proxy-time src/server/link.c testServer \
+  'ServerReconfigure.AnOpenConnectionKeepsItsProxyHeaderTime' \
+  'assert: tests/unit/test_server.cpp: old_one.read_to_end(got, 5000) == Got::RESET' \
+  'now_ms() >= link->proxy_until) {' \
+  'now_ms() >= link->accepted_ms + link->server->timeouts.proxy_header_ms) {'
 
 # The cutil loop handed back is the first loop's, whichever was asked for.
 plant loop-cutil-wrong-loop src/server/server.c testServer \

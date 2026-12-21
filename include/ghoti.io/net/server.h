@@ -503,6 +503,48 @@ GNIO_API GNIO_Result gnio_server_set_limits(GNIO_Server * server,
     const GNIO_Limits * limits);
 
 /**
+ * @brief Change the server's limits, its timeouts or both, as one step: both
+ *        are checked before either is applied, and no accept takes part of a
+ *        change. Callable from any thread.
+ *
+ * The limits apply as gnio_server_set_limits() says. A server reads two of
+ * the timeouts, `handshake_ms` and `proxy_header_ms`, when it accepts a
+ * connection: a connection keeps the two it was accepted with, and new ones
+ * take the new ones. The dialer's fields are not the server's: a dialer is
+ * given its own.
+ *
+ * @param server The server.
+ * @param limits The new limits, copied; NULL to leave them.
+ * @param timeouts The new timeouts, copied; NULL to leave them.
+ *        `proxy_header_ms` is at least 1; a `handshake_ms` of 0 selects the
+ *        default.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for a NULL server or settings that
+ *         are refused, and then neither struct has changed.
+ */
+GNIO_API GNIO_Result gnio_server_reconfigure(GNIO_Server * server,
+    const GNIO_Limits * limits, const GNIO_Timeouts * timeouts);
+
+/**
+ * @brief The limits in force. Callable from any thread.
+ *
+ * @param server The server.
+ * @param out Receives them.
+ * @return ::GNIO_OK, or ::GNIO_ERR_INVALID for NULL.
+ */
+GNIO_API GNIO_Result gnio_server_limits(GNIO_Server * server,
+    GNIO_Limits * out);
+
+/**
+ * @brief The timeouts in force. Callable from any thread.
+ *
+ * @param server The server.
+ * @param out Receives them.
+ * @return ::GNIO_OK, or ::GNIO_ERR_INVALID for NULL.
+ */
+GNIO_API GNIO_Result gnio_server_timeouts(GNIO_Server * server,
+    GNIO_Timeouts * out);
+
+/**
  * @brief Stop: close every listener, tell every connection (`on_stop`),
  *        and once @p drain_ms has passed end each one still open
  *        (::GNIO_END_STOPPED). Hand-offs not yet taken are closed. Each

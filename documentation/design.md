@@ -793,6 +793,18 @@ served and no `TIME_WAIT` is left here, and it is counted by reason in
 stops a listener. `gnio_server_set_limits` changes the caps for connections
 accepted from then on; open ones are not closed.
 
+**Changing a running server.** `gnio_server_reconfigure` takes new limits, new
+timeouts or both (NULL leaves one as it is), checks both and applies both or
+neither under the lock an accept holds, the budget's limit and pressure share
+with them. A connection keeps the handshake and PROXY header times it was
+accepted with; only new ones take the new values. A lowered cap closes
+nothing. `gnio_server_limits` and `gnio_server_timeouts` say what is in force,
+so that a layer above has one place to read it from and keeps no copy that
+could differ. The one rule among the timeouts a server reads is that
+`proxy_header_ms` is at least 1, at creation as later: at 0 every PROXY
+connection was refused the moment it was accepted. A `handshake_ms` of 0
+selects the default.
+
 **Accept errors.** An accept that fails is sorted by what it means, from
 POSIX `accept`, the Linux accept(2) page and Winsock's error codes:
 
@@ -2320,6 +2332,9 @@ rules out:
 | `end-hook-twice` | the end hook is called twice for one connection | `EndHook.CalledOncePerConnection` |
 | `conn-age-running-after-end` | the age goes on counting while the end is told | `EndHook.TheAccessorsSayWhatTheReportSays` |
 | `conn-bytes-nothing-over-tls` | the byte accessor answers nothing for a TLS connection | `EndHook.TheAccessorsSayWhatTheReportSaysOverTls` |
+| `reconfigure-applies-half` | a change refused for its timeouts has applied its limits | `ServerReconfigure.AppliesBothOrNeither` |
+| `reconfigure-timeouts-unlocked` | the timeouts are written without the server's lock | `ServerReconfigure.IsAppliedUnderTheServersLock` |
+| `open-connection-takes-new-proxy-time` | an open connection is held to the PROXY time in force now | `ServerReconfigure.AnOpenConnectionKeepsItsProxyHeaderTime` |
 | `end-hook-gets-server-name` | the report carries the name the client asked for | `Observability.NoSentinelReachesAHookOrCounter` |
 | `handshake-timeout-counted-as-failure` | a handshake the deadline ended counts as one that failed | `EndHook.CountsAHandshakeThatTimedOut` |
 | `bytes-out-not-counted` | what the transport took is not counted | `EndHook.CalledOncePerConnection` |

@@ -176,7 +176,7 @@ typedef struct {
    *  included (read by TLS wrapping). 10 s. */
   uint64_t handshake_ms;
   /** From accept to the end of a PROXY header, on a listener that takes one
-   *  (read by the listener). 10 s. */
+   *  (read by the listener). At least 1. 10 s. */
   uint64_t proxy_header_ms;
   /** From a dial call to its outcome, lookups and every attempt included
    *  (read by the dialer). At least 1. 30 s. */

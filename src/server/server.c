@@ -290,6 +290,13 @@ static bool limits_valid(const GNIO_Limits * l) {
       && l->budget_pressure_permille <= 1000;
 }
 
+/* The timeouts a server reads are the listener's two. A PROXY header's zero
+ * time would refuse every connection the moment it was accepted; a zero
+ * handshake time selects the default. */
+static bool timeouts_valid(const GNIO_Timeouts * t) {
+  return t->proxy_header_ms > 0;
+}
+
 /* The pressure share in effect: 0 selects the default. */
 static uint64_t pressure_of(const GNIO_Limits * l) {
   return l->budget_pressure_permille ? l->budget_pressure_permille
@@ -303,7 +310,8 @@ GNIO_Result gnio_server_create(const GNIO_ServerConfig * config,
     gnio_server_config_default(&defaults);
     config = &defaults;
   }
-  if (!out_server || !limits_valid(&config->limits)) {
+  if (!out_server || !limits_valid(&config->limits)
+      || !timeouts_valid(&config->timeouts)) {
     return GNIO_ERR_INVALID;
   }
   const GNIO_Allocator * base =
@@ -466,16 +474,53 @@ GNIO_Budget * gnio_server_budget(GNIO_Server * s) {
   return s ? s->budget : NULL;
 }
 
+GNIO_Result gnio_server_reconfigure(GNIO_Server * s,
+    const GNIO_Limits * limits, const GNIO_Timeouts * timeouts) {
+  if (!s || (limits && !limits_valid(limits))
+      || (timeouts && !timeouts_valid(timeouts))) {
+    return GNIO_ERR_INVALID;
+  }
+  // Both structs and the budget's two settings change under the one lock an
+  // accept holds, so no accept sees part of a change, and two callers cannot
+  // leave the budget with one's figures and the server with the other's.
+  lock(s);
+  if (limits) {
+    s->limits = *limits;
+    gnio_budget_set_limit(s->budget, limits->budget_bytes);
+    (void)gnio_budget_set_pressure(s->budget,
+        pressure_of(limits)); // validated above
+  }
+  if (timeouts) {
+    s->timeouts = *timeouts;
+  }
+  unlock(s);
+  return GNIO_OK;
+}
+
 GNIO_Result gnio_server_set_limits(GNIO_Server * s, const GNIO_Limits * limits) {
-  if (!s || !limits || !limits_valid(limits)) {
+  if (!limits) {
+    return GNIO_ERR_INVALID;
+  }
+  return gnio_server_reconfigure(s, limits, NULL);
+}
+
+GNIO_Result gnio_server_limits(GNIO_Server * s, GNIO_Limits * out) {
+  if (!s || !out) {
     return GNIO_ERR_INVALID;
   }
   lock(s);
-  s->limits = *limits;
+  *out = s->limits;
   unlock(s);
-  gnio_budget_set_limit(s->budget, limits->budget_bytes);
-  (void)gnio_budget_set_pressure(s->budget,
-      pressure_of(limits)); // validated above
+  return GNIO_OK;
+}
+
+GNIO_Result gnio_server_timeouts(GNIO_Server * s, GNIO_Timeouts * out) {
+  if (!s || !out) {
+    return GNIO_ERR_INVALID;
+  }
+  lock(s);
+  *out = s->timeouts;
+  unlock(s);
   return GNIO_OK;
 }
 
