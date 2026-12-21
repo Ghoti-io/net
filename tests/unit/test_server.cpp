@@ -3220,6 +3220,7 @@ TEST(ServerReconfigure, NoAcceptSeesPartOfAChange) {
     gnio_limits_default(&l[i]);
     gnio_timeouts_default(&t[i]);
     l[i].max_connections = 100u + i;
+    l[i].budget_bytes = (1u << 22) + i;
     t[i].handshake_ms = 100u + i;
   }
   GNIO_SettingsData d = h[0].data();
@@ -3233,24 +3234,135 @@ TEST(ServerReconfigure, NoAcceptSeesPartOfAChange) {
     }
   });
   size_t mixed = 0;
+  size_t budget_mixed = 0;
   size_t changes = 0;
   uint64_t last = 100;
   const auto until = std::chrono::steady_clock::now() + 10s;
-  while (changes < 20000 && mixed == 0
+  while (changes < 20000 && mixed == 0 && budget_mixed == 0
       && std::chrono::steady_clock::now() < until) {
     GCU_MUTEX_LOCK(f.s->lock);
     const uint64_t a = f.s->limits.max_connections;
     const uint64_t b = f.s->timeouts.handshake_ms;
     const void * s = f.s->settings->given.data;
+    const uint64_t budget = gnio_budget_limit(f.s->budget);
     GCU_MUTEX_UNLOCK(f.s->lock);
     mixed += a != b || s != &h[a - 100];
+    budget_mixed += budget != l[a - 100].budget_bytes;
     changes += a != last;
     last = a;
   }
   stop = true;
   changer.join();
   EXPECT_EQ(mixed, 0u) << "part of a change was seen";
+  EXPECT_EQ(budget_mixed, 0u) << "the budget's part of a change was not seen";
   EXPECT_GT(changes, 100u) << "too few changes were seen to say anything";
+}
+
+// What is in force is read whole: the first and the last fields of each
+// struct are always one change's.
+TEST(ServerReconfigure, WhatIsInForceIsReadWhole) {
+  Fixture f;
+  f.make();
+  GNIO_Limits l[2];
+  GNIO_Timeouts t[2];
+  for (int i = 0; i < 2; i++) {
+    gnio_limits_default(&l[i]);
+    gnio_timeouts_default(&t[i]);
+    l[i].budget_bytes = (1u << 22) + i;
+    l[i].max_connections = 100u + i;
+    t[i].handshake_ms = 100u + i;
+    t[i].connection_attempt_delay_ms = 100u + i;
+  }
+  ASSERT_EQ(gnio_server_reconfigure(f.s, &l[0], &t[0], nullptr), GNIO_OK);
+  std::atomic<bool> stop{false};
+  std::thread changer([&] {
+    for (unsigned n = 1; !stop.load(); n++) {
+      EXPECT_EQ(gnio_server_reconfigure(f.s, &l[n % 2], &t[n % 2], nullptr),
+          GNIO_OK);
+    }
+  });
+  size_t torn_limits = 0;
+  size_t torn_timeouts = 0;
+  size_t changes = 0;
+  uint64_t last = 100;
+  const auto until = std::chrono::steady_clock::now() + 10s;
+  for (size_t n = 0; (n < 300000 || changes < 1000)
+      && std::chrono::steady_clock::now() < until; n++) {
+    GNIO_Limits a;
+    GNIO_Timeouts b;
+    EXPECT_EQ(gnio_server_limits(f.s, &a), GNIO_OK);
+    EXPECT_EQ(gnio_server_timeouts(f.s, &b), GNIO_OK);
+    torn_limits +=
+        a.budget_bytes - (1u << 22) != a.max_connections - 100u;
+    torn_timeouts += b.handshake_ms != b.connection_attempt_delay_ms;
+    changes += a.max_connections != last;
+    last = a.max_connections;
+  }
+  stop = true;
+  changer.join();
+  EXPECT_EQ(torn_limits, 0u);
+  EXPECT_EQ(torn_timeouts, 0u);
+  EXPECT_GT(changes, 100u) << "too few changes were seen to say anything";
+}
+
+TEST(ServerReconfigure, SettingNoLimitsIsRefused) {
+  Fixture f;
+  f.make();
+  EXPECT_EQ(gnio_server_set_limits(f.s, nullptr), GNIO_ERR_INVALID);
+}
+
+// Each connection has one change's settings from its accept: the
+// application's, and the limits it is held to beside them.
+TEST(ServerReconfigure, AConnectionTakesOneChangeWhole) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GCU_Socket_Address a = f.listen();
+  GNIO_Limits l[2];
+  Held h[2];
+  for (int i = 0; i < 2; i++) {
+    gnio_limits_default(&l[i]);
+    l[i].max_output_bytes = 1000u + i;
+  }
+  GNIO_SettingsData d = h[0].data();
+  ASSERT_EQ(gnio_server_reconfigure(f.s, &l[0], nullptr, &d), GNIO_OK);
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> changers;
+  for (int i = 0; i < 2; i++) {
+    changers.emplace_back([&, i] {
+      while (!stop.load()) {
+        GNIO_SettingsData give = h[i].data();
+        EXPECT_EQ(gnio_server_reconfigure(f.s, &l[i], nullptr, &give), GNIO_OK);
+        std::this_thread::yield();
+      }
+    });
+  }
+  size_t of[2] = {0, 0};
+  size_t mixed = 0;
+  const auto until = std::chrono::steady_clock::now() + 20s;
+  for (size_t n = 0; (n < 400 || of[0] == 0 || of[1] == 0)
+      && std::chrono::steady_clock::now() < until; n++) {
+    Client c;
+    if (!c.connect_to(a)) {
+      ADD_FAILURE() << "connection " << n;
+      break;
+    }
+    expect_echo(c, "x");
+    const size_t i = f.peer(n)->room_at_open - 1000u;
+    if (i > 1) {
+      ADD_FAILURE() << "neither change's: " << i;
+      break;
+    }
+    of[i]++;
+    mixed += f.peer(n)->info.settings != &h[i];
+  }
+  stop = true;
+  for (std::thread & th : changers) {
+    th.join();
+  }
+  EXPECT_EQ(mixed, 0u);
+  EXPECT_GT(of[0], 0u);
+  EXPECT_GT(of[1], 0u);
 }
 
 // Two threads changing everything while connections are accepted: each

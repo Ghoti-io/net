@@ -2348,6 +2348,11 @@ rules out:
 | `reconfigure-applies-half` | a change refused for its timeouts has applied its limits | `ServerReconfigure.AppliesBothOrNeither` |
 | `reconfigure-timeouts-unlocked` | the timeouts are written without the server's lock | `ServerReconfigure.IsAppliedUnderTheServersLock` |
 | `reconfigure-in-two-steps` | the timeouts change in a second hold of the lock | `ServerReconfigure.NoAcceptSeesPartOfAChange` |
+| `reconfigure-budget-outside-the-lock` | the budget's limit changes outside the lock its limits change under | `ServerReconfigure.NoAcceptSeesPartOfAChange` |
+| `limits-read-unlocked` | the limits in force are copied out without the lock | `ServerReconfigure.WhatIsInForceIsReadWhole` |
+| `timeouts-read-unlocked` | the timeouts in force are copied out without the lock | `ServerReconfigure.WhatIsInForceIsReadWhole` |
+| `set-no-limits-taken` | setting no limits is taken for a change of nothing | `ServerReconfigure.SettingNoLimitsIsRefused` |
+| `accept-in-two-holds` | an accept reads the limits in one hold of the lock and takes the application's settings in another | `ServerReconfigure.AConnectionTakesOneChangeWhole` |
 | `handshake-time-read-late` | a connection whose TLS follows its PROXY header takes the handshake time in force then | `ServerReconfigure.AWaitingConnectionKeepsItsHandshakeTime` |
 | `settings-read-late` | `on_accept` is told the settings in force when it is called | `ServerReconfigure.AConnectionIsToldTheSettingsItWasAcceptedUnder` |
 | `settings-named-after-accept` | a connection goes on naming settings that may be gone | `ServerReconfigure.AConnectionIsToldTheSettingsItWasAcceptedUnder` |

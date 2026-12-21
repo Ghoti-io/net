@@ -1172,6 +1172,54 @@ plant reconfigure-in-two-steps src/server/server.c testServer \
     s->timeouts = *timeouts;
   }'
 
+# The budget changes outside the lock its limits change under.
+plant reconfigure-budget-outside-the-lock src/server/server.c testServer \
+  'ServerReconfigure.NoAcceptSeesPartOfAChange' \
+  'assert: tests/unit/test_server.cpp: budget_mixed == 0u' \
+  '    gnio_budget_set_limit(s->budget, limits->budget_bytes);
+' \
+  '    unlock(s);
+    gnio_budget_set_limit(s->budget, limits->budget_bytes);
+    lock(s);
+'
+
+# What is in force is copied out while a change is being written.
+plant limits-read-unlocked src/server/server.c testServer \
+  'ServerReconfigure.WhatIsInForceIsReadWhole' \
+  'assert: tests/unit/test_server.cpp: torn_limits == 0u' \
+  '  lock(s);
+  *out = s->limits;
+  unlock(s);' \
+  '  *out = s->limits;'
+
+plant timeouts-read-unlocked src/server/server.c testServer \
+  'ServerReconfigure.WhatIsInForceIsReadWhole' \
+  'assert: tests/unit/test_server.cpp: torn_timeouts == 0u' \
+  '  lock(s);
+  *out = s->timeouts;
+  unlock(s);' \
+  '  *out = s->timeouts;'
+
+# No limits to set is taken for a change of nothing.
+plant set-no-limits-taken src/server/server.c testServer \
+  'ServerReconfigure.SettingNoLimitsIsRefused' \
+  'assert: tests/unit/test_server.cpp: ghotiio_net_0_gnio_server_set_limits(f.s, nullptr) == GNIO_ERR_INVALID' \
+  '  if (!limits) {
+    return GNIO_ERR_INVALID;
+  }
+  return gnio_server_reconfigure' \
+  '  return gnio_server_reconfigure'
+
+# An accept reads the limits in one hold of the lock and takes the
+# application's settings in another.
+plant accept-in-two-holds src/server/server.c testServer \
+  'ServerReconfigure.AConnectionTakesOneChangeWhole' \
+  'assert: tests/unit/test_server.cpp: mixed == 0u' \
+  '  st.handshake_ms = s->timeouts.handshake_ms;' \
+  '  st.handshake_ms = s->timeouts.handshake_ms;
+  unlock(s);
+  lock(s);'
+
 # A connection whose TLS starts after its PROXY header takes the handshake
 # time in force then.
 plant handshake-time-read-late src/server/link.c testServer \
