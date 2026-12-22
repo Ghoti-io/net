@@ -59,7 +59,10 @@
 
 #ifdef __linux__
 #include <linux/sockios.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #endif
 
 #define RX_MIN 128 // a whole version 1 PROXY header (107) fits
@@ -100,6 +103,7 @@ struct GNIO_Link {
   GNIO_EndReason end_as; // a dialed link's, when its timer could not start
   size_t hold_bytes;
   size_t max_output_bytes;
+  uint64_t max_unsent_bytes;
   uint64_t proxy_until; // monotonic ms
   uint64_t accepted_ms;  // monotonic ms: the TLS handshake's time runs from here
   uint64_t handshake_ms;
@@ -198,6 +202,7 @@ GNIO_Link * gnio_link_create(GNIO_Server * s, const GNIO_LinkStart * st) {
   link->key = st->key;
   link->hold_bytes = st->hold_bytes;
   link->max_output_bytes = st->max_output_bytes;
+  link->max_unsent_bytes = st->max_unsent_bytes;
   link->proxy_until = GNIO_NEVER;
   link->timer_at = GNIO_NEVER;
   link->accepted_ms = now_ms();
@@ -562,6 +567,36 @@ static void link_transport(GNIO_Link * link, GNIO_Transport * t) {
 #endif
 }
 
+/*
+ * Bound what the system holds of the connection's output unsent. Without it a
+ * TCP socket's send buffer grows for as long as its owner writes (tcp_wmem, 4
+ * MiB for a socket by default), and a peer that stops reading leaves all of it
+ * there, outside the budget. The loop's write is a send() that takes what fits
+ * and waits for room for the rest, and Linux applies the bound to both, so
+ * what does not fit stays in this link and the connection, which the budget
+ * counts. SO_SNDBUF would bound it too, and with it what is in flight, which
+ * is what a long path's throughput is made of.
+ *
+ * A socket that refuses the option keeps the system's own limits.
+ */
+static void bound_unsent(const GNIO_Link * link) {
+#ifdef __linux__
+  uint64_t most = link->max_unsent_bytes;
+  if (most == 0) {
+    GNIO_Limits defaults;
+    gnio_limits_default(&defaults);
+    most = defaults.max_unsent_bytes;
+  }
+  if (most <= INT32_MAX) {
+    int value = (int)most;
+    (void)setsockopt((int)gcu_socket_native(link->sock), IPPROTO_TCP,
+        TCP_NOTSENT_LOWAT, &value, sizeof value);
+  }
+#else
+  (void)link;
+#endif
+}
+
 /* ---- A dialed socket ------------------------------------------------------ */
 
 bool gnio_link_dialed(const GNIO_Allocator * allocator, GCU_Loop * loop,
@@ -604,6 +639,8 @@ GNIO_Result gnio_link_attach(const GNIO_Transport * transport,
   if (!link->rx || !link->tx) {
     return GNIO_ERR_OOM;
   }
+  link->max_unsent_bytes = limits->max_unsent_bytes;
+  bound_unsent(link);
   link->clock = clock;
   link->conn = conn;
   GNIO_ConnDriver d;
@@ -635,6 +672,7 @@ static void begin_protocol(GNIO_Link * link) {
   link->tx = l_alloc(link, link->tx_cap);
   GNIO_Transport t;
   link_transport(link, &t);
+  bound_unsent(link);
   GNIO_Limits limits;
   gnio_limits_default(&limits);
   limits.hold_bytes = link->hold_bytes;

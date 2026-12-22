@@ -202,6 +202,7 @@ typedef struct GNIO_LinkStart {
   GNIO_ClientKey key;
   size_t hold_bytes;
   size_t max_output_bytes;
+  uint64_t max_unsent_bytes;
   uint64_t proxy_header_ms;
   uint64_t handshake_ms;
 } GNIO_LinkStart;

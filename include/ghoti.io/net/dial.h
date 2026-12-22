@@ -207,8 +207,8 @@ typedef struct GNIO_DialerConfig {
    */
   GNIO_Budget * budget;
   const GNIO_Clock * clock; ///< NULL for the system's.
-  /** `hold_bytes` and `max_output_bytes` of each connection,
-   *  `max_dial_lookups` and `first_address_family_count`. */
+  /** `hold_bytes`, `max_output_bytes` and `max_unsent_bytes` of each
+   *  connection, `max_dial_lookups` and `first_address_family_count`. */
   GNIO_Limits limits;
   /** `dial_ms`, `resolution_delay_ms`, `connection_attempt_delay_ms`
    *  and `handshake_ms`. */

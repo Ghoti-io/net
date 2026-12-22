@@ -1560,6 +1560,7 @@ static bool accept_one(GNIO_Listener * l, GCU_Socket * sock,
   }
   st.hold_bytes = (size_t)s->limits.hold_bytes;
   st.max_output_bytes = (size_t)s->limits.max_output_bytes;
+  st.max_unsent_bytes = s->limits.max_unsent_bytes;
   st.proxy_header_ms = s->timeouts.proxy_header_ms;
   st.handshake_ms = s->timeouts.handshake_ms;
   // Made and posted under the lock: a loop's destroy marks it gone under the

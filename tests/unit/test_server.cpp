@@ -31,6 +31,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <memory>
@@ -64,6 +65,7 @@ static bool client_connect_reset_error() {
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -778,6 +780,137 @@ TEST(Server, AProtocolThatDeclinesClosesTheConnection) {
     return st.refused_by_protocol == 1 && st.connections == 0;
   }));
 }
+
+/* ---- What the system holds unsent ---------------------------------------------- */
+
+#ifdef __linux__
+namespace {
+
+const size_t MUCH = 8 * 1024 * 1024;
+// The most one segment as Linux builds them holds, which is what the bound may
+// be passed by.
+const uint64_t SEGMENT = 64 * 1024;
+
+// The most a socket's send buffer grows to on this host.
+uint64_t send_buffer_most() {
+  std::ifstream f("/proc/sys/net/ipv4/tcp_wmem");
+  uint64_t least = 0;
+  uint64_t first = 0;
+  uint64_t most = 0;
+  f >> least >> first >> most;
+  return most;
+}
+
+// A client that asks for MUCH and reads none of it: what has left the server's
+// connection and has not reached the client, once that stands still.
+struct Stopped {
+  Client c;
+  uint64_t unsent = 0;
+
+  void ask(Fixture & f, const GCU_Socket_Address & a) {
+    ASSERT_TRUE(c.open(AF_INET));
+    int small = 32 * 1024; // and no growing with the reader's speed
+    ASSERT_EQ(setsockopt(c.fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof small), 0);
+    const uint64_t before = stats_of(f.s).bytes_out;
+    ASSERT_TRUE(c.connect_to(a));
+    ASSERT_TRUE(c.send_text("much"));
+    uint64_t last = 0;
+    int still = 0;
+    ASSERT_TRUE(eventually([&] {
+      std::this_thread::sleep_for(10ms);
+      const uint64_t now = stats_of(f.s).bytes_out - before;
+      still = now != 0 && now == last ? still + 1 : 0;
+      last = now;
+      return still >= 20;
+    }));
+    int arrived = 0;
+    ASSERT_EQ(ioctl(c.fd, FIONREAD, &arrived), 0);
+    unsent = last - static_cast<uint64_t>(arrived);
+  }
+
+  void read_it_all() {
+    std::string got;
+    got.reserve(MUCH);
+    EXPECT_EQ(c.read_exactly(got, MUCH), Got::DATA);
+    EXPECT_EQ(got.size(), MUCH);
+    EXPECT_EQ(got.find_first_not_of('w'), std::string::npos);
+  }
+};
+
+void write_much(Fixture & f, uint64_t max_unsent, GNIO_ServerConfig * cfg) {
+  gnio_server_config_default(cfg);
+  cfg->limits.max_output_bytes = MUCH;
+  cfg->limits.max_unsent_bytes = max_unsent;
+  f.pause_on = "much";
+  f.write_on_pause = MUCH;
+}
+
+} // namespace
+
+// The connection keeps what the system has not room for, and the client that
+// reads after all gets every octet.
+TEST(ServerUnsent, WhatTheSystemHoldsForAStoppedReaderIsBounded) {
+  GNIO_Limits defaults;
+  gnio_limits_default(&defaults);
+  for (uint64_t asked : {uint64_t{16 * 1024}, uint64_t{0}}) {
+    SCOPED_TRACE(asked);
+    const uint64_t bound = asked ? asked : defaults.max_unsent_bytes;
+    Fixture f;
+    GNIO_ServerConfig cfg;
+    write_much(f, asked, &cfg);
+    f.make(&cfg);
+    f.add_loop();
+    Stopped one;
+    ASSERT_NO_FATAL_FAILURE(one.ask(f, f.listen()));
+    EXPECT_LE(one.unsent, bound + SEGMENT);
+    one.read_it_all();
+  }
+}
+
+TEST(ServerUnsent, AChangedBoundIsANewConnections) {
+  Fixture f;
+  GNIO_ServerConfig cfg;
+  write_much(f, uint64_t{1} << 31, &cfg);
+  f.make(&cfg);
+  f.add_loop();
+  GCU_Socket_Address a = f.listen();
+  cfg.limits.max_unsent_bytes = 16 * 1024;
+  ASSERT_EQ(gnio_server_set_limits(f.s, &cfg.limits), GNIO_OK);
+  Stopped one;
+  ASSERT_NO_FATAL_FAILURE(one.ask(f, a));
+  EXPECT_LE(one.unsent, 16 * 1024 + SEGMENT);
+  one.read_it_all();
+}
+
+// A value past INT32_MAX leaves the system's own limits: what is held grows
+// with what is written, which also shows that the client of these tests can
+// tell the two apart.
+TEST(ServerUnsent, ABoundPastTheOptionsLeavesTheSystemsOwn) {
+  if (send_buffer_most() < 2 * 1024 * 1024) {
+    GTEST_SKIP() << "tcp_wmem lets a send buffer grow to "
+                 << send_buffer_most() << " here";
+  }
+  Fixture f;
+  GNIO_ServerConfig cfg;
+  write_much(f, uint64_t{1} << 31, &cfg);
+  f.make(&cfg);
+  f.add_loop();
+  Stopped one;
+  ASSERT_NO_FATAL_FAILURE(one.ask(f, f.listen()));
+  EXPECT_GT(one.unsent, 512 * 1024u);
+  one.read_it_all();
+}
+#else
+TEST(ServerUnsent, WhatTheSystemHoldsForAStoppedReaderIsBounded) {
+  GTEST_SKIP() << "TCP_NOTSENT_LOWAT and what is unsent are Linux's";
+}
+TEST(ServerUnsent, AChangedBoundIsANewConnections) {
+  GTEST_SKIP() << "TCP_NOTSENT_LOWAT and what is unsent are Linux's";
+}
+TEST(ServerUnsent, ABoundPastTheOptionsLeavesTheSystemsOwn) {
+  GTEST_SKIP() << "TCP_NOTSENT_LOWAT and what is unsent are Linux's";
+}
+#endif // __linux__
 
 /* ---- The hand-off -------------------------------------------------------------- */
 

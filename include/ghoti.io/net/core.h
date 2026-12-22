@@ -137,6 +137,19 @@ typedef struct {
    * least 1. 64 KiB.
    */
   uint64_t max_output_bytes;
+  /**
+   * Bytes of one connection's output the operating system may hold without
+   * having sent them (`TCP_NOTSENT_LOWAT`), beyond which the connection keeps
+   * its output itself, where `max_output_bytes` and the budget bound it (read
+   * by the listener and the dialer). It is exceeded by at most one segment as
+   * the system builds them, up to 64 KiB. What was sent and not yet
+   * acknowledged is not counted: the peer's receive window and the congestion
+   * window bound that. 0 selects the default, so a zeroed field (a struct from
+   * before this field existed) is bounded; a value past `INT32_MAX` sets
+   * nothing and leaves the system's own limits. Linux; elsewhere it sets
+   * nothing. 128 KiB.
+   */
+  uint64_t max_unsent_bytes;
   /** The memory budget shared by everything a server holds, in bytes; see
    *  gnio_budget_create(). 512 MiB. */
   uint64_t budget_bytes;

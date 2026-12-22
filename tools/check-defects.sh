@@ -4037,6 +4037,37 @@ plant early-net-cut-abortive src/conn/conn.c testTls_early \
   'if (handshake_cut && c->raw_len == 0) {' \
   'if (handshake_cut && c->raw_len == 0 && early_unread(c) == 0) {'
 
+# What the system holds unsent is not bounded: a client that does not read
+# leaves megabytes there, which no budget counts.
+plant unsent-unbounded src/server/link.c testServer \
+  'ServerUnsent.WhatTheSystemHoldsForAStoppedReaderIsBounded' \
+  'assert: tests/unit/test_server.cpp: Expected: (one.unsent) <= (bound + SEGMENT)' \
+  '  link_transport(link, &t);
+  bound_unsent(link);' \
+  '  link_transport(link, &t);'
+
+# The same for a dialed connection.
+plant unsent-unbounded-dialed src/server/link.c testDial_loop \
+  'DialLoop.BothEndsBoundWhatTheSystemHoldsUnsent' \
+  'assert: tests/unit/test_dial_loop.cpp: static_cast<uint64_t>(dialed.most_unsent) == row.want' \
+  '  link->max_unsent_bytes = limits->max_unsent_bytes;
+  bound_unsent(link);' \
+  ''
+
+# A zeroed bound is taken for none.
+plant unsent-zero-is-none src/server/link.c testServer \
+  'ServerUnsent.WhatTheSystemHoldsForAStoppedReaderIsBounded' \
+  'assert: tests/unit/test_server.cpp: Expected: (one.unsent) <= (bound + SEGMENT)' \
+  '    most = defaults.max_unsent_bytes;' \
+  '    return;'
+
+# A changed bound is not a new connection's.
+plant unsent-change-ignored src/server/server.c testServer \
+  'ServerUnsent.AChangedBoundIsANewConnections' \
+  'assert: tests/unit/test_server.cpp: Expected: (one.unsent) <= (16 * 1024 + SEGMENT)' \
+  '  st.max_unsent_bytes = s->limits.max_unsent_bytes;' \
+  '  st.max_unsent_bytes = s->config.limits.max_unsent_bytes;'
+
 # ---- Run what was queued above ---------------------------------------------------
 
 run_queued

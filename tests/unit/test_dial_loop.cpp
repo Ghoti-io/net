@@ -17,6 +17,7 @@
 
 #include <ghoti.io/cutil/resolver.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -258,10 +259,12 @@ TEST(DialLoop, ADialedConnectionsDeadlinePasses) {
 }
 
 // How many connected sockets of this process have `port` at the end asked for,
-// and how many of those send small writes at once.
+// how many of those send small writes at once, and the most output the system
+// holds unsent for one of them.
 struct SocketsAt {
   int found = 0;
   int no_delay = 0;
+  int most_unsent = 0;
 };
 static SocketsAt sockets_at(uint16_t port, bool peer) {
   SocketsAt n;
@@ -293,6 +296,13 @@ static SocketsAt sockets_at(uint16_t port, bool peer) {
     n.no_delay += getsockopt(s, IPPROTO_TCP, TCP_NODELAY,
                       reinterpret_cast<char *>(&on), &on_len) == 0
         && on != 0;
+#ifdef __linux__
+    int unsent = 0;
+    Length unsent_len = sizeof unsent;
+    EXPECT_EQ(
+        getsockopt(s, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &unsent, &unsent_len), 0);
+    n.most_unsent = std::max(n.most_unsent, unsent);
+#endif
   }
   return n;
 }
@@ -322,6 +332,51 @@ TEST(DialLoop, BothEndsSendSmallWritesAtOnce) {
   EXPECT_EQ(accepted.no_delay, 1);
   c.destroy();
 }
+
+#ifdef __linux__
+// What the system holds of a dialed connection's output is bounded as an
+// accepted one's is; test_server shows what the bound does.
+TEST(DialLoop, BothEndsBoundWhatTheSystemHoldsUnsent) {
+  NEEDS_A_LOOP();
+  Loop loop;
+  EchoServer server(loop);
+  uint16_t port = server.listen("127.0.0.1");
+  ASSERT_NE(port, 0);
+  GNIO_Limits defaults;
+  gnio_limits_default(&defaults);
+  struct {
+    uint64_t asked;
+    uint64_t want;
+  } const rows[] = {{defaults.max_unsent_bytes, defaults.max_unsent_bytes},
+      {0, defaults.max_unsent_bytes}, {24 * 1024, 24 * 1024}};
+  for (const auto & row : rows) {
+    SCOPED_TRACE(row.asked);
+    GNIO_DialerConfig config;
+    gnio_dialer_config_default(&config);
+    config.limits.max_unsent_bytes = row.asked;
+    Dialer dialer(loop, &config);
+    Client c;
+    ASSERT_EQ(dialer.dial(c, address("127.0.0.1", port)), GNIO_OK);
+    ASSERT_TRUE(loop.until([&] { return c.calls; }));
+    ASSERT_EQ(c.result, GNIO_OK);
+    echo_once(loop, c, "x");
+    const SocketsAt dialed = sockets_at(port, true);
+    const SocketsAt accepted = sockets_at(port, false);
+    EXPECT_EQ(dialed.found, 1);
+    EXPECT_EQ(static_cast<uint64_t>(dialed.most_unsent), row.want);
+    EXPECT_EQ(static_cast<uint64_t>(accepted.most_unsent),
+        defaults.max_unsent_bytes);
+    c.destroy();
+    ASSERT_TRUE(loop.until([&] {
+      return sockets_at(port, true).found + sockets_at(port, false).found == 0;
+    }));
+  }
+}
+#else
+TEST(DialLoop, BothEndsBoundWhatTheSystemHoldsUnsent) {
+  GTEST_SKIP() << "TCP_NOTSENT_LOWAT and what is unsent are Linux's";
+}
+#endif
 
 TEST(DialLoop, ADialedConnectionKnowsWhoItIsWith) {
   NEEDS_A_LOOP();
