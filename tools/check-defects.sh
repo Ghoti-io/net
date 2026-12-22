@@ -1265,6 +1265,35 @@ plant fatal-accept-error-backs-off src/server/server.c testServer \
   '  case EFAULT:
     return GNIO_ACCEPT_BACKOFF;'
 
+# A connection that was aborted before its accept pauses the listener, so any
+# client can keep the others waiting.
+plant accept-aborted-pauses src/server/server.c testServer \
+  'ServerAcceptErrors.AConnectionAbortedBeforeItsAcceptDelaysNobody' \
+  'assert: tests/unit/test_server.cpp: st.backoffs == 0u' \
+  '  case GNIO_ACCEPT_RETRY:
+    arm_accept(l);
+    break;' '  case GNIO_ACCEPT_RETRY:
+    backoff(l, e, false);
+    break;'
+
+# ... or closes it, so any client can stop the service.
+plant accept-aborted-closes-the-listener src/server/server.c testServer \
+  'ServerAcceptErrors.AConnectionAbortedBeforeItsAcceptDelaysNobody' \
+  'assert: tests/unit/test_server.cpp: Value of: c.connect_to(a)' \
+  '  case GNIO_ACCEPT_RETRY:
+    arm_accept(l);
+    break;' '  case GNIO_ACCEPT_RETRY:
+    listener_fail(l, true, e);
+    break;'
+
+# What wine says of a connection aborted before its accept is not known for
+# that, and pauses.
+plant accept-not-connected-pauses src/server/server.c testServer \
+  'ServerAcceptErrors.EachErrorIsClassifiedAsListed' \
+  'assert: tests/unit/test_server.cpp: ghotiio_net_0_gnio_accept_classify_winsock(r.e) == r.want' \
+  '  case 10057: // WSAENOTCONN: the same, as wine'\''s AcceptEx reports it
+' ''
+
 # A listener that another completion port has is paused on for ever: it
 # never accepts, and nobody is told.
 plant accept-taken-listener-backs-off src/server/server.c testServer \

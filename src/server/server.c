@@ -1497,9 +1497,8 @@ static void backoff_done(GCU_Loop_Op * op, void * ud) {
  * listener up.
  */
 GNIO_AcceptError gnio_accept_classify_winsock(int e) {
-  // TODO(windows): classified from Winsock's documented codes; the table is
-  // tested on every platform, and no test here makes AcceptEx fail under
-  // wine.
+  // TODO(windows): classified from Winsock's documented codes, and from what
+  // wine's AcceptEx reports; the table is tested on every platform.
   switch (e) {
   case 10024: // WSAEMFILE
   case 10055: // WSAENOBUFS
@@ -1510,6 +1509,7 @@ GNIO_AcceptError gnio_accept_classify_winsock(int e) {
   case 10053: // WSAECONNABORTED
   case 64:    // ERROR_NETNAME_DELETED: the same, as AcceptEx reports it
   case 1236:  // ERROR_CONNECTION_ABORTED
+  case 10057: // WSAENOTCONN: the same, as wine's AcceptEx reports it
     return GNIO_ACCEPT_RETRY;
   case 10038: // WSAENOTSOCK
   case 10022: // WSAEINVAL: not listening

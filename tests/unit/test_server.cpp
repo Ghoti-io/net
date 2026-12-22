@@ -468,6 +468,12 @@ struct Fixture {
     ASSERT_EQ(gnio_server_create(cfg, &s), GNIO_OK);
   }
 
+  // The system's error in the first event, or 0.
+  int first_event_error() {
+    std::lock_guard<std::mutex> lk(m);
+    return events.empty() ? 0 : events[0].os_error;
+  }
+
   TestLoop * add_loop(bool run = true, bool gated = false) {
     loops.push_back(std::make_unique<TestLoop>());
     loops.back()->gated = gated;
@@ -1746,6 +1752,7 @@ TEST(ServerAcceptErrors, EachErrorIsClassifiedAsListed) {
       {8, GNIO_ACCEPT_BACKOFF}, {14, GNIO_ACCEPT_BACKOFF},
       {10054, GNIO_ACCEPT_RETRY}, {10053, GNIO_ACCEPT_RETRY},
       {64, GNIO_ACCEPT_RETRY}, {1236, GNIO_ACCEPT_RETRY},
+      {10057, GNIO_ACCEPT_RETRY},
       {10038, GNIO_ACCEPT_FATAL}, {10022, GNIO_ACCEPT_FATAL},
       {10009, GNIO_ACCEPT_FATAL}, {6, GNIO_ACCEPT_FATAL},
       {87, GNIO_ACCEPT_FATAL},
@@ -2734,6 +2741,111 @@ TEST(ServerAdopt, AnInheritedListenerServes) {
   Client c;
   ASSERT_TRUE(c.connect_to(a));
   expect_echo(c, "adopted");
+}
+
+namespace {
+
+// Accepts that complete with an error of the connection's own, on the loop as
+// a real one does: the next `left` of them, each with the next of the list.
+struct AbortedAccepts {
+  static std::atomic<int> left;
+  static GCU_Loop_Op post;
+  static GCU_Loop_Op * accept;
+  static int error(int i) {
+#ifdef _WIN32
+    const int list[] = {WSAECONNRESET, WSAECONNABORTED, 64, 1236};
+#else
+    const int list[] = {ECONNABORTED, EPROTO, EPERM, ETIMEDOUT};
+#endif
+    return list[i % 4];
+  }
+  static GCU_Loop_Result start(
+      GCU_Loop * loop, GCU_Loop_Op * op, GCU_Socket * listener) {
+    if (left.load() == 0) {
+      return gcu_loop_accept(loop, op, listener);
+    }
+    accept = op;
+    gcu_loop_op_init(&post, [](GCU_Loop_Op *, void *) {
+      GCU_Loop_Op * a = accept;
+      a->result.status = GCU_LOOP_ERR_OS;
+      a->result.os_error = error(--left);
+      a->result.accepted = nullptr;
+      a->callback(a, a->user_data);
+    }, nullptr);
+    return gcu_loop_post(loop, &post);
+  }
+};
+std::atomic<int> AbortedAccepts::left{0};
+GCU_Loop_Op AbortedAccepts::post;
+GCU_Loop_Op * AbortedAccepts::accept = nullptr;
+
+} // namespace
+
+// A client that aborted its connection before it was accepted costs one failed
+// accept: the next connection is taken at once, with no pause, no event and
+// the listener as it was.
+TEST(ServerAcceptErrors, AConnectionAbortedBeforeItsAcceptDelaysNobody) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  AbortedAccepts::left = 1000;
+  f.s->accept_start = AbortedAccepts::start;
+  GCU_Socket_Address a = f.listen();
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  expect_echo(c, "next");
+  GNIO_ServerStats st = stats_of(f.s);
+  EXPECT_EQ(st.accept_errors, 1000u);
+  EXPECT_EQ(st.backoffs, 0u);
+  EXPECT_EQ(st.accepted, 1u);
+  std::lock_guard<std::mutex> lk(f.m);
+  EXPECT_TRUE(f.events.empty());
+}
+
+// The same with real connections: they are reset while the only loop is held,
+// so that they are in the backlog, or its accept, when it comes to them. Linux
+// hands such a connection over, and its first read reports the reset; on Windows
+// the accept fails.
+TEST(ServerAcceptErrors, ConnectionsResetInTheBacklogLeaveTheListenerServing) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GCU_Socket_Address a = f.listen();
+  std::promise<void> held;
+  std::promise<void> go;
+  struct Hold {
+    std::promise<void> * held;
+    std::shared_future<void> go;
+  } hold{&held, go.get_future().share()};
+  GCU_Loop_Op op;
+  gcu_loop_op_init(&op, [](GCU_Loop_Op *, void * ud) {
+    Hold * h = static_cast<Hold *>(ud);
+    h->held->set_value();
+    h->go.wait();
+  }, &hold);
+  ASSERT_EQ(gnio_server_post(f.s, &op), GNIO_OK);
+  held.get_future().wait();
+  for (int i = 0; i < 20; i++) {
+    Client gone;
+    EXPECT_TRUE(gone.connect_to(a)) << i;
+    struct linger lg = {1, 0};
+    EXPECT_EQ(setsockopt(gone.fd, SOL_SOCKET, SO_LINGER,
+                  reinterpret_cast<const char *>(&lg), sizeof lg),
+        0);
+  }
+  Client c;
+  EXPECT_TRUE(c.connect_to(a));
+  go.set_value();
+  expect_echo(c, "served");
+  EXPECT_TRUE(eventually([&] { return stats_of(f.s).connections == 1; }))
+      << "a connection that was reset is still held";
+  EXPECT_EQ(stats_of(f.s).backoffs, 0u)
+      << "the first for error " << f.first_event_error();
+  Client later;
+  ASSERT_TRUE(later.connect_to(a));
+  expect_echo(later, "still listening");
+  std::lock_guard<std::mutex> lk(f.m);
+  EXPECT_TRUE(f.events.empty());
 }
 
 // A listening socket shut down under the server fails its accepts with an

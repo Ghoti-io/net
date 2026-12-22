@@ -950,12 +950,15 @@ POSIX `accept`, the Linux accept(2) page and Winsock's error codes:
   applies unchanged.
 - *The new connection's own error*: the client aborted it before it was
   accepted (`ECONNABORTED`; on Windows `WSAECONNRESET`, `WSAECONNABORTED`
-  and `ERROR_NETNAME_DELETED`), a firewall rule refused it (`EPERM`), or
+  and `ERROR_NETNAME_DELETED`, and `WSAENOTCONN`, which is what wine reports), a
+  firewall rule refused it (`EPERM`), or
   Linux passed on a network error pending on it (`ENETDOWN`, `EPROTO`,
   `ENOPROTOOPT`, `EHOSTDOWN`, `ENONET`, `EHOSTUNREACH`, `EOPNOTSUPP`,
   `ENETUNREACH`, which the Linux page says to treat like `EAGAIN`, and
   `ETIMEDOUT`); or a signal (`EINTR`). That connection is gone, and the next
-  is accepted at once.
+  is accepted at once: a client that aborts its connections can neither pause
+  the listener nor close it. Linux mostly does not report the abort here but
+  hands the connection over, and its first read ends it.
 - *The listening socket is unusable* (`EBADF`, `ENOTSOCK`, `EINVAL`,
   `EFAULT`; on Windows `WSAENOTSOCK`, `WSAEINVAL`, `WSAEBADF`, an invalid
   handle, and `ERROR_INVALID_PARAMETER`, which is a socket tied to another
@@ -2396,6 +2399,9 @@ rules out:
 | `accept-backoff-no-ceiling` | the pause doubles past 1 s | `ServerBackoff.AnAcceptOutOfDescriptorsPausesDoublesToASecondAndResets` |
 | `accept-start-failure-uncounted` | an accept that cannot start is not counted | `ServerBackoff.AnAcceptThatCannotStartIsCountedAndPausedOn` |
 | `fatal-accept-error-backs-off` | `EFAULT` pauses instead of closing the listener | `ServerAcceptErrors.EachErrorIsClassifiedAsListed` |
+| `accept-aborted-pauses` | a connection aborted before its accept pauses the listener | `ServerAcceptErrors.AConnectionAbortedBeforeItsAcceptDelaysNobody` |
+| `accept-aborted-closes-the-listener` | the same closes the listener | the same |
+| `accept-not-connected-pauses` | `WSAENOTCONN` from an accept pauses the listener | `ServerAcceptErrors.EachErrorIsClassifiedAsListed` |
 | `accept-taken-listener-backs-off` | a listener tied to another completion port is paused on for ever and never reported | the same |
 | `unknown-accept-error-retried` | an unlisted accept error is retried at once | `ServerAcceptErrors.EachErrorIsClassifiedAsListed` |
 | `drain-timer-failure-unbounded` | a drain timer that cannot start leaves the open connections to run, and the stop never finishes | `ServerStop.StopFinishesWhenItsDrainTimerCannotStart` |
