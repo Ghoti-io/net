@@ -4115,6 +4115,42 @@ plant listener-close-not-told src/server/server.c testServer \
   '  bool told = l->given_back;' \
   '  bool told = false;'
 
+# An address with no length is read as one host.
+plant prefix-length-guessed src/address/address.c testPrefix \
+  'Prefix.RefusesALengthThatIsMissingOrNotOne' \
+  'assert: tests/unit/test_prefix.cpp: read(text) == REFUSED' \
+  '    return GNIO_ERR_FORMAT; // one address, or a network whose length is lost?' \
+  '    char host[64];
+    if (length > 48) {
+      return GNIO_ERR_FORMAT;
+    }
+    memcpy(host, text, length);
+    memcpy(host + length, memchr(text, 58, length) ? "/128" : "/32", 5);
+    return gnio_prefix_parse(host, length + strlen(host + length), out_prefix);'
+
+# Bits beyond the length are dropped without a word.
+plant prefix-host-bits-dropped src/address/address.c testPrefix \
+  'Prefix.RefusesBitsBeyondTheLength' \
+  'assert: tests/unit/test_prefix.cpp: read(text) == REFUSED' \
+  '      || !rest_is_zero(bytes, (unsigned)bits, width)
+' \
+  '      || (false && !rest_is_zero(bytes, (unsigned)bits, width))
+'
+
+# A number with a leading zero is read as decimal.
+plant prefix-leading-zero src/address/address.c testPrefix \
+  'Prefix.RefusesALeadingZero' \
+  'assert: tests/unit/test_prefix.cpp: read(text) == REFUSED' \
+  '  if (n == 0 || n > max_digits || (n > 1 && s[0] == '"'0'"')) {' \
+  '  if (n == 0 || n > max_digits) {'
+
+# An IPv4 prefix spelled as IPv6 is taken, and matches no IPv4 client.
+plant prefix-mapped-taken src/address/address.c testPrefix \
+  'Prefix.RefusesAnIpv4PrefixInAnIpv6Spelling' \
+  'assert: tests/unit/test_prefix.cpp: read(text) == REFUSED' \
+  '(!v4 && bits >= 96 && memcmp' \
+  '(false && bits >= 96 && memcmp'
+
 # ---- Run what was queued above ---------------------------------------------------
 
 run_queued

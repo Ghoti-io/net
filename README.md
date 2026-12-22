@@ -174,7 +174,8 @@ certificate file to trust, sends a line and prints the answer.
   TLS from the first byte; limits and timeouts changed while it runs
   (`gnio_server_reconfigure`); work posted to one of its loops
   (`gnio_server_post`); the address-prefix rule its lists use
-  (`gnio_prefix_match`); and a stop that always finishes, with a drain time.
+  (`gnio_prefix_match`) and the reader of a prefix's text
+  (`gnio_prefix_parse`); and a stop that always finishes, with a drain time.
 - `observe.h`: the end hook, called once as each connection ends with why, what
   TLS said, how many bytes moved and how long it lasted, and never a byte of
   what moved, for a server's connections and a dialer's; `gnio_server_stats`

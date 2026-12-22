@@ -97,6 +97,39 @@ typedef struct GNIO_Listener GNIO_Listener;
 GNIO_API bool gnio_prefix_match(const GNIO_AddressPrefix * list, size_t count,
     const GCU_Socket_Address * address);
 
+/**
+ * @brief Read an address prefix: `10.0.0.0/8`, `2001:db8::/32`.
+ *
+ * An address, a slash and how many of its leading bits count, as RFC 4291,
+ * sections 2.2 and 2.3, writes them (an IPv4 address as four decimal numbers),
+ * and nothing before, between or after them. A prefix usually says whom to trust, so text
+ * that could be read in two ways is refused, on every system alike:
+ *
+ * - no length: `10.0.0.1` may be one host (`10.0.0.1/32`) or a network whose
+ *   length was left out;
+ * - bits set beyond the length: `10.0.0.1/8` may be that host or `10.0.0.0/8`;
+ * - a leading zero in a decimal number, which some readers take for octal:
+ *   `010.0.0.0/8`, `10.0.0.0/08`. A group of an IPv6 address may have them, up
+ *   to its four digits;
+ * - a zone (`fe80::%eth0/64`): gnio_prefix_match() does not compare zones, so
+ *   the prefix would match on every link;
+ * - a prefix of IPv4-mapped addresses alone (`::ffff:10.0.0.0/104`): it would
+ *   match a client that reached a dual-stack listener and not the same client
+ *   on an IPv4 one. The IPv4 prefix (`10.0.0.0/8`) matches both.
+ *
+ * An IPv6 prefix may end in a dotted quad (`64:ff9b::192.0.2.0/120`). `::/0`
+ * is every address of the IPv6 family and no IPv4 one.
+ *
+ * @param text The text. It need not end with a zero octet.
+ * @param length How many octets of it to read; all of them are the prefix.
+ * @param out_prefix Receives the prefix, its port and zone 0; not written on
+ *        failure.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL; ::GNIO_ERR_FORMAT for text
+ *         that is not one.
+ */
+GNIO_API GNIO_Result gnio_prefix_parse(const char * text, size_t length,
+    GNIO_AddressPrefix * out_prefix);
+
 /** @brief Who a connection is with, as `on_accept` and gnio_conn_info()
  *         report it. */
 typedef struct GNIO_ConnInfo {
@@ -202,7 +235,7 @@ typedef struct GNIO_ListenerConfig {
    */
   bool proxy_protocol;
   /** The sources a PROXY header is accepted from; copied. At least one
-   *  when `proxy_protocol` is set. */
+   *  when `proxy_protocol` is set. gnio_prefix_parse() reads one. */
   const GNIO_AddressPrefix * proxy_sources;
   /** How many. */
   size_t proxy_source_count;

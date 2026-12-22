@@ -25,14 +25,16 @@
  *
  * HAProxy's `proxy-protocol.txt` (served with HAProxy 3.0): section 2.1
  * (version 1), 2.2 (version 2) and 2.2.1 to 2.2.8 (the type-length-value
- * fields). RFC 4291, section 2.2, for the text forms of an IPv6 address;
- * RFC 4960, appendix B, for the CRC32c.
+ * fields). RFC 4960, appendix B, for the CRC32c. The addresses' text is read by
+ * `src/address/address.c`.
  */
 
 #include <ghoti.io/net/macros.h>
 
 #include <ghoti.io/net/proxy.h>
 #include <string.h>
+
+#include "../address/address_internal.h"
 
 /* The version 2 signature, section 2.2. */
 static const uint8_t SIG2[12] = {
@@ -83,160 +85,8 @@ static bool is_digit(uint8_t c) {
   return c >= '0' && c <= '9';
 }
 
-static int hex_value(uint8_t c) {
-  if (c >= '0' && c <= '9') {
-    return c - '0';
-  }
-  if (c >= 'a' && c <= 'f') {
-    return c - 'a' + 10;
-  }
-  if (c >= 'A' && c <= 'F') {
-    return c - 'A' + 10;
-  }
-  return -1;
-}
-
-/*
- * A decimal number of at most @p max_digits digits, no leading zero unless it
- * is "0" alone, at most @p max. Section 2.1: "Heading zeroes are not
- * permitted in front of numbers in order to avoid any possible confusion with
- * octal numbers."
- */
-static bool decimal(const uint8_t * s, size_t n, unsigned max_digits,
-    unsigned long max, unsigned long * out) {
-  if (n == 0 || n > max_digits || (n > 1 && s[0] == '0')) {
-    return false;
-  }
-  unsigned long v = 0;
-  for (size_t i = 0; i < n; i++) {
-    if (!is_digit(s[i])) {
-      return false;
-    }
-    v = v * 10 + (unsigned long)(s[i] - '0');
-  }
-  if (v > max) {
-    return false;
-  }
-  *out = v;
-  return true;
-}
-
-/* Exactly four decimal parts in [0, 255], one dot between each. */
-static bool ipv4_text(const uint8_t * s, size_t n, uint8_t out[4]) {
-  size_t start = 0;
-  for (int part = 0; part < 4; part++) {
-    size_t end = start;
-    while (end < n && s[end] != '.') {
-      end++;
-    }
-    if ((part < 3) != (end < n)) {
-      return false; // too few dots, or a fourth one
-    }
-    unsigned long v = 0;
-    if (!decimal(s + start, end - start, 3, 255, &v)) {
-      return false;
-    }
-    out[part] = (uint8_t)v;
-    start = end + 1;
-  }
-  return true;
-}
-
-/*
- * RFC 4291, section 2.2: eight groups of one to four hexadecimal digits, one
- * "::" standing for one or more groups of zeros, and the last 32 bits
- * optionally as a dotted-quad IPv4 address. No zone, no brackets.
- */
-static bool ipv6_text(const uint8_t * s, size_t n, uint8_t out[16]) {
-  uint16_t groups[8];
-  int count = 0;
-  int gap = -1; // where "::" stands, in groups
-  size_t i = 0;
-  if (n >= 2 && s[0] == ':' && s[1] == ':') {
-    gap = 0;
-    i = 2;
-    if (i == n) {
-      memset(out, 0, 16);
-      return true;
-    }
-  } else if (n >= 1 && s[0] == ':') {
-    return false; // a lone leading colon
-  }
-  for (;;) {
-    // One group, or a trailing dotted quad.
-    size_t start = i;
-    while (i < n && s[i] != ':' && s[i] != '.') {
-      i++;
-    }
-    if (i < n && s[i] == '.') {
-      // The rest is an IPv4 address in the last 32 bits.
-      if (count > 6) {
-        return false;
-      }
-      uint8_t v4[4];
-      if (!ipv4_text(s + start, n - start, v4)) {
-        return false;
-      }
-      groups[count++] = (uint16_t)((v4[0] << 8) | v4[1]);
-      groups[count++] = (uint16_t)((v4[2] << 8) | v4[3]);
-      break;
-    }
-    size_t len = i - start;
-    if (len == 0 || len > 4 || count == 8) {
-      return false;
-    }
-    unsigned v = 0;
-    for (size_t k = start; k < i; k++) {
-      int h = hex_value(s[k]);
-      if (h < 0) {
-        return false;
-      }
-      v = (v << 4) | (unsigned)h;
-    }
-    groups[count++] = (uint16_t)v;
-    if (i == n) {
-      break;
-    }
-    // s[i] is ':'.
-    i++;
-    if (i < n && s[i] == ':') {
-      if (gap >= 0) {
-        return false; // a second "::"
-      }
-      gap = count;
-      i++;
-      if (i == n) {
-        break;
-      }
-    } else if (i == n) {
-      return false; // a lone trailing colon
-    }
-  }
-  if (gap < 0 ? count != 8 : count > 7) {
-    return false;
-  }
-  int fill = 8 - count;
-  int g = 0;
-  for (int k = 0; k < count; k++) {
-    if (k == gap) {
-      for (int z = 0; z < fill; z++) {
-        out[2 * g] = 0;
-        out[2 * g + 1] = 0;
-        g++;
-      }
-    }
-    out[2 * g] = (uint8_t)(groups[k] >> 8);
-    out[2 * g + 1] = (uint8_t)groups[k];
-    g++;
-  }
-  if (gap == count) {
-    for (int z = 0; z < fill; z++) {
-      out[2 * g] = 0;
-      out[2 * g + 1] = 0;
-      g++;
-    }
-  }
-  return true;
+static bool is_hex(uint8_t c) {
+  return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
 
 /* ---- Version 1, decided byte by byte ------------------------------------ */
@@ -334,7 +184,7 @@ static bool ipv6_viable(const uint8_t * s, size_t n) {
       }
       return ipv4_viable(s + cur_at, n - cur_at);
     }
-    if (hex_value(c) < 0) {
+    if (!is_hex(c)) {
       return false;
     }
     if (cur == 0) {
@@ -465,8 +315,8 @@ static GNIO_Result parse_v1(const uint8_t * d, size_t len,
     // The field is whole: checked whole, so that one too short (an IPv4
     // address of three parts) is refused at its terminator.
     bool whole = k >= 2 ? port_viable(f[k], fl[k])
-        : v6            ? ipv6_text(f[k], fl[k], (uint8_t[16]){0})
-                        : ipv4_text(f[k], fl[k], (uint8_t[4]){0});
+        : v6            ? gnio_ipv6_text(f[k], fl[k], (uint8_t[16]){0})
+                        : gnio_ipv4_text(f[k], fl[k], (uint8_t[4]){0});
     if (!whole) {
       return GNIO_ERR_FORMAT;
     }
@@ -480,20 +330,20 @@ static GNIO_Result parse_v1(const uint8_t * d, size_t len,
   }
   unsigned long sport = 0;
   unsigned long dport = 0;
-  (void)decimal(f[2], fl[2], 5, 65535, &sport);
-  (void)decimal(f[3], fl[3], 5, 65535, &dport);
+  (void)gnio_decimal(f[2], fl[2], 5, 65535, &sport);
+  (void)gnio_decimal(f[3], fl[3], 5, 65535, &dport);
   if (v6) {
     uint8_t a[16];
     uint8_t b[16];
-    (void)ipv6_text(f[0], fl[0], a);
-    (void)ipv6_text(f[1], fl[1], b);
+    (void)gnio_ipv6_text(f[0], fl[0], a);
+    (void)gnio_ipv6_text(f[1], fl[1], b);
     (void)gcu_socket_address_ipv6(&h.source, a, 0, (uint16_t)sport);
     (void)gcu_socket_address_ipv6(&h.destination, b, 0, (uint16_t)dport);
   } else {
     uint8_t a[4];
     uint8_t b[4];
-    (void)ipv4_text(f[0], fl[0], a);
-    (void)ipv4_text(f[1], fl[1], b);
+    (void)gnio_ipv4_text(f[0], fl[0], a);
+    (void)gnio_ipv4_text(f[1], fl[1], b);
     (void)gcu_socket_address_ipv4(&h.source, a, (uint16_t)sport);
     (void)gcu_socket_address_ipv4(&h.destination, b, (uint16_t)dport);
   }

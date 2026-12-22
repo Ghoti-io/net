@@ -1036,6 +1036,19 @@ refuses the post, and closes the listener as it cancels what that has in flight.
 Closing an adopted listener closes the server's handle; if another process has
 one to the same socket, it goes on listening.
 
+**Reading a prefix.** `gnio_prefix_parse` reads `10.0.0.0/8` and
+`2001:db8::/32` for the lists above, in the notation of RFC 4291, section 2.3.
+Such a list says whom to believe, so what can be read in two ways is refused and
+not guessed at: an address with no length (one host, or a network whose length
+was lost?), bits set beyond the length (`10.0.0.1/8`: that host, or its
+network?), and a leading zero in a decimal number, which some readers take for
+octal. A zone is refused because `gnio_prefix_match` compares none, and a prefix
+of IPv4-mapped addresses alone (`::ffff:10.0.0.0/104`) because it would match
+the clients of a dual-stack listener and not the same clients on an IPv4 one,
+where the IPv4 prefix matches both. The text is read by the reader the PROXY
+header's addresses are read with, not by the system's, which differs from one
+system to the next in what it takes.
+
 **Inherited sockets.** `gnio_inherited_from_environment` reads what a
 service manager passed, as sd_listen_fds(3) describes it: `LISTEN_FDS`
 descriptors from 3 on, named by `LISTEN_FDNAMES` (colon-separated, one per
@@ -2345,6 +2358,10 @@ rules out:
 | `unsent-unbounded-dialed` | the same for a dialed one | `DialLoop.BothEndsBoundWhatTheSystemHoldsUnsent` |
 | `unsent-zero-is-none` | a zeroed `max_unsent_bytes` is no bound | `ServerUnsent.WhatTheSystemHoldsForAStoppedReaderIsBounded` |
 | `unsent-change-ignored` | a new connection keeps the bound the server was made with | `ServerUnsent.AChangedBoundIsANewConnections` |
+| `prefix-length-guessed` | an address with no length is read as one host | `Prefix.RefusesALengthThatIsMissingOrNotOne` |
+| `prefix-host-bits-dropped` | bits beyond a prefix's length are dropped | `Prefix.RefusesBitsBeyondTheLength` |
+| `prefix-leading-zero` | a number with a leading zero is read as decimal | `Prefix.RefusesALeadingZero` |
+| `prefix-mapped-taken` | a prefix of IPv4-mapped addresses is taken, and matches no IPv4 client | `Prefix.RefusesAnIpv4PrefixInAnIpv6Spelling` |
 | `loop-detached-from-on-closed` | a loop is detached, and freed, from inside `on_closed` in the middle of its destroy | `ListenerClosed.ALoopIsNotDetachedFromInsideIt` |
 | `on-closed-not-marked` | the same, for a listener told as closed by its last connection | `ListenerClosed.ALoopIsNotDetachedFromInsideItAfterAConnection` |
 | `loop-read-after-on-stopped` | a drained loop is read after `on_stopped`, which may have detached it | `ListenerClosed.ALoopDetachedFromOnStoppedIsNotUsedAfter` |
