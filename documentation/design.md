@@ -2355,6 +2355,8 @@ rules out:
 | `conn-renegotiation-after-data` | the request is reported after the data of its read | `TlsRenegotiation.ItComesBeforeTheDataOfTheSameRead` |
 | `conn-renegotiation-before-open` | a request behind the peer's Finished is reported before `on_open` | `TlsRenegotiation.OneBehindTheFinishedFollowsOnOpen` |
 | `conn-renegotiation-told-once` | only the first request of a connection is reported | `TlsRenegotiation.EachReadThatRaisesTheCountTellsOnce` |
+| `conn-renegotiation-not-a-clients` | a connection in the client role is not told of a HelloRequest | `TlsRenegotiation.AClientIsToldOfAHelloRequestOnceARead` |
+| `conn-renegotiation-told-past-the-cap` | the read that goes past the cap is reported before the connection ends | `TlsRenegotiation.AReadThatAlsoFailsTheConnectionIsNotTold` |
 | `proxy-unnamed-client-per-address` | a header naming no client is counted against the proxy's address under the per-address cap | `ServerProxy.HeadersNamingNoClientAreCountedAgainstTheProxy` |
 | `proxy-sniffed` | bytes that are not a PROXY header are taken for a client that sent none | `ServerProxy.ANoHeaderConnectionIsRefusedNotGuessed` |
 | `timer-leaked-per-connection` | a closed connection's timer is left running, and holds its state until it fires | `ServerTimers.AnEndedConnectionLeavesNoTimer` |

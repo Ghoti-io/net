@@ -3326,6 +3326,28 @@ plant conn-renegotiation-told-once src/conn/conn.c testTls_wrap \
   'assert: tests/unit/test_tls_wrap.cpp: p.r.events == (Events{"open", "renegotiation", "renegotiation"})' \
   '  if (n == c->renegotiations) {' '  if (n == c->renegotiations || c->renegotiations != 0) {'
 
+# A connection in the client role is not told of the server's HelloRequest.
+plant conn-renegotiation-not-a-clients src/conn/conn.c testTls_wrap \
+  'TlsRenegotiation.AClientIsToldOfAHelloRequestOnceARead' \
+  'assert: tests/unit/test_tls_wrap.cpp: p.r.events == (Events{"open", "renegotiation"})' \
+  '          r = gtls_conn_start(c->tls);' \
+  '          r = gtls_conn_start(c->tls);
+          if (client) {
+            c->h.on_tls_renegotiation = NULL;
+          }'
+
+# The read that goes past the cap is reported before the connection ends.
+plant conn-renegotiation-told-past-the-cap src/conn/conn.c testTls_wrap \
+  'TlsRenegotiation.AReadThatAlsoFailsTheConnectionIsNotTold' \
+  'assert: tests/unit/test_tls_wrap.cpp: std::count(p.r.events.begin(), p.r.events.end(), "renegotiation") == 0' \
+  '  // A refusal of the certificate a post-handshake request asked for is told
+' '  if (c->h.on_tls_renegotiation
+      && gtls_conn_renegotiation_attempts(c->tls) != c->renegotiations) {
+    c->h.on_tls_renegotiation(c, c->ctx);
+  }
+  // A refusal of the certificate a post-handshake request asked for is told
+'
+
 # The certificate served is answered empty rather than from the connection,
 # so a request's authority has nothing to be compared with.
 plant conn-local-certificate-not-passed src/conn/conn.c testTls_wrap \

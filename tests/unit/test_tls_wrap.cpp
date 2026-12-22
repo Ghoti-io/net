@@ -662,58 +662,22 @@ TEST(TlsWrap, ConnectionClosedInOnOpenEndsIt) {
 
 namespace {
 
-// A TLS 1.2 peer that asks to renegotiate. The library's own client never
-// does, so the ClientHello is sealed here, under the client's write key,
-// derived from what the handshake left behind: the session's master secret and
-// the two hellos' randoms (RFC 5246 sections 6.3 and 7.4.1; RFC 5288).
-struct Tls12Peer {
-  GTLS_TicketKey ticket{};
-  Recorder r;
-  Endpoint e{true, 0, false};
-  Net n;
-  std::unique_ptr<Client> c;
-  GTLS_Session * session = nullptr;
+// The library asks to renegotiate in neither role, so a peer that does is made
+// here: its records are sealed under its write key, derived from what the
+// handshake left behind, the session's master secret and the two hellos'
+// randoms (RFC 5246 sections 6.3 and 7.4.1; RFC 5288).
+struct Tls12Records {
   std::vector<uint8_t> client_random, server_random;
   GTLS_Tls12Keys keys{};
   uint64_t seq = 1; // the Finished was record 0 under these keys
 
-  Tls12Peer() {
-    std::memset(ticket.name, 'k', sizeof ticket.name);
-    std::memset(ticket.key, 's', sizeof ticket.key);
-    ticket.not_before = 0;
-    ticket.not_after = 1800000000;
-    e.sc->cfg.versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
-    e.sc->cfg.ticket_keys = &ticket;
-    e.sc->cfg.ticket_key_count = 1;
-    EXPECT_EQ(e.make(), GNIO_OK);
-  }
-  ~Tls12Peer() {
-    gtls_session_free(session);
-  }
-  static void only_tls12(GTLS_ContextConfig * cfg) {
-    cfg->versions = GTLS_VERSION_TLS12;
-  }
   static std::vector<uint8_t> random_of(const uint8_t * record, size_t len) {
     // The record's header, the message's header and the version come first.
     EXPECT_GE(len, 43u);
     return std::vector<uint8_t>(record + 11, record + 43);
   }
-  // Start the client and the connection, as far as the client's hello.
-  void hello(const GTLS_Session * resume = nullptr) {
-    c.reset(new Client("toy.test", {}, only_tls12, false, resume));
-    ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
-    r.conn = n.conn;
-    const unsigned char * out = nullptr;
-    size_t len = 0;
-    gtls_conn_stream_output(c->conn, &out, &len);
-    client_random = random_of(out, len);
-    c->step(n);
-    ASSERT_EQ(start_tls(n, e), GNIO_OK);
-  }
-  void derive(const GTLS_Session * from) {
-    size_t len = 0;
-    const uint8_t * got = gnio_script_received(n.script, &len);
-    server_random = random_of(got, len);
+  // The keys, once both randoms are known.
+  void derive_keys(const GTLS_Session * from) {
     size_t need = 0;
     (void)gtls_session_serialize(from, nullptr, 0, &need);
     std::vector<uint8_t> b(need);
@@ -730,17 +694,11 @@ struct Tls12Peer {
         GTLS_OK);
     ASSERT_EQ(keys.iv_len, 4u) << "an AES-GCM suite";
   }
-  void handshake() {
-    hello();
-    exchange(n, *c);
-    ASSERT_TRUE(c->connected());
-    ASSERT_EQ(gtls_conn_session(c->conn, 0, &session), GTLS_OK);
-    derive(session);
-  }
-  // One record from the client, AES-GCM (RFC 5288 section 3).
-  std::vector<uint8_t> seal(unsigned type, const std::string & pt) {
+  // One record, AES-GCM (RFC 5288 section 3).
+  std::vector<uint8_t> seal_under(const uint8_t * key, const uint8_t * iv,
+      unsigned type, const std::string & pt) {
     uint8_t nonce[12], aad[13];
-    std::memcpy(nonce, keys.client_iv, 4);
+    std::memcpy(nonce, iv, 4);
     for (int i = 0; i < 8; i++) {
       nonce[4 + i] = aad[i] = (uint8_t)(seq >> (56 - 8 * i));
     }
@@ -759,12 +717,67 @@ struct Tls12Peer {
     out[4] = (uint8_t)body;
     std::memcpy(&out[5], nonce + 4, 8);
     GSEC_Aes_Gcm gcm;
-    EXPECT_EQ(gsec_aes_gcm_init(&gcm, keys.client_key, keys.key_len), GSEC_OK);
+    EXPECT_EQ(gsec_aes_gcm_init(&gcm, key, keys.key_len), GSEC_OK);
     EXPECT_EQ(gsec_aes_gcm_seal(&gcm, nonce, sizeof nonce, aad, sizeof aad,
                   pt.data(), pt.size(), &out[13], &out[13 + pt.size()], 16),
         GSEC_OK);
     (void)gsec_aes_gcm_wipe(&gcm);
     return out;
+  }
+};
+
+// A client that asks: a ClientHello after the handshake.
+struct Tls12Peer : Tls12Records {
+  GTLS_TicketKey ticket{};
+  Recorder r;
+  Endpoint e{true, 0, false};
+  Net n;
+  std::unique_ptr<Client> c;
+  GTLS_Session * session = nullptr;
+
+  Tls12Peer() {
+    std::memset(ticket.name, 'k', sizeof ticket.name);
+    std::memset(ticket.key, 's', sizeof ticket.key);
+    ticket.not_before = 0;
+    ticket.not_after = 1800000000;
+    e.sc->cfg.versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
+    e.sc->cfg.ticket_keys = &ticket;
+    e.sc->cfg.ticket_key_count = 1;
+    EXPECT_EQ(e.make(), GNIO_OK);
+  }
+  ~Tls12Peer() {
+    gtls_session_free(session);
+  }
+  static void only_tls12(GTLS_ContextConfig * cfg) {
+    cfg->versions = GTLS_VERSION_TLS12;
+  }
+  // Start the client and the connection, as far as the client's hello.
+  void hello(const GTLS_Session * resume = nullptr) {
+    c.reset(new Client("toy.test", {}, only_tls12, false, resume));
+    ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+    r.conn = n.conn;
+    const unsigned char * out = nullptr;
+    size_t len = 0;
+    gtls_conn_stream_output(c->conn, &out, &len);
+    client_random = random_of(out, len);
+    c->step(n);
+    ASSERT_EQ(start_tls(n, e), GNIO_OK);
+  }
+  void derive(const GTLS_Session * from) {
+    size_t len = 0;
+    const uint8_t * got = gnio_script_received(n.script, &len);
+    server_random = random_of(got, len);
+    derive_keys(from);
+  }
+  void handshake() {
+    hello();
+    exchange(n, *c);
+    ASSERT_TRUE(c->connected());
+    ASSERT_EQ(gtls_conn_session(c->conn, 0, &session), GTLS_OK);
+    derive(session);
+  }
+  std::vector<uint8_t> seal(unsigned type, const std::string & pt) {
+    return seal_under(keys.client_key, keys.client_iv, type, pt);
   }
   // A ClientHello after the handshake; tls refuses it unread, so an empty
   // one does. 22 is the handshake content type, 23 application data.
@@ -773,6 +786,120 @@ struct Tls12Peer {
   }
   std::vector<uint8_t> data(const std::string & s) {
     return seal(23, s);
+  }
+  // Deliver the records in one read.
+  void send(std::initializer_list<std::vector<uint8_t>> records) {
+    std::vector<uint8_t> all;
+    for (const std::vector<uint8_t> & x : records) {
+      all.insert(all.end(), x.begin(), x.end());
+    }
+    ASSERT_EQ(gnio_script_send(n.script, all.data(), all.size()), GNIO_OK);
+    n.run();
+  }
+};
+
+// A server that asks: a HelloRequest, to a connection in the client role. The
+// session is read from the client itself, whose `tls` connection its policy
+// callback is shown; the connection does not hand one out.
+struct Tls12ServerPeer : Tls12Records {
+  GTLS_TicketKey ticket{};
+  tlsfx::ServerConfig sc;
+  GTLS_Context * ctx = nullptr;
+  GTLS_Conn * server = nullptr;
+  GTLS_ContextConfig cfg;
+  GNIO_TlsSettings settings;
+  GNIO_TlsRef * trust = nullptr;
+  GNIO_TlsEndpoint * ep = nullptr;
+  const GTLS_Conn * seen = nullptr;
+  Recorder r;
+  Net n;
+  size_t taken = 0; // bytes of what the client sent, fed to the server
+
+  Tls12ServerPeer() {
+    std::memset(ticket.name, 'k', sizeof ticket.name);
+    std::memset(ticket.key, 's', sizeof ticket.key);
+    ticket.not_after = 1800000000;
+    sc.cfg.versions = GTLS_VERSION_TLS12;
+    sc.cfg.ticket_keys = &ticket;
+    sc.cfg.ticket_key_count = 1;
+    EXPECT_EQ(gtls_context_new(nullptr, &sc.cfg, &ctx), GTLS_OK);
+    EXPECT_EQ(gtls_conn_new_server(ctx, &server), GTLS_OK);
+    EXPECT_EQ(gtls_conn_start(server), GTLS_OK);
+    gtls_context_config_default(&cfg);
+    cfg.versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
+    cfg.peer_policy = [](void * user, const GTLS_Conn * conn,
+                          const GTLS_PeerChain *) {
+      *static_cast<const GTLS_Conn **>(user) = conn;
+      return 1;
+    };
+    cfg.peer_policy_user = &seen;
+    gnio_tls_settings_default(&settings);
+    settings.config = &cfg;
+    EXPECT_EQ(gnio_tls_ref_create(nullptr, tlsfx::pki().trust, nullptr,
+                  nullptr, &trust),
+        GNIO_OK);
+    settings.trust = trust;
+    GNIO_TlsEndpointConfig ec;
+    std::memset(&ec, 0, sizeof ec);
+    ec.role = GTLS_ROLE_CLIENT;
+    ec.settings = &settings;
+    EXPECT_EQ(gnio_tls_endpoint_create(&ec, &ep), GNIO_OK);
+  }
+  ~Tls12ServerPeer() {
+    gnio_conn_destroy(n.conn);
+    n.conn = nullptr;
+    EXPECT_EQ(gnio_tls_endpoint_destroy(ep, nullptr), GNIO_OK);
+    gnio_tls_ref_release(trust);
+    gtls_conn_free(server);
+    gtls_context_free(ctx);
+  }
+  void handshake() {
+    ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+    r.conn = n.conn;
+    GNIO_TlsStart st;
+    std::memset(&st, 0, sizeof st);
+    st.host = "toy.test";
+    st.host_len = 8;
+    ASSERT_EQ(gnio_conn_start_tls(n.conn, ep, &st), GNIO_OK);
+    for (int i = 0; i < 20 && r.events.empty(); i++) {
+      n.run();
+      size_t len = 0;
+      const uint8_t * got = gnio_script_received(n.script, &len);
+      if (client_random.empty() && len > 0) {
+        client_random = random_of(got, len);
+      }
+      if (len > taken) {
+        size_t k = 0;
+        ASSERT_EQ(gtls_conn_stream_feed(
+                      server, got + taken, len - taken, 1700000000, &k),
+            GTLS_OK);
+        taken += k;
+      }
+      const unsigned char * out = nullptr;
+      size_t olen = 0;
+      gtls_conn_stream_output(server, &out, &olen);
+      if (olen > 0) {
+        if (server_random.empty()) {
+          server_random = random_of(out, olen);
+        }
+        ASSERT_EQ(gnio_script_send(n.script, out, olen), GNIO_OK);
+        gtls_conn_stream_consume(server, olen);
+      }
+    }
+    ASSERT_EQ(r.events, (std::vector<std::string>{"open"}));
+    ASSERT_EQ(gnio_conn_tls_version(n.conn), 0x0303);
+    ASSERT_NE(seen, nullptr);
+    GTLS_Session * session = nullptr;
+    ASSERT_EQ(gtls_conn_session(seen, 0, &session), GTLS_OK);
+    derive_keys(session);
+    gtls_session_free(session);
+  }
+  std::vector<uint8_t> request() {
+    return seal_under(keys.server_key, keys.server_iv, 22,
+        std::string("\0\0\0\0", 4));
+  }
+  std::vector<uint8_t> data(const std::string & s) {
+    return seal_under(keys.server_key, keys.server_iv, 23, s);
   }
   // Deliver the records in one read.
   void send(std::initializer_list<std::vector<uint8_t>> records) {
@@ -868,6 +995,44 @@ TEST(TlsRenegotiation, OneBehindTheFinishedFollowsOnOpen) {
   p.derive(first.session);
   p.send({flight, p.attempt()});
   EXPECT_EQ(p.r.events, (Events{"open", "renegotiation"}));
+}
+
+// The same rule in the client role, where the request is a HelloRequest: once
+// for each read that carries one, ahead of that read's data.
+TEST(TlsRenegotiation, AClientIsToldOfAHelloRequestOnceARead) {
+  Tls12ServerPeer p;
+  ASSERT_NO_FATAL_FAILURE(p.handshake());
+  p.send({p.request()});
+  EXPECT_EQ(p.r.events, (Events{"open", "renegotiation"}));
+  p.send({p.data("ahead "), p.request(), p.request(), p.data("behind")});
+  EXPECT_EQ(p.r.data, "ahead behind");
+  ASSERT_GE(p.r.events.size(), 4u);
+  EXPECT_EQ(p.r.events[2], "renegotiation");
+  EXPECT_EQ(std::count(p.r.events.begin(), p.r.events.end(), "renegotiation"),
+      2);
+  p.send({p.data(" after")});
+  EXPECT_EQ(p.r.data, "ahead behind after");
+  EXPECT_EQ(std::count(p.r.events.begin(), p.r.events.end(), "renegotiation"),
+      2);
+  EXPECT_FALSE(p.r.ended);
+}
+
+TEST(TlsRenegotiation, AClientIsNotToldOfTheHelloRequestPastTheCap) {
+  Tls12ServerPeer p;
+  ASSERT_NO_FATAL_FAILURE(p.handshake());
+  // The default cap of four, each told; the fifth ends the connection.
+  for (int i = 0; i < 4; i++) {
+    p.send({p.request()});
+  }
+  EXPECT_EQ(std::count(p.r.events.begin(), p.r.events.end(), "renegotiation"),
+      4);
+  EXPECT_FALSE(p.r.ended);
+  p.send({p.request(), p.data("late")});
+  EXPECT_TRUE(p.r.ended);
+  EXPECT_EQ(p.r.end_reason, GNIO_END_TLS_FAILED);
+  EXPECT_EQ(std::count(p.r.events.begin(), p.r.events.end(), "renegotiation"),
+      4);
+  EXPECT_EQ(p.r.data, "");
 }
 
 // A response cut short: the bytes all arrive, and the stream ends without
