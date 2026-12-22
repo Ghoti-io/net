@@ -377,6 +377,11 @@ calls the protocol back from inside those calls. Nothing in it reads a clock or
 a socket by itself, which is what lets every behavior below be tested byte for
 byte.
 
+- **Small writes are sent at once.** Every socket, accepted or dialed, has
+  `TCP_NODELAY` set. A connection gathers what its protocol writes during a
+  callback, so what reaches the socket is not a run of fragments, and a response
+  written in two steps does not wait for the peer to acknowledge the first,
+  which a peer may put off for tens of milliseconds.
 - **Callbacks are never nested.** Callbacks run only from the outermost call
   into the connection; a protocol that writes, pauses, resumes or closes from
   inside one changes state, and the connection acts on it after the callback

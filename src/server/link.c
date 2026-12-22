@@ -540,8 +540,16 @@ static void link_free(GNIO_Link * link) {
   gnio_loop_check_drained(loop);
 }
 
-/* The transport's functions over @p link. */
+/* The transport's functions over @p link, accepted or dialed.
+ *
+ * The socket sends what it is given at once. A connection gathers what its
+ * protocol writes in one callback, so a small write is the last there is to
+ * say for now; held back until the peer has acknowledged the one before
+ * (Nagle's algorithm, RFC 9293 section 3.7.4), it would wait for the peer's
+ * delayed acknowledgment, tens of milliseconds. A socket that refuses the
+ * option is only slower. */
 static void link_transport(GNIO_Link * link, GNIO_Transport * t) {
+  (void)gcu_socket_set_option(link->sock, GCU_SOCKET_OPT_NO_DELAY, 1);
   memset(t, 0, sizeof *t);
   t->ctx = link;
   t->read = t_read;

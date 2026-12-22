@@ -33,7 +33,11 @@
 #include <winsock2.h>
 #define E_REFUSED WSAECONNREFUSED
 #else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #define E_REFUSED ECONNREFUSED
 #endif
 
@@ -250,6 +254,72 @@ TEST(DialLoop, ADialedConnectionsDeadlinePasses) {
       GNIO_OK);
   EXPECT_TRUE(loop.until([&] { return c.ended != GNIO_END_OPEN; }));
   EXPECT_EQ(c.ended, GNIO_END_DEADLINE);
+  c.destroy();
+}
+
+// How many connected sockets of this process have `port` at the end asked for,
+// and how many of those send small writes at once.
+struct SocketsAt {
+  int found = 0;
+  int no_delay = 0;
+};
+static SocketsAt sockets_at(uint16_t port, bool peer) {
+  SocketsAt n;
+#ifdef _WIN32
+  using Handle = SOCKET;
+  using Length = int;
+  const int step = 4; // as handles are
+#else
+  using Handle = int;
+  using Length = socklen_t;
+  const int step = 1;
+#endif
+  for (int i = 0; i < 8192; i += step) {
+    const Handle s = static_cast<Handle>(i);
+    sockaddr_in far{};
+    sockaddr_in near_end{};
+    Length far_len = sizeof far;
+    Length near_len = sizeof near_end;
+    if (getpeername(s, reinterpret_cast<sockaddr *>(&far), &far_len) != 0
+        || getsockname(s, reinterpret_cast<sockaddr *>(&near_end), &near_len)
+            != 0
+        || far.sin_family != AF_INET
+        || ntohs(peer ? far.sin_port : near_end.sin_port) != port) {
+      continue;
+    }
+    n.found++;
+    int on = 0;
+    Length on_len = sizeof on;
+    n.no_delay += getsockopt(s, IPPROTO_TCP, TCP_NODELAY,
+                      reinterpret_cast<char *>(&on), &on_len) == 0
+        && on != 0;
+  }
+  return n;
+}
+
+// A small write does not wait for the peer to acknowledge the one before it,
+// on an accepted socket or on a dialed one.
+TEST(DialLoop, BothEndsSendSmallWritesAtOnce) {
+  NEEDS_A_LOOP();
+  Loop loop;
+  EchoServer server(loop);
+  uint16_t port = server.listen("127.0.0.1");
+  ASSERT_NE(port, 0);
+  Dialer dialer(loop);
+  Client c;
+  ASSERT_EQ(dialer.dial(c, address("127.0.0.1", port)), GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return c.calls; }));
+  ASSERT_EQ(c.result, GNIO_OK);
+  // The accepted end has been set by the time its protocol answers.
+  const uint8_t x = 'x';
+  ASSERT_EQ(gnio_conn_write(c.conn, &x, 1), GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return !c.read.empty(); }));
+  const SocketsAt dialed = sockets_at(port, true);
+  const SocketsAt accepted = sockets_at(port, false);
+  EXPECT_EQ(dialed.found, 1);
+  EXPECT_EQ(dialed.no_delay, 1);
+  EXPECT_EQ(accepted.found, 1);
+  EXPECT_EQ(accepted.no_delay, 1);
   c.destroy();
 }
 

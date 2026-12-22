@@ -3408,6 +3408,13 @@ plant timeout-close-not-reported src/conn/conn.c testEnd_hook \
   '  c->in_timer = false;
   c->timer = which;'
 
+# A small write waits for the peer to acknowledge the one before it.
+plant small-writes-wait src/server/link.c testDial_loop \
+  'DialLoop.BothEndsSendSmallWritesAtOnce' \
+  'assert: tests/unit/test_dial_loop.cpp: dialed.no_delay' \
+  '  (void)gcu_socket_set_option(link->sock, GCU_SOCKET_OPT_NO_DELAY, 1);' \
+  ''
+
 # A server that does not hand its end hook to its connections.
 plant server-end-hook-not-passed src/server/link.c testServer \
   'Server.TheEndHookAndTheCountsSeeEachConnection' \
