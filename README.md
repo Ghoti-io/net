@@ -166,7 +166,9 @@ certificate file to trust, sends a line and prints the answer.
   field (the checksum included), and never guessed at.
 - `server.h`: `GNIO_Server`, listening. Event loops attached by the caller or
   run on threads of the server's own; listeners bound here or adopted from a
-  parent process; each connection handed to the least-loaded loop; caps in
+  parent process (on Windows, `gnio_server_adopt_shared_listener`), and one
+  closed by itself while the rest go on (`gnio_listener_close`); each connection
+  handed to the least-loaded loop; caps in
   total, per client (an IPv4-mapped address counted as its IPv4 address, IPv6
   per /64) and per forwarding proxy; a pause on accept errors that mean a
   resource ran out, 10 ms doubling to 1 s; PROXY listeners that take the header

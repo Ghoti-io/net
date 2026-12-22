@@ -186,6 +186,7 @@
 #define gnio_script_unacked GHOTIIO_NET(gnio_script_unacked)
 #define gnio_script_write_error GHOTIIO_NET(gnio_script_write_error)
 #define gnio_server_adopt_listener GHOTIIO_NET(gnio_server_adopt_listener)
+#define gnio_server_adopt_shared_listener GHOTIIO_NET(gnio_server_adopt_shared_listener)
 #define gnio_server_attach_loop GHOTIIO_NET(gnio_server_attach_loop)
 #define gnio_server_budget GHOTIIO_NET(gnio_server_budget)
 #define gnio_server_config_default GHOTIIO_NET(gnio_server_config_default)

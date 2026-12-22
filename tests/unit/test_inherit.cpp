@@ -9,6 +9,12 @@
  * Copyright 2026 by Corey Pennycuff
  */
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#endif
+
 #include <gtest/gtest.h>
 
 #include <ghoti.io/cutil/env.h>
@@ -44,6 +50,249 @@ TEST(Inherited, IsUnsupportedOnWindows) {
       GNIO_ERR_UNSUPPORTED);
   EXPECT_EQ(s.count, 0u);
   gnio_inherited_free(&s);
+}
+
+/* ---- A listener passed to another process ---------------------------------------- */
+
+namespace {
+
+const char * const CHILD_FLAG = "--shared-listener-child";
+
+void serve_echo(GNIO_ListenerConfig * lc, std::atomic<bool> * served) {
+  std::memset(lc, 0, sizeof *lc);
+  lc->name = "web";
+  lc->ctx = served;
+  lc->on_accept = [](void * ctx, const GNIO_ConnInfo *, GNIO_ConnHandler * h,
+                      void ** conn_ctx) -> GNIO_Result {
+    std::memset(h, 0, sizeof *h);
+    *conn_ctx = ctx;
+    h->on_data = [](GNIO_Conn * c, void * u, const uint8_t * d, size_t n) {
+      (void)gnio_conn_write(c, d, n);
+      (void)gnio_conn_close_staged(c, 1000, 1024);
+      *static_cast<std::atomic<bool> *>(u) = true;
+    };
+    return GNIO_OK;
+  };
+}
+
+// The other process: takes the description from its standard input, serves one
+// connection and stops. Exit 0 when that worked.
+int shared_child_main() {
+  GCU_Socket_Shared shared;
+  DWORD n = 0;
+  if (!ReadFile(GetStdHandle(STD_INPUT_HANDLE), &shared, sizeof shared, &n,
+          nullptr)
+      || n != sizeof shared) {
+    return 10;
+  }
+  GNIO_Server * server = nullptr;
+  if (gnio_server_create(nullptr, &server) != GNIO_OK
+      || gnio_server_run_threads(server, 1) != GNIO_OK) {
+    return 12;
+  }
+  std::atomic<bool> served{false};
+  GNIO_ListenerConfig lc;
+  serve_echo(&lc, &served);
+  int rc = 0;
+  if (gnio_server_adopt_shared_listener(
+          server, &shared, GCU_SOCKET_IPV4, &lc, nullptr)
+      != GNIO_OK) {
+    rc = 13;
+  }
+  auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (rc == 0 && !served && std::chrono::steady_clock::now() < until) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  if (rc == 0 && !served) {
+    rc = 14;
+  }
+  gnio_server_stop(server, 2000);
+  gnio_server_join(server);
+  if (gnio_server_destroy(server, nullptr) != GNIO_OK && rc == 0) {
+    rc = 15;
+  }
+  return rc;
+}
+
+// A listening socket on 127.0.0.1.
+struct Listening {
+  GCU_Socket * socket = nullptr;
+  GCU_Socket_Address address;
+
+  Listening() {
+    EXPECT_EQ(gcu_socket_create(&socket, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM,
+                  nullptr),
+        GCU_SOCKET_OK);
+    EXPECT_EQ(gcu_socket_address_loopback(&address, GCU_SOCKET_IPV4, 0),
+        GCU_SOCKET_OK);
+    EXPECT_EQ(gcu_socket_bind(socket, &address), GCU_SOCKET_OK);
+    EXPECT_EQ(gcu_socket_listen(socket, 8), GCU_SOCKET_OK);
+    EXPECT_EQ(gcu_socket_local_address(socket, &address), GCU_SOCKET_OK);
+  }
+  ~Listening() {
+    (void)gcu_socket_close(socket);
+  }
+
+  // What a client that sends "shared" is sent back, "" for no connection.
+  std::string Ask() const {
+    SOCKET c = ::socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sin;
+    std::memset(&sin, 0, sizeof sin);
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = htons(address.port);
+    DWORD ms = 10000;
+    (void)setsockopt(c, SOL_SOCKET, SO_RCVTIMEO,
+        reinterpret_cast<const char *>(&ms), sizeof ms);
+    std::string got;
+    if (connect(c, reinterpret_cast<struct sockaddr *>(&sin), sizeof sin) == 0
+        && send(c, "shared", 6, 0) == 6) {
+      char buf[64];
+      int n = 0;
+      while (got.size() < 6 && (n = recv(c, buf, sizeof buf, 0)) > 0) {
+        got.append(buf, static_cast<size_t>(n));
+      }
+    }
+    closesocket(c);
+    return got;
+  }
+};
+
+} // namespace
+
+// The whole path between two processes: the parent listens, starts the child,
+// describes the socket for it and passes that over a pipe; the child serves a
+// connection and ends; and the parent's own handle still listens.
+TEST(Inherited, AnotherProcessServesTheListenerItIsGiven) {
+  Listening listening;
+  SECURITY_ATTRIBUTES inherit = {sizeof inherit, nullptr, TRUE};
+  HANDLE from = nullptr;
+  HANDLE to = nullptr;
+  ASSERT_TRUE(CreatePipe(&from, &to, &inherit, 0));
+  ASSERT_TRUE(SetHandleInformation(to, HANDLE_FLAG_INHERIT, 0));
+  char self[MAX_PATH + 1] = "";
+  ASSERT_GT(GetModuleFileNameA(nullptr, self, MAX_PATH), 0u);
+  std::string command = std::string("\"") + self + "\" " + CHILD_FLAG;
+  STARTUPINFOA start;
+  std::memset(&start, 0, sizeof start);
+  start.cb = sizeof start;
+  start.dwFlags = STARTF_USESTDHANDLES;
+  start.hStdInput = from;
+  start.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+  start.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+  PROCESS_INFORMATION child;
+  ASSERT_TRUE(CreateProcessA(nullptr, command.data(), nullptr, nullptr, TRUE, 0,
+      nullptr, nullptr, &start, &child));
+  CloseHandle(from);
+  GCU_Socket_Shared shared;
+  EXPECT_EQ(gcu_socket_share(listening.socket, child.dwProcessId, &shared),
+      GCU_SOCKET_OK);
+  DWORD n = 0;
+  EXPECT_TRUE(WriteFile(to, &shared, sizeof shared, &n, nullptr));
+  CloseHandle(to);
+  EXPECT_EQ(listening.Ask(), "shared");
+  EXPECT_EQ(WaitForSingleObject(child.hProcess, 30000), WAIT_OBJECT_0);
+  DWORD code = 99;
+  EXPECT_TRUE(GetExitCodeProcess(child.hProcess, &code));
+  EXPECT_EQ(code, 0u);
+  CloseHandle(child.hThread);
+  CloseHandle(child.hProcess);
+
+  // The child is gone, and the socket still listens, here.
+  SOCKET client = ::socket(AF_INET, SOCK_STREAM, 0);
+  struct sockaddr_in sin;
+  std::memset(&sin, 0, sizeof sin);
+  sin.sin_family = AF_INET;
+  sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  sin.sin_port = htons(listening.address.port);
+  EXPECT_EQ(
+      connect(client, reinterpret_cast<struct sockaddr *>(&sin), sizeof sin),
+      0);
+  SOCKET taken = INVALID_SOCKET;
+  for (int i = 0; i < 1000 && taken == INVALID_SOCKET; i++) {
+    taken = accept(gcu_socket_native(listening.socket), nullptr, nullptr);
+    if (taken == INVALID_SOCKET) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+  EXPECT_NE(taken, INVALID_SOCKET);
+  closesocket(taken);
+  closesocket(client);
+
+  // But no other server can take it: the system ties a socket to the first
+  // completion port it is given to, for as long as the socket is open anywhere.
+  struct Told {
+    std::atomic<int> failed{0};
+    std::atomic<int> os_error{0};
+  } told;
+  GNIO_ServerConfig config;
+  gnio_server_config_default(&config);
+  config.ctx = &told;
+  config.on_event = [](void * u, const GNIO_ServerEvent * e) {
+    if (e->kind == GNIO_SERVER_EVENT_LISTENER_FAILED) {
+      static_cast<Told *>(u)->os_error = e->os_error;
+      static_cast<Told *>(u)->failed++;
+    }
+  };
+  GNIO_Server * server = nullptr;
+  ASSERT_EQ(gnio_server_create(&config, &server), GNIO_OK);
+  ASSERT_EQ(gnio_server_run_threads(server, 1), GNIO_OK);
+  ASSERT_EQ(gcu_socket_share(listening.socket, GetCurrentProcessId(), &shared),
+      GCU_SOCKET_OK);
+  std::atomic<bool> served{false};
+  GNIO_ListenerConfig lc;
+  serve_echo(&lc, &served);
+  EXPECT_EQ(gnio_server_adopt_shared_listener(
+                server, &shared, GCU_SOCKET_IPV4, &lc, nullptr),
+      GNIO_OK);
+  for (int i = 0; i < 1000 && told.failed == 0; i++) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_EQ(told.failed, 1);
+  EXPECT_EQ(told.os_error, ERROR_INVALID_PARAMETER);
+  gnio_server_stop(server, 2000);
+  gnio_server_join(server);
+  EXPECT_EQ(gnio_server_destroy(server, nullptr), GNIO_OK);
+}
+
+TEST(Inherited, ASharedSocketIsCheckedAsAnAdoptedOneIs) {
+  Listening listening;
+  GNIO_Server * server = nullptr;
+  ASSERT_EQ(gnio_server_create(nullptr, &server), GNIO_OK);
+  ASSERT_EQ(gnio_server_run_threads(server, 1), GNIO_OK);
+  std::atomic<bool> served{false};
+  GNIO_ListenerConfig lc;
+  serve_echo(&lc, &served);
+  GNIO_Listener * l = nullptr;
+  const auto adopt = [&](const GCU_Socket_Shared * shared,
+                         GCU_Socket_Family family) {
+    return gnio_server_adopt_shared_listener(server, shared, family, &lc, &l);
+  };
+  const auto share = [](GCU_Socket * socket) {
+    GCU_Socket_Shared shared;
+    EXPECT_EQ(gcu_socket_share(socket, GetCurrentProcessId(), &shared),
+        GCU_SOCKET_OK);
+    return shared;
+  };
+  EXPECT_EQ(adopt(nullptr, GCU_SOCKET_IPV4), GNIO_ERR_INVALID);
+  GCU_Socket_Shared shared = share(listening.socket);
+  shared.length--;
+  EXPECT_EQ(adopt(&shared, GCU_SOCKET_IPV4), GNIO_ERR_INVALID);
+  shared = share(listening.socket);
+  EXPECT_EQ(adopt(&shared, GCU_SOCKET_IPV6), GNIO_ERR_INVALID);
+  GCU_Socket * idle = nullptr;
+  ASSERT_EQ(gcu_socket_create(&idle, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM,
+                nullptr),
+      GCU_SOCKET_OK);
+  shared = share(idle);
+  EXPECT_EQ(adopt(&shared, static_cast<GCU_Socket_Family>(0)),
+      GNIO_ERR_INVALID)
+      << "it does not listen";
+  (void)gcu_socket_close(idle);
+  EXPECT_EQ(l, nullptr);
+  gnio_server_stop(server, 0);
+  gnio_server_join(server);
+  EXPECT_EQ(gnio_server_destroy(server, nullptr), GNIO_OK);
 }
 
 #else
@@ -497,6 +746,24 @@ TEST(Inherited, TheAdoptionChecksWhatWasFound) {
   }), 0);
 }
 
+// A description of a socket is Windows' way; here a descriptor is passed as
+// itself.
+TEST(Inherited, ASharedSocketIsUnsupportedElsewhere) {
+  GNIO_Server * server = nullptr;
+  ASSERT_EQ(gnio_server_create(nullptr, &server), GNIO_OK);
+  GNIO_ListenerConfig lc;
+  std::memset(&lc, 0, sizeof lc);
+  lc.on_accept = [](void *, const GNIO_ConnInfo *, GNIO_ConnHandler *,
+                     void **) -> GNIO_Result { return GNIO_ERR_REFUSED; };
+  GCU_Socket_Shared shared;
+  std::memset(&shared, 0, sizeof shared);
+  EXPECT_EQ(gnio_server_adopt_shared_listener(server, &shared, GCU_SOCKET_IPV4, &lc, nullptr),
+      GNIO_ERR_UNSUPPORTED);
+  EXPECT_EQ(gnio_server_adopt_shared_listener(server, nullptr, GCU_SOCKET_IPV4, &lc, nullptr),
+      GNIO_ERR_INVALID);
+  EXPECT_EQ(gnio_server_destroy(server, nullptr), GNIO_OK);
+}
+
 /* ---- Across exec, as a service manager starts a service -------------------------- */
 
 namespace {
@@ -619,7 +886,13 @@ TEST(Inherited, AProgramStartedByExecServesWhatItInherits) {
 #endif
 
 int main(int argc, char ** argv) {
-#ifndef _WIN32
+#ifdef _WIN32
+  WSADATA wsa;
+  (void)WSAStartup(MAKEWORD(2, 2), &wsa);
+  if (argc > 1 && std::strcmp(argv[1], CHILD_FLAG) == 0) {
+    return shared_child_main();
+  }
+#else
   self_path = argv[0];
   if (argc > 1 && std::strcmp(argv[1], CHILD_FLAG) == 0) {
     return exec_child_main();

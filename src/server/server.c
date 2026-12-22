@@ -1170,6 +1170,37 @@ GNIO_Result gnio_server_adopt_listener(GNIO_Server * s,
   return r;
 }
 
+GNIO_Result gnio_server_adopt_shared_listener(GNIO_Server * s,
+    const GCU_Socket_Shared * shared, GCU_Socket_Family family,
+    const GNIO_ListenerConfig * c, GNIO_Listener ** out) {
+  if (!s || !shared || !listener_config_valid(c)
+      || (family != 0 && family != GCU_SOCKET_IPV4
+          && family != GCU_SOCKET_IPV6)) {
+    return GNIO_ERR_INVALID;
+  }
+  // Nobody else has this handle, so there is none to leave alone.
+  GCU_Socket * sock = NULL;
+  GNIO_Result r = socket_result(gcu_socket_adopt_shared(
+      &sock, shared, GCU_SOCKET_ADOPT_LISTENER, s->alloc));
+  if (r != GNIO_OK) {
+    return r;
+  }
+  if (family != 0 && gcu_socket_family(sock) != family) {
+    r = GNIO_ERR_INVALID;
+  }
+  GNIO_Listener * l = NULL;
+  if (r == GNIO_OK) {
+    r = listener_prepare(s, c, &l);
+  }
+  if (r == GNIO_OK) {
+    r = listener_start(s, l, sock, NULL, out);
+  }
+  if (r != GNIO_OK) {
+    (void)gcu_socket_close(sock);
+  }
+  return r;
+}
+
 GNIO_Result gnio_listener_address(const GNIO_Listener * l,
     GCU_Socket_Address * out) {
   if (!l || !out) {
@@ -1484,6 +1515,7 @@ GNIO_AcceptError gnio_accept_classify_winsock(int e) {
   case 10022: // WSAEINVAL: not listening
   case 10009: // WSAEBADF
   case 6:     // ERROR_INVALID_HANDLE
+  case 87:    // ERROR_INVALID_PARAMETER: it is another completion port's
     return GNIO_ACCEPT_FATAL;
   default:
     return GNIO_ACCEPT_BACKOFF;

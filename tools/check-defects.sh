@@ -1265,6 +1265,14 @@ plant fatal-accept-error-backs-off src/server/server.c testServer \
   '  case EFAULT:
     return GNIO_ACCEPT_BACKOFF;'
 
+# A listener that another completion port has is paused on for ever: it
+# never accepts, and nobody is told.
+plant accept-taken-listener-backs-off src/server/server.c testServer \
+  'ServerAcceptErrors.EachErrorIsClassifiedAsListed' \
+  'assert: tests/unit/test_server.cpp: ghotiio_net_0_gnio_accept_classify_winsock(r.e) == r.want' \
+  '  case 87:    // ERROR_INVALID_PARAMETER: it is another completion port'\''s
+' ''
+
 # An accept error not listed is retried at once rather than paused on, a
 # spin for any error that repeats.
 plant unknown-accept-error-retried src/server/server.c testServer \

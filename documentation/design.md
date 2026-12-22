@@ -957,8 +957,9 @@ POSIX `accept`, the Linux accept(2) page and Winsock's error codes:
   `ETIMEDOUT`); or a signal (`EINTR`). That connection is gone, and the next
   is accepted at once.
 - *The listening socket is unusable* (`EBADF`, `ENOTSOCK`, `EINVAL`,
-  `EFAULT`; on Windows `WSAENOTSOCK`, `WSAEINVAL`, `WSAEBADF` and an invalid
-  handle): the listener is closed and `GNIO_SERVER_EVENT_LISTENER_FAILED`
+  `EFAULT`; on Windows `WSAENOTSOCK`, `WSAEINVAL`, `WSAEBADF`, an invalid
+  handle, and `ERROR_INVALID_PARAMETER`, which is a socket tied to another
+  completion port): the listener is closed and `GNIO_SERVER_EVENT_LISTENER_FAILED`
   reported, since every accept would fail.
 - *Anything else* pauses as a resource does: a pause is never a spin and
   never gives a listener up.
@@ -1019,8 +1020,10 @@ the address can be bound again. An event and not `on_closed`, which waits for
 the connections: they go on, as long as they like. An accept that had completed
 when the close reached it is a connection like any other and is served, while
 one the system had connected and nobody had accepted goes with the socket, as at
-a stop. (To lose none of those either, keep the socket: adopt a copy of it with
-the new configuration first and close the old listener then.)
+a stop. (To lose none of those either, keep the
+socket: adopt a copy of it with the new configuration first and close the old
+listener then. Not on Windows, where a second loop cannot take a socket; see
+*A listener from another process on Windows*.)
 
 The call also gives the listener back. A caller holds a pointer to it, so
 otherwise a closed listener's record could go only with the server, and one that
@@ -1079,10 +1082,27 @@ Nothing is checked here beyond that: each descriptor goes to
 `gnio_server_adopt_listener`, whose checks are cutil's. A test runs the whole
 path across `exec`: the parent places a listening socket at 3 with the
 variables set, the program it starts takes it, adopts it and serves a
-connection. On Windows a
-service is not passed sockets this way, and the call is
-`GNIO_ERR_UNSUPPORTED`; a parent there passes a socket with cutil's
-`gcu_socket_share`.
+connection.
+
+**A listener from another process on Windows.** There a service is not passed
+sockets by number, no convention names them in the environment, and
+`gnio_inherited_from_environment` is `GNIO_ERR_UNSUPPORTED`. A process passes a
+socket by describing it for the process that is to have it (cutil's
+`gcu_socket_share`) and sending the description over a pipe, a file or the like;
+`gnio_server_adopt_shared_listener` takes it there. The contract is the
+adoption's but for one thing: a description opens one socket once, so there is
+no handle of the caller's to leave as it was, and a failure closes the one that
+was opened. The process that gave it is not affected either way and goes on
+listening until it closes its own. One thing descriptors can do is not possible:
+Windows ties a socket to the first completion port it is used with, for as long
+as any process has it open, so one server can take a listener, once. A process
+that passes listeners on makes each and never serves it, and makes a new one
+for the next server; one that comes too late fails with
+`ERROR_INVALID_PARAMETER` when its loop first accepts.
+`Inherited.AnotherProcessServesTheListenerItIsGiven` runs all of this between two
+processes; it has been run under wine and not on Windows.
+On every other platform it is `GNIO_ERR_UNSUPPORTED`, since there a descriptor
+is passed as itself.
 
 **PROXY listeners.** A listener with `proxy_protocol` takes a connection only
 from a source on its list (prefixes; an IPv4 prefix also matches the
@@ -2376,6 +2396,7 @@ rules out:
 | `accept-backoff-no-ceiling` | the pause doubles past 1 s | `ServerBackoff.AnAcceptOutOfDescriptorsPausesDoublesToASecondAndResets` |
 | `accept-start-failure-uncounted` | an accept that cannot start is not counted | `ServerBackoff.AnAcceptThatCannotStartIsCountedAndPausedOn` |
 | `fatal-accept-error-backs-off` | `EFAULT` pauses instead of closing the listener | `ServerAcceptErrors.EachErrorIsClassifiedAsListed` |
+| `accept-taken-listener-backs-off` | a listener tied to another completion port is paused on for ever and never reported | the same |
 | `unknown-accept-error-retried` | an unlisted accept error is retried at once | `ServerAcceptErrors.EachErrorIsClassifiedAsListed` |
 | `drain-timer-failure-unbounded` | a drain timer that cannot start leaves the open connections to run, and the stop never finishes | `ServerStop.StopFinishesWhenItsDrainTimerCannotStart` |
 | `inherited-pid-unchecked` | variables a parent left set are taken as this process's | `Inherited.MeantForAnotherProcessIsNone` |

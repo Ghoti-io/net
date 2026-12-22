@@ -523,6 +523,43 @@ GNIO_API GNIO_Result gnio_server_adopt_listener(GNIO_Server * server,
     const GNIO_ListenerConfig * config, GNIO_Listener ** out_listener);
 
 /**
+ * @brief Accept on a listening socket another process described with cutil's
+ *        gcu_socket_share(): how one process passes a listener to another on
+ *        Windows, where a handle's number means nothing elsewhere.
+ *
+ * The other process holds the socket too and closes its own handle when it
+ * likes. Until it does, the socket goes on listening whatever this server
+ * does.
+ *
+ * **One server, once.** Windows ties a socket to the first completion port it
+ * is used with, for as long as any process has it open. So the process that
+ * passes a listener must only have made it (bound and listening) and never have
+ * accepted on it with an event loop, and a socket one server has taken cannot
+ * be passed to a second, even after the first has ended: make a new socket for
+ * that. A listener that comes too late is reported as
+ * ::GNIO_SERVER_EVENT_LISTENER_FAILED, not by this call, since the loop finds
+ * it out.
+ *
+ * @param server The server.
+ * @param shared The description, made for this process and not used before.
+ *        It opens one socket only: whatever the result, do not pass it again,
+ *        except after ::GNIO_ERR_INVALID for a NULL or a refused @p config or
+ *        @p family, which open nothing. On any failure after the socket was
+ *        opened it is closed, and the other process's is not affected.
+ * @param family As for gnio_server_adopt_listener().
+ * @param config As for gnio_server_adopt_listener().
+ * @param out_listener Receives the listener; may be NULL.
+ * @return As gnio_server_adopt_listener(), with ::GNIO_ERR_INVALID also for a
+ *         description that is not one, ::GNIO_ERR_IO when the system did not
+ *         open it (used already, or meant for another process), and
+ *         ::GNIO_ERR_UNSUPPORTED on every platform but Windows, where a
+ *         descriptor is passed as itself.
+ */
+GNIO_API GNIO_Result gnio_server_adopt_shared_listener(GNIO_Server * server,
+    const GCU_Socket_Shared * shared, GCU_Socket_Family family,
+    const GNIO_ListenerConfig * config, GNIO_Listener ** out_listener);
+
+/**
  * @brief The address a listener is bound to (its port, when the system
  *        chose it).
  *
