@@ -2240,6 +2240,73 @@ TEST(ServerLoops, ADetachedLoopIsCountedUntilItIsFreed) {
   EXPECT_EQ(gnio_server_destroy(w.s, nullptr), GNIO_OK);
 }
 
+// An operation posted to the server goes to the first loop that will run it,
+// on that loop's thread; with none it is refused, and never completed.
+TEST(ServerLoops, APostGoesToALoopThatTakesIt) {
+  struct Posted {
+    GCU_Loop_Op op;
+    std::atomic<int> calls{0};
+    std::thread::id thread;
+    GCU_Loop_Result status = GCU_LOOP_OK;
+  } p;
+  auto again = [&p] {
+    gcu_loop_op_init(&p.op, [](GCU_Loop_Op * op, void * ud) {
+      Posted * self = static_cast<Posted *>(ud);
+      self->thread = std::this_thread::get_id();
+      self->status = op->result.status;
+      self->calls++;
+    }, &p);
+  };
+  Fixture f;
+  f.make();
+  again();
+  EXPECT_EQ(gnio_server_post(nullptr, &p.op), GNIO_ERR_INVALID);
+  EXPECT_EQ(gnio_server_post(f.s, nullptr), GNIO_ERR_INVALID);
+  EXPECT_EQ(gnio_server_post(f.s, &p.op), GNIO_ERR_REFUSED);
+
+  TestLoop * a = f.add_loop();
+  TestLoop * b = f.add_loop();
+  std::thread::id on_a;
+  std::thread::id on_b;
+  a->on_thread([&] { on_a = std::this_thread::get_id(); });
+  b->on_thread([&] { on_b = std::this_thread::get_id(); });
+  EXPECT_EQ(gnio_server_post(f.s, &p.op), GNIO_OK);
+  ASSERT_TRUE(eventually([&] { return p.calls == 1; }));
+  EXPECT_EQ(p.thread, on_a);
+  EXPECT_EQ(p.status, GCU_LOOP_OK);
+
+  a->end(); // destroyed, and still attached
+  again();
+  EXPECT_EQ(gnio_server_post(f.s, &p.op), GNIO_OK);
+  ASSERT_TRUE(eventually([&] { return p.calls == 2; }));
+  EXPECT_EQ(p.thread, on_b);
+
+  b->end();
+  again();
+  EXPECT_EQ(gnio_server_post(f.s, &p.op), GNIO_ERR_REFUSED);
+  EXPECT_EQ(p.calls, 2);
+}
+
+// One posted to a loop that is then destroyed is completed all the same.
+TEST(ServerLoops, APostToALoopThatIsDestroyedIsCancelled) {
+  GCU_Loop * gcu = nullptr;
+  GNIO_Loop * loop = nullptr;
+  Fixture f;
+  f.make();
+  ASSERT_EQ(gcu_loop_create(&gcu, nullptr), GCU_LOOP_OK);
+  ASSERT_EQ(gnio_server_attach_loop(f.s, gcu, &loop), GNIO_OK);
+  GCU_Loop_Op op;
+  GCU_Loop_Result status = GCU_LOOP_OK;
+  gcu_loop_op_init(&op, [](GCU_Loop_Op * o, void * ud) {
+    *static_cast<GCU_Loop_Result *>(ud) = o->result.status;
+  }, &status);
+  ASSERT_EQ(gnio_server_post(f.s, &op), GNIO_OK);
+  EXPECT_EQ(status, GCU_LOOP_OK) << "not inside the call";
+  ASSERT_EQ(gcu_loop_destroy(gcu), GCU_LOOP_OK);
+  EXPECT_EQ(status, GCU_LOOP_CANCELLED);
+  EXPECT_EQ(gnio_server_detach_loop(loop), GNIO_OK);
+}
+
 TEST(ServerLoops, AttachingFromAnotherThreadIsRefused) {
   GNIO_Server * s = nullptr;
   ASSERT_EQ(gnio_server_create(nullptr, &s), GNIO_OK);

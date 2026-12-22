@@ -196,6 +196,7 @@
 #define gnio_server_outstanding GHOTIIO_NET(gnio_server_outstanding)
 #define gnio_server_run_threads GHOTIIO_NET(gnio_server_run_threads)
 #define gnio_server_set_limits GHOTIIO_NET(gnio_server_set_limits)
+#define gnio_server_post GHOTIIO_NET(gnio_server_post)
 #define gnio_server_reconfigure GHOTIIO_NET(gnio_server_reconfigure)
 #define gnio_server_limits GHOTIIO_NET(gnio_server_limits)
 #define gnio_server_timeouts GHOTIIO_NET(gnio_server_timeouts)

@@ -746,8 +746,10 @@ attached unwatched. `gnio_server_run_threads` holds a lock of its own for the
 whole call, so two calls at once each start their threads in turn. A
 connection's loop (`GNIO_ConnInfo.loop`) gives its cutil loop through
 `gnio_loop_cutil`, so a protocol can post work to run on that connection's
-thread, which is the only way to reach the loops `gnio_server_run_threads`
-made.
+thread. Work that any of the loops may run is posted with
+`gnio_server_post`, from any thread: it takes the first loop that is not
+being destroyed, under the same lock as the server's own posts, which is what
+makes it safe where naming a loop would not be.
 
 **The last use.** Whatever holds the server (a count its destroy refuses on)
 is given back after the last use of what it holds, since another thread may
@@ -2218,6 +2220,8 @@ rules out:
 | `on-closed-not-marked` | the same, for a listener told as closed by its last connection | `ListenerClosed.ALoopIsNotDetachedFromInsideItAfterAConnection` |
 | `loop-read-after-on-stopped` | a drained loop is read after `on_stopped`, which may have detached it | `ListenerClosed.ALoopDetachedFromOnStoppedIsNotUsedAfter` |
 | `loop-freed-uncounted` | a detached loop is no longer counted before its memory is given back, so a destroy may run in between | `ServerLoops.ADetachedLoopIsCountedUntilItIsFreed` |
+| `post-tries-one-loop` | `gnio_server_post` stops at the first loop, though it has been destroyed | `ServerLoops.APostGoesToALoopThatTakesIt` |
+| `post-refusal-untold` | an operation no loop took is reported as posted | `ServerLoops.APostGoesToALoopThatTakesIt` |
 | `stop-waits-on-connection` | the drain time passes and no connection is ended | `ServerStop.TheDrainTimeEndsEveryConnection` |
 | `drain-time-ignored` | the drain timer is started at 0 ms, so a stop ends every connection at once | `ServerStop.ADrainStillServesAndEndsAtItsTime` |
 | `handoff-after-stop-taken` | a hand-off reaching its loop after the stop is taken and served | `ServerHandOff.AHandOffArrivingAfterTheStopIsRefused` |

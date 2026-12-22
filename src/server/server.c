@@ -1670,6 +1670,28 @@ GNIO_Result gnio_server_stop(GNIO_Server * s, uint64_t drain_ms) {
   return GNIO_OK;
 }
 
+GNIO_Result gnio_server_post(GNIO_Server * s, GCU_Loop_Op * op) {
+  if (!s || !op) {
+    return GNIO_ERR_INVALID;
+  }
+  GNIO_Result r = GNIO_ERR_REFUSED; // no loop to take it
+  lock(s);
+  // Under the lock, as every post to a loop is: a loop that is not gone stays
+  // in being for as long as it is held. One being destroyed may refuse before
+  // the server has learned that it is going, so the next is tried.
+  for (GNIO_Loop * loop = s->loops; loop; loop = loop->next) {
+    if (loop->gone) {
+      continue;
+    }
+    if (gcu_loop_post(loop->gcu, op) == GCU_LOOP_OK) {
+      r = GNIO_OK;
+      break;
+    }
+  }
+  unlock(s);
+  return r;
+}
+
 static void loop_drained(GNIO_Loop * loop) {
   GNIO_Server * s = loop->server;
   lock(s);

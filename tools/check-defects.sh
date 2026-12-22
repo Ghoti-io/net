@@ -2289,6 +2289,24 @@ plant loop-freed-uncounted src/server/server.c testServer \
   unlock(s);
   s_free(s, loop);'
 
+# A post stops at the first loop, though it is gone.
+plant post-tries-one-loop src/server/server.c testServer \
+  'ServerLoops.APostGoesToALoopThatTakesIt' \
+  'assert: tests/unit/test_server.cpp: ghotiio_net_0_gnio_server_post(f.s, &p.op) == GNIO_OK' \
+  '      continue;
+    }
+    if (gcu_loop_post(loop->gcu, op) == GCU_LOOP_OK) {' \
+  '      break;
+    }
+    if (gcu_loop_post(loop->gcu, op) == GCU_LOOP_OK) {'
+
+# A post no loop took is reported as taken.
+plant post-refusal-untold src/server/server.c testServer \
+  'ServerLoops.APostGoesToALoopThatTakesIt' \
+  'assert: tests/unit/test_server.cpp: ghotiio_net_0_gnio_server_post(f.s, &p.op) == GNIO_ERR_REFUSED' \
+  '  GNIO_Result r = GNIO_ERR_REFUSED; // no loop to take it' \
+  '  GNIO_Result r = GNIO_OK;'
+
 # ---- The fiber layer ------------------------------------------------------
 
 # A park or a read is taken on another thread.

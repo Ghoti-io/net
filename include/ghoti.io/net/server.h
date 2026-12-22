@@ -592,6 +592,27 @@ GNIO_API GNIO_Result gnio_server_timeouts(GNIO_Server * server,
 GNIO_API GNIO_Result gnio_server_stop(GNIO_Server * server, uint64_t drain_ms);
 
 /**
+ * @brief Post an operation to one of the server's loops, whichever takes it:
+ *        the first attached that is not being destroyed.
+ *
+ * It is gcu_loop_post() without a loop to name, which a caller on a thread of
+ * its own has no safe way to do: a loop of the server's may be destroyed at
+ * any moment. It allocates nothing. A posted operation is always completed,
+ * with ::GCU_LOOP_CANCELLED when the loop is destroyed first, and its
+ * callback runs on that loop's thread, never inside this call. While the
+ * server's loops stay the same, operations posted one after another go to one
+ * loop and run in that order. A server that is stopping takes one for as long as it has a loop. The server
+ * does not count it: gnio_server_outstanding() is the same before and after.
+ *
+ * @param server The server.
+ * @param op The operation, made with gcu_loop_op_init(); it must stay valid
+ *        until its callback is called.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL; ::GNIO_ERR_REFUSED when no
+ *         loop took it, and then its callback is never called.
+ */
+GNIO_API GNIO_Result gnio_server_post(GNIO_Server * server, GCU_Loop_Op * op);
+
+/**
  * @brief Destroy a server that holds nothing.
  *
  * @param server The server; NULL does nothing.
