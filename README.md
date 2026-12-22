@@ -10,15 +10,15 @@ suite](https://github.com/Ghoti-io/suite).
 
 ## Status
 
-**In progress.** Built so far: the limits, the memory budget, the clocks,
-connections with their streams, the scripted transport a protocol is tested
-on, listening, dialing by name or address, TLS in both roles, and fibers.
-Connection pooling and dialing through a proxy are not implemented yet. No interface is stable until the
-suite's first release.
+**In progress.** Implemented: the limits, the memory budget, the clocks,
+connections with their streams, the scripted transport a protocol is tested on,
+listening, dialing by name or address, TLS in both roles, and fibers.
+Connection pooling and dialing through a proxy are not implemented. No
+interface is stable until the suite's first release.
 
 ## Scope
 
-What the library is for, as planned:
+What the library does:
 
 - **Listening.** Listeners and accept, with each connection handed to the
   least-loaded event loop; caps on connections in total and per address, and on
@@ -56,7 +56,7 @@ What the library is for, as planned:
 What a protocol decides stays with the protocol: dispatch on the negotiated
 ALPN protocol, message formats and status codes, per-protocol timeout values,
 and early-data policy. SOCKS5 and HTTP CONNECT proxies, connection pooling and
-datagram endpoints are planned for when the first client library needs them.
+datagram endpoints are not implemented; each waits for a library that needs it.
 
 ## Where it sits
 
@@ -109,18 +109,20 @@ int main(void) {
 ```
 
 `examples/version.c` is this program; `make examples` builds it.
-`examples/toyline.c` is a fuller one: a line protocol served by a listener
-over TLS, from the first byte or upgraded by an SMTP-shaped STARTTLS, which
-`openssl s_client -starttls smtp` and `gnutls-cli --starttls-proto=smtp` can
-drive.
+`examples/toyline.c` is a fuller one: a line protocol served by a listener over
+TLS, from the first byte or upgraded by an SMTP-shaped STARTTLS, which `openssl
+s_client -starttls smtp` and `gnutls-cli --starttls-proto=smtp` can drive.
+`examples/dial.c` is a client: it dials a host by name, with TLS when given a
+certificate file to trust, sends a line and prints the answer.
 
-## The API so far
+## The API
 
 - `core.h`: `GNIO_Result`, the result vocabulary every Ghoti.io library shares
   plus the optional pair `GNIO_ERR_REFUSED` and `GNIO_ERR_CANCELLED`, and
-  `gnio_result_string`; `GNIO_Limits` and `GNIO_Timeouts` with their `_default()` initializers; the version of the
-  linked library (`gnio_version_string`, `gnio_version_number`) beside the
-  `GNIO_VERSION_*` macros of the headers.
+  `gnio_result_string`; `GNIO_Limits` and `GNIO_Timeouts` with their
+  `_default()` initializers; the version of the linked library
+  (`gnio_version_string`, `gnio_version_number`) beside the `GNIO_VERSION_*`
+  macros of the headers.
 - `allocator.h`: `GNIO_Allocator`, which is cutil's `GCU_Allocator`, and
   `gnio_allocator_default`.
 - `budget.h`: `GNIO_Budget`, a memory budget whose counting allocator wraps
@@ -134,29 +136,31 @@ drive.
   `GNIO_Transport`: bytes in order, pause and resume, a bounded holding read
   that still sees the peer's close while paused, output refused whole past its
   bound, the half-close in both directions, the staged (lingering) close with
-  its time and byte bounds from the protocol, and one `on_end` with the
-  reason;
-  a deadline and read and write progress rules (`GNIO_Progress`) on the
-  monotonic clock, with `gnio_conn_next_wakeup` and `gnio_conn_tick` for the
-  driver.
-- `tls.h`: TLS under a connection. `GNIO_TlsSettings` (the `tls`
-  configuration, the protocol's ALPN list, strict server names - on by
-  default whenever an identity has a name - and whether a client that names
-  nothing is served); `GNIO_TlsEndpoint`, whose context is swapped for new
-  connections while old ones finish on theirs, with ticket-key rotation;
-  `GNIO_TlsRef`, a borrowed object released once at its last use;
+  its time and byte bounds from the protocol, the truncated close, and one
+  `on_end` with the reason; a deadline and read and write progress rules
+  (`GNIO_Progress`) on the monotonic clock, with `gnio_conn_next_wakeup` and
+  `gnio_conn_tick` for the driver; and the bytes moved and the connection's
+  age.
+- `tls.h`: TLS under a connection, in the server or the client role.
+  `GNIO_TlsSettings` (the `tls` configuration, the protocol's ALPN list, strict
+  server names - on by default whenever an identity has a name - and whether a
+  client that names nothing is served); `GNIO_TlsEndpoint`, whose context is
+  swapped for new connections while old ones finish on theirs, with ticket-key
+  rotation; `GNIO_TlsRef`, a borrowed object released once at its last use;
   `GNIO_TlsFetcher`, the interface a handshake suspended for revocation
-  evidence is answered through; and `gnio_tls_nist_preset`, NIST SP 800-52
-  Rev. 2's suites and groups. In `conn.h`, `gnio_conn_start_tls` starts TLS
-  from the first byte or as an upgrade, refusing plaintext read past the
-  upgrade command (RFC 3207, section 4.2); a stream that ends without
-  `close_notify` is reported as truncated, never as a clean end; the
-  handshake has its own deadline and per-loop count; and the
-  `gnio_conn_tls_*` accessors report what was negotiated.
-- `script.h`: `GNIO_Script`, the scripted transport: a peer that sends bytes
-  in chosen cuts, reads output, lets virtual time pass, closes and resets, so
-  that a protocol is tested without sockets or real time; and a scripted
-  revocation fetcher.
+  evidence is answered through; and `gnio_tls_nist_preset`, NIST SP 800-52 Rev.
+  2's suites and groups. In `conn.h`, `gnio_conn_start_tls` starts TLS from the
+  first byte or as an upgrade, refusing plaintext read past the upgrade command
+  (RFC 3207, section 4.2); a stream that ends without `close_notify` is
+  reported as truncated, never as a clean end; the handshake has its own
+  deadline and per-loop count; early data comes to its own callback;
+  `gnio_conn_tls_request_client_auth` asks a client for its certificate after
+  the handshake; a peer's request to renegotiate is refused and reported; and
+  the `gnio_conn_tls_*` accessors report what was negotiated.
+- `script.h`: `GNIO_Script`, the scripted transport: a peer that sends bytes in
+  chosen cuts, reads output, lets virtual time pass, closes and resets, so that
+  a protocol is tested without sockets or real time; and a scripted revocation
+  fetcher, resolver and connector.
 - `proxy.h`: `gnio_proxy_parse`, the PROXY protocol header, versions 1 and
   2, read from the first bytes of a connection: bounded, checked field by
   field (the checksum included), and never guessed at.
@@ -165,13 +169,16 @@ drive.
   parent process; each connection handed to the least-loaded loop; caps in
   total, per client (an IPv4-mapped address counted as its IPv4 address, IPv6
   per /64) and per forwarding proxy; a pause on accept errors that mean a
-  resource ran out, 10 ms doubling to 1 s; PROXY listeners that take the
-  header from listed sources only and report the client it names; listeners
-  that serve TLS from the first byte; and a stop that always finishes, with
-  a drain time.
+  resource ran out, 10 ms doubling to 1 s; PROXY listeners that take the header
+  from listed sources only and report the client it names; listeners that serve
+  TLS from the first byte; limits and timeouts changed while it runs
+  (`gnio_server_reconfigure`); work posted to one of its loops
+  (`gnio_server_post`); the address-prefix rule its lists use
+  (`gnio_prefix_match`); and a stop that always finishes, with a drain time.
 - `observe.h`: the end hook, called once as each connection ends with why, what
   TLS said, how many bytes moved and how long it lasted, and never a byte of
-  what moved; `gnio_server_stats` answers the counts beside it.
+  what moved, for a server's connections and a dialer's; `gnio_server_stats`
+  answers the counts beside it.
 - `dial.h` and `resolve.h`: `GNIO_Dialer`, connecting by name or address
   with Happy Eyeballs (RFC 8305) and RFC 6724's ordering, over a resolver and
   a connector: by default the system's resolver (`gnio_resolver_system`) and
@@ -185,7 +192,7 @@ drive.
   `LISTEN_PID` (and, on Linux, `LISTEN_PIDFDID`) names this process.
 - `net.h` includes everything.
 
-The design, and the conventions the code to come will follow, are in
+The design, and the conventions the code follows, are in
 [documentation/design.md](documentation/design.md).
 
 ## Building
@@ -200,20 +207,33 @@ each library's `make install PREFIX=<prefix>`. Pass `PREFIX` on every make: it
 is also what gives the built programs their run path. Once installed, a program
 links with `pkg-config --cflags --libs ghoti.io-net-0`.
 
-`make test` runs the unit tests and the gates: every exported symbol carries
-the version namespace (`check-symbols`), strict-aliasing warnings are armed
-(`check-aliasing`), every compile rule records its flags (`check-stamps`), the
-library includes and links nothing but its declared dependencies
-(`check-edges`), the examples build, and the ASan+UBSan test programs build
-(`check-sanitizer-build`), each fuzz harness replays its corpus
-(`fuzz-replay`), and each planted defect turns the tests red
-(`check-defects`; `GHOTI_PLANT_WORKERS` sets how many run at once), in a script
-shown to fail when one does not (`check-defects-selftest`). `make test-asan` and `make test-valgrind` run the tests
-under the sanitizers and Valgrind, and `make fuzz` runs the fuzz harnesses (it
-needs clang). `make check-interop` runs `examples/toyline` against
-`openssl s_client` and `gnutls-cli` in containers (it needs podman and the
-pinned images), and `make interop-plants` shows that it catches the defects
-planted for it. `make help` lists every target.
+`make test` runs the unit tests and these gates:
+
+- `check-symbols`: every exported symbol carries the version namespace;
+- `check-aliasing`: strict-aliasing warnings are armed;
+- `check-stamps`: every compile rule records its flags;
+- `check-counters`: a count is changed and read only atomically;
+- `check-edges`: the library includes and links nothing but its declared
+  dependencies;
+- `examples`: the examples build;
+- `check-sanitizer-build`: the ASan+UBSan test programs build;
+- `fuzz-replay`: each fuzz harness replays its corpus;
+- `check-interop-anchors`: each defect planted for the interoperability check
+  still applies to the source (no container is run);
+- `check-defects`: each planted defect turns the tests red
+  (`GHOTI_PLANT_WORKERS` sets how many run at once);
+- `check-defects-selftest`: the script behind `check-defects` fails when one
+  does not.
+
+`make test-asan` and `make test-valgrind` run the tests under the sanitizers
+and Valgrind. `make fuzz` runs the harnesses `fuzz_net_stream` and
+`fuzz_net_proxy` as campaigns (it needs clang); `fuzz_net_tls` is only
+replayed, by `fuzz-replay`. `make check-interop` runs `examples/toyline`
+against `openssl s_client` and `gnutls-cli`, and `examples/dial` against
+`openssl s_server` and `gnutls-serv`, in containers (it needs podman, or the
+engine `$GHOTI_CONTAINER_ENGINE` names, and the pinned images), and `make
+interop-plants` shows that it catches the defects planted for it. `make help`
+lists the main targets.
 
 ## License
 
