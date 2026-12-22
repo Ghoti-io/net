@@ -716,7 +716,11 @@ TEST(Fiber, EveryAllocationMayFail) {
 
 // A scheduler that moves fibers between threads: the adapter is its
 // connection's thread's, and a park resumed elsewhere says so.
-#ifdef __linux__
+#ifndef __linux__
+TEST(Fiber, AParkResumedOnAnotherThreadIsRefused) {
+  GTEST_SKIP() << "no ucontext to resume a park with on another thread";
+}
+#else
 TEST(Fiber, AParkResumedOnAnotherThreadIsRefused) {
   NEEDS_FIBERS();
   struct Moving {

@@ -132,7 +132,17 @@ TEST(DialLoopback, AnIpv6AddressIsConnectedTo) {
   c.destroy();
 }
 
-#ifdef __linux__
+#ifndef __linux__
+TEST(DialLoop, TheNextAddressIsTriedWhenTheStaggerIsDue) {
+  GTEST_SKIP() << "a full accept queue drops what arrives on Linux; elsewhere the "
+                  "connect may be refused";
+}
+
+TEST(DialLoop, ADialNothingAnswersEndsAtItsDeadline) {
+  GTEST_SKIP() << "a full accept queue drops what arrives on Linux; elsewhere the "
+                  "connect may be refused";
+}
+#else
 namespace {
 
 // A loopback address whose connects get no answer: a listener that accepts
@@ -1194,7 +1204,11 @@ TEST(DialLoop, APortWithNoListenerIsRefused) {
   EXPECT_EQ(c.conn, nullptr);
 }
 
-#ifndef _WIN32
+#ifdef _WIN32
+TEST(DialLoop, ASocketTheHostWillNotGiveIsALocalFailure) {
+  GTEST_SKIP() << "no limit on descriptors (RLIMIT_NOFILE) to run out of sockets";
+}
+#else
 // With every descriptor spent there is no socket to connect: the dial says it
 // was this host, and why, not that the address could not be reached.
 TEST(DialLoop, ASocketTheHostWillNotGiveIsALocalFailure) {
@@ -1223,6 +1237,7 @@ TEST(DialLoop, ASocketTheHostWillNotGiveIsALocalFailure) {
   EXPECT_EQ(c.report.os_error, EMFILE);
   EXPECT_STREQ(gnio_dial_failure_string(c.report.failure), "local");
 }
+#endif
 
 // A connect() that fails before it has begun carries its error too.
 TEST(DialLoop, AConnectThatFailsAtOnceSaysWhy) {
@@ -1234,9 +1249,12 @@ TEST(DialLoop, AConnectThatFailsAtOnceSaysWhy) {
   ASSERT_EQ(dialer.dial(c, address("255.255.255.255", 9)), GNIO_OK);
   ASSERT_TRUE(loop.until([&] { return c.calls; }));
   EXPECT_EQ(c.report.failure, GNIO_DIAL_UNREACHABLE);
+#ifdef _WIN32
+  EXPECT_NE(c.report.os_error, 0); // which one is Winsock's to say
+#else
   EXPECT_EQ(c.report.os_error, ENETUNREACH);
-}
 #endif
+}
 
 TEST(DialLoop, ADialThroughSocketsNeedsALoop) {
   NEEDS_A_LOOP();

@@ -1419,7 +1419,11 @@ TEST(ServerBackoff, APauseWhoseTimerCannotStartKeepsTheListener) {
   EXPECT_EQ(starve::listener_failed.load(), 0);
 }
 
-#ifndef _WIN32
+#ifdef _WIN32
+TEST(ServerBackoff, ADescriptorShortageWhosePauseCannotBeTimedFailsTheListener) {
+  GTEST_SKIP() << "no limit on descriptors (RLIMIT_NOFILE) to run an accept out of them";
+}
+#else
 // Descriptors short, and the pause's timer cannot start either: an accept
 // again at once would fail the same way, since the connection that failed
 // it is still in the backlog, and spin. The listener fails instead, and

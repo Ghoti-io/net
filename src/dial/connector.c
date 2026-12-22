@@ -87,7 +87,7 @@ static void connected(GCU_Loop_Op * op, void * ud) {
 }
 
 // TODO(windows): attempts are cutil's ConnectEx on a completion port there;
-// none of this has run on Windows.
+// run under Wine, never on a Windows machine.
 static void start(void * ctx, GNIO_Attempt * attempt, GCU_Loop * loop,
     const GCU_Socket_Address * address) {
   GNIO_SystemConnector * s = ctx;
