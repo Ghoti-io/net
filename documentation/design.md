@@ -2578,11 +2578,11 @@ it was written from:
   3.1, scopes; section 6, the order destinations are tried in (see *Dialing*).
 - RFC 5890, IDNA definitions: section 2.3.2.1, A-labels.
 - POSIX `accept` (XSH, Issue 8, `posix-accept.html`) and the Linux accept(2)
-  page (`linux-accept.2.html`): the accept errors, and Linux passing on a new
+  page (`linux-accept.2`): the accept errors, and Linux passing on a new
   connection's pending network error (see *Listening*).
-- Winsock's `AcceptEx` page (`winsock-acceptex.html`) and its error codes
-  (`winsock-error-codes.html`): the same on Windows.
-- sd_listen_fds(3) (`sd_listen_fds.html`): the variables a service manager
+- Winsock's `AcceptEx` page (`winsock-acceptex.md`) and its error codes
+  (`winsock-error-codes.md`): the same on Windows.
+- sd_listen_fds(3) (`sd_listen_fds.xml`): the variables a service manager
   passes listening sockets in (see *Listening*).
 - RFC 8446, TLS 1.3, again: section 6.1, an end of data indicated only by
   `close_notify` (see *TLS*).
@@ -2594,9 +2594,9 @@ it was written from:
   `no_application_protocol`.
 - NIST SP 800-52 Rev. 2 (`sp800-52r2.pdf`): sections 3.3.1.1 and 3.3.1.2, the
   suites, and 3.4.2.2, the groups, of the NIST preset.
-
-RFC 8470, RFC 9846 and RFC 4213 are cited above and are not among the pinned
-texts.
+- RFC 4213, IPv6 transition: configured tunnels.
+- RFC 8470, early data in HTTP: section 3, a server's answers to it.
+- RFC 9846, TLS 1.3: section 2.3, early data.
 
 ## Conventions
 
