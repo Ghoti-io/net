@@ -720,6 +720,11 @@ TEST(Fiber, EveryAllocationMayFail) {
 TEST(Fiber, AParkResumedOnAnotherThreadIsRefused) {
   GTEST_SKIP() << "no ucontext to resume a park with on another thread";
 }
+#elif defined(__SANITIZE_THREAD__)
+TEST(Fiber, AParkResumedOnAnotherThreadIsRefused) {
+  GTEST_SKIP() << "ThreadSanitizer keeps a stack for each thread and cannot "
+                  "follow one that ucontext moves to another";
+}
 #else
 TEST(Fiber, AParkResumedOnAnotherThreadIsRefused) {
   NEEDS_FIBERS();

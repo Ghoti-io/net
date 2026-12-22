@@ -276,15 +276,15 @@ static SocketsAt sockets_at(uint16_t port, bool peer) {
 #endif
   for (int i = 0; i < 8192; i += step) {
     const Handle s = static_cast<Handle>(i);
-    sockaddr_in far{};
+    sockaddr_in far_end{};
     sockaddr_in near_end{};
-    Length far_len = sizeof far;
+    Length far_len = sizeof far_end;
     Length near_len = sizeof near_end;
-    if (getpeername(s, reinterpret_cast<sockaddr *>(&far), &far_len) != 0
+    if (getpeername(s, reinterpret_cast<sockaddr *>(&far_end), &far_len) != 0
         || getsockname(s, reinterpret_cast<sockaddr *>(&near_end), &near_len)
             != 0
-        || far.sin_family != AF_INET
-        || ntohs(peer ? far.sin_port : near_end.sin_port) != port) {
+        || far_end.sin_family != AF_INET
+        || ntohs(peer ? far_end.sin_port : near_end.sin_port) != port) {
       continue;
     }
     n.found++;

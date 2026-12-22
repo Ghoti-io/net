@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -338,9 +339,19 @@ TEST(Inherited, AMalformedPidOrPidfdIdIsRefused) {
   }), 0);
 }
 
+// Valgrind keeps the limit on descriptors itself and refuses to have it
+// changed, so a test that lowers it cannot run there.
+bool under_valgrind() {
+  const char * preload = std::getenv("LD_PRELOAD");
+  return preload != nullptr && std::strstr(preload, "vgpreload") != nullptr;
+}
+
 // A count running past the largest descriptor the process may hold
 // (RLIMIT_NOFILE's hard limit) is refused before anything is allocated.
 TEST(Inherited, ACountPastTheDescriptorLimitIsRefused) {
+  if (under_valgrind()) {
+    GTEST_SKIP() << "Valgrind does not let the descriptor limit be lowered";
+  }
   EXPECT_EQ(in_child([]() -> int {
     if (!place_descriptors()) {
       return 1;
@@ -391,6 +402,9 @@ TEST(Inherited, ADescriptorNotOpenChangesNone) {
 // left for it) is an error, not a match: only a system without pidfds falls
 // back on the process ID.
 TEST(Inherited, APidfdThatCannotBeMadeIsAnError) {
+  if (under_valgrind()) {
+    GTEST_SKIP() << "Valgrind does not let the descriptor limit be lowered";
+  }
   uint64_t inode = 0;
   if (!have_pidfd(&inode)) {
     GTEST_SKIP() << "no pidfd here: the process ID is the whole check";

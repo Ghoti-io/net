@@ -68,7 +68,7 @@ TEST(TlsEndpoint, TlsStateIsChargedToTheEndpointsAllocator) {
   GNIO_Budget * b = nullptr;
   ASSERT_EQ(gnio_budget_create(nullptr, 1 << 24, &b), GNIO_OK);
   {
-    Endpoint e;
+    Endpoint e(true, 0, false);
     ASSERT_EQ(e.make(gnio_budget_allocator(b)), GNIO_OK);
     size_t base = gnio_budget_in_use(b);
     EXPECT_GT(base, 0u) << "the context is not charged";
