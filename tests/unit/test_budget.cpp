@@ -275,8 +275,8 @@ TEST(Budget, NullBudgetQueriesGiveZero) {
 // Many threads allocating at once against a limit they press on: the peak
 // never passes the limit, and every byte comes back. A reservation split into
 // a check and a separate add would let two threads both pass a check only one
-// fits under; this test can see that only when the threads happen to
-// interleave there, so it is a stress test, not a gate for that defect.
+// fits under; this test sees that only when threads meet in the gap, which the
+// plant for it (budget-reservation-split) makes sure of.
 TEST(Budget, ConcurrentAllocationsNeverPassTheLimit) {
   const size_t block = 1000;
   const size_t limit = 20 * (block + H);

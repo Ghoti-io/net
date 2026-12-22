@@ -696,6 +696,7 @@ TEST(DialEngine, AnAnswerAfterACancelIsIgnored) {
   w.run(10);
   ASSERT_EQ(w.attempts(), AT6 "0");
   ASSERT_EQ(gnio_dial_cancel(out->dial), GNIO_OK);
+  out->dial = nullptr;
   EXPECT_EQ(w.stats().lookups_in_flight, 0u);
   a.family = GCU_SOCKET_IPV4;
   a.addresses = &four;

@@ -511,6 +511,21 @@ plant free-not-counted src/memory/budget.c testBudget \
   '  size_t old = size_of(ptr);
   (void)old;'
 
+# The reservation is a check and a separate add. Two threads meet in the gap too
+# seldom for a gate, so the plant holds the gap open; the split itself changes
+# nothing that one thread can see.
+plant budget-reservation-split src/memory/budget.c testBudget \
+  'Budget.ConcurrentAllocationsNeverPassTheLimit' \
+  'assert: tests/unit/test_budget.cpp: Expected: (ghotiio_net_0_gnio_budget_peak(b.b)) <= (limit)' \
+  '    if (gcu_atomic_size_compare_exchange(&budget->reserved, &current,
+            current + n)) {
+      return true;
+    }' \
+  '    extern int sched_yield(void);
+    sched_yield();
+    gcu_atomic_size_fetch_add(&budget->reserved, n);
+    return true;'
+
 # The output bound checks each write alone, not what is already held, so a
 # peer that does not read can make the connection hold without limit.
 plant write-past-output-bound src/conn/conn.c testConn \

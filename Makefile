@@ -241,7 +241,9 @@ TEST_GATES ?= check-symbols check-aliasing check-stamps check-counters check-edg
 # Gates of that list to leave out of one run (SKIP_GATES=check-defects).
 SKIP_GATES ?=
 
-VALGRIND_FLAGS := --leak-check=full --show-leak-kinds=definite,indirect,possible --track-origins=yes --error-exitcode=1
+# Valgrind runs one thread at a time. --fair-sched gives each its turn; without
+# it a thread that takes a lock again and again can keep the others from it.
+VALGRIND_FLAGS := --leak-check=full --show-leak-kinds=definite,indirect,possible --track-origins=yes --error-exitcode=1 --fair-sched=yes
 
 TEST_HELPER_SRC := $(wildcard tests/test_helpers.cpp)
 TEST_HELPER_OBJ := $(patsubst tests/%.cpp,$(OBJ_DIR)/tests/%.o,$(TEST_HELPER_SRC))

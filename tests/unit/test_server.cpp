@@ -1014,6 +1014,11 @@ TEST(ServerBackoff, AnAcceptOutOfDescriptorsPausesDoublesToASecondAndResets) {
 #ifdef _WIN32
   GTEST_SKIP() << "TODO(windows): no way here to run Winsock out of sockets";
 #else
+  // Valgrind keeps the limit on descriptors itself, so the kernel accepts.
+  const char * preload = std::getenv("LD_PRELOAD");
+  if (preload != nullptr && std::strstr(preload, "vgpreload") != nullptr) {
+    GTEST_SKIP() << "Valgrind does not run the kernel out of descriptors";
+  }
   Fixture f;
   f.make();
   f.add_loop();
