@@ -2276,6 +2276,19 @@ plant loop-read-after-on-stopped src/server/server.c testServer \
   }
 }'
 
+# The count that holds the server is given back before the loop's memory.
+plant loop-freed-uncounted src/server/server.c testServer \
+  'ServerLoops.ADetachedLoopIsCountedUntilItIsFreed' \
+  'assert: tests/unit/test_server.cpp: w.releasing == while_counted' \
+  '  s_free(s, loop);
+  lock(s);
+  s->loops_releasing--;
+  unlock(s);' \
+  '  lock(s);
+  s->loops_releasing--;
+  unlock(s);
+  s_free(s, loop);'
+
 # ---- The fiber layer ------------------------------------------------------
 
 # A park or a read is taken on another thread.

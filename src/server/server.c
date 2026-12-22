@@ -664,6 +664,16 @@ static bool loop_has_open_listener(const GNIO_Server * s, const GNIO_Loop * loop
   return false;
 }
 
+/* Free a loop no longer in the server's list. The count is given back last:
+ * from then on another thread may destroy the server. */
+static void loop_release(GNIO_Loop * loop) {
+  GNIO_Server * s = loop->server;
+  s_free(s, loop);
+  lock(s);
+  s->loops_releasing--;
+  unlock(s);
+}
+
 GNIO_Result gnio_server_detach_loop(GNIO_Loop * loop) {
   if (!loop) {
     return GNIO_OK;
@@ -700,18 +710,18 @@ GNIO_Result gnio_server_detach_loop(GNIO_Loop * loop) {
   // loop's thread; from another, refused and harmless) and let its
   // completion free the loop.
   bool free_now = loop->gone;
-  if (!free_now) {
-    loop->detached = true;
-    s->loops_releasing++;
-  }
+  loop->detached = !free_now;
+  // Counted until the loop is freed: a destroy on another thread waits for it.
+  s->loops_releasing++;
   unlock(s);
-  if (free_now) {
-    s_free(s, loop);
-  } else {
+  if (!free_now) {
     (void)gcu_loop_timer_cancel(loop->gcu, &loop->watch_op);
   }
   if (report && s->config.on_stopped) {
     s->config.on_stopped(s->config.ctx);
+  }
+  if (free_now) {
+    loop_release(loop);
   }
   return GNIO_OK;
 }
@@ -727,9 +737,8 @@ static void watch_done(GCU_Loop_Op * op, void * ud) {
   GNIO_Server * s = loop->server;
   lock(s);
   if (loop->detached) {
-    s->loops_releasing--;
     unlock(s);
-    s_free(s, loop);
+    loop_release(loop);
     return;
   }
   unlock(s);
@@ -1650,9 +1659,13 @@ GNIO_Result gnio_server_stop(GNIO_Server * s, uint64_t drain_ms) {
   if (report) {
     s->stopped_reported = true;
   }
+  // The server is not touched once the lock is let go: with its loops
+  // draining, or with none, another thread may destroy it from then on.
+  void (*on_stopped)(void * ctx) = report ? s->config.on_stopped : NULL;
+  void * ctx = s->config.ctx;
   unlock(s);
-  if (report && s->config.on_stopped) {
-    s->config.on_stopped(s->config.ctx);
+  if (on_stopped) {
+    on_stopped(ctx);
   }
   return GNIO_OK;
 }

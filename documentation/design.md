@@ -749,6 +749,13 @@ connection's loop (`GNIO_ConnInfo.loop`) gives its cutil loop through
 thread, which is the only way to reach the loops `gnio_server_run_threads`
 made.
 
+**The last use.** Whatever holds the server (a count its destroy refuses on)
+is given back after the last use of what it holds, since another thread may
+destroy the server the moment nothing is counted: a detached loop is freed
+and then uncounted, a listener's count goes after its `on_closed` has
+returned, and a stop that finds no loop to wait for reads what it reports
+with before it lets go of the lock.
+
 **Ownership of a hand-off.** From the accept to the posted record's callback
 the socket belongs to that record, and every path out of it closes the socket
 and returns what it was counted against: the record runs and the loop takes
@@ -2210,6 +2217,7 @@ rules out:
 | `loop-detached-from-on-closed` | a loop is detached, and freed, from inside `on_closed` in the middle of its destroy | `ListenerClosed.ALoopIsNotDetachedFromInsideIt` |
 | `on-closed-not-marked` | the same, for a listener told as closed by its last connection | `ListenerClosed.ALoopIsNotDetachedFromInsideItAfterAConnection` |
 | `loop-read-after-on-stopped` | a drained loop is read after `on_stopped`, which may have detached it | `ListenerClosed.ALoopDetachedFromOnStoppedIsNotUsedAfter` |
+| `loop-freed-uncounted` | a detached loop is no longer counted before its memory is given back, so a destroy may run in between | `ServerLoops.ADetachedLoopIsCountedUntilItIsFreed` |
 | `stop-waits-on-connection` | the drain time passes and no connection is ended | `ServerStop.TheDrainTimeEndsEveryConnection` |
 | `drain-time-ignored` | the drain timer is started at 0 ms, so a stop ends every connection at once | `ServerStop.ADrainStillServesAndEndsAtItsTime` |
 | `handoff-after-stop-taken` | a hand-off reaching its loop after the stop is taken and served | `ServerHandOff.AHandOffArrivingAfterTheStopIsRefused` |

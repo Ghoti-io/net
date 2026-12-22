@@ -2181,6 +2181,65 @@ TEST(ServerLoops, ADetachedLoopIsHeldUntilItsLoopLetsGo) {
   EXPECT_EQ(gnio_server_destroy(s, &outstanding), GNIO_OK);
 }
 
+// The count that holds the server while a loop is detached is given back once
+// the loop's memory has been: another thread may destroy the server as soon as
+// nothing is counted. Seen from the free itself, both when the loop is freed at
+// once and when its watch frees it.
+TEST(ServerLoops, ADetachedLoopIsCountedUntilItIsFreed) {
+  struct Watched {
+    GNIO_Allocator a;
+    GNIO_Server * s = nullptr;
+    bool watching = false;
+    std::vector<size_t> releasing; // at each free
+  } w;
+  w.a = *gnio_allocator_default();
+  w.a.ctx = &w;
+  w.a.malloc_fn = [](void *, size_t n) -> void * {
+    return gnio_allocator_default()->malloc_fn(
+        gnio_allocator_default()->ctx, n);
+  };
+  w.a.calloc_fn = [](void *, size_t n, size_t size) -> void * {
+    return gnio_allocator_default()->calloc_fn(
+        gnio_allocator_default()->ctx, n, size);
+  };
+  w.a.realloc_fn = [](void *, void * p, size_t n) -> void * {
+    return gnio_allocator_default()->realloc_fn(
+        gnio_allocator_default()->ctx, p, n);
+  };
+  w.a.free_fn = [](void * ctx, void * p) {
+    Watched * self = static_cast<Watched *>(ctx);
+    if (self->watching) {
+      self->releasing.push_back(self->s->loops_releasing);
+    }
+    gnio_allocator_default()->free_fn(gnio_allocator_default()->ctx, p);
+  };
+  GNIO_ServerConfig config;
+  gnio_server_config_default(&config);
+  config.allocator = &w.a;
+  ASSERT_EQ(gnio_server_create(&config, &w.s), GNIO_OK);
+  for (bool destroyed_first : {true, false}) {
+    SCOPED_TRACE(destroyed_first);
+    GCU_Loop * gcu = nullptr;
+    GNIO_Loop * loop = nullptr;
+    ASSERT_EQ(gcu_loop_create(&gcu, nullptr), GCU_LOOP_OK);
+    ASSERT_EQ(gnio_server_attach_loop(w.s, gcu, &loop), GNIO_OK);
+    if (destroyed_first) {
+      ASSERT_EQ(gcu_loop_destroy(gcu), GCU_LOOP_OK);
+    }
+    w.releasing.clear();
+    w.watching = true;
+    EXPECT_EQ(gnio_server_detach_loop(loop), GNIO_OK);
+    if (!destroyed_first) {
+      ASSERT_EQ(gcu_loop_destroy(gcu), GCU_LOOP_OK);
+    }
+    w.watching = false;
+    const std::vector<size_t> while_counted = {1};
+    EXPECT_EQ(w.releasing, while_counted);
+    EXPECT_EQ(gnio_server_outstanding(w.s), 0u);
+  }
+  EXPECT_EQ(gnio_server_destroy(w.s, nullptr), GNIO_OK);
+}
+
 TEST(ServerLoops, AttachingFromAnotherThreadIsRefused) {
   GNIO_Server * s = nullptr;
   ASSERT_EQ(gnio_server_create(nullptr, &s), GNIO_OK);
