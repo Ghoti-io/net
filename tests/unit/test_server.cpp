@@ -359,10 +359,9 @@ struct TestLoop {
     gcu_loop_op_init(&rec.op, [](GCU_Loop_Op *, void * ud) {
       Rec * r = static_cast<Rec *>(ud);
       r->fn();
-      {
-        std::lock_guard<std::mutex> lk(r->m);
-        r->done = true;
-      }
+      // Told under the lock: the waiter destroys both once it has it.
+      std::lock_guard<std::mutex> lk(r->m);
+      r->done = true;
       r->cv.notify_all();
     }, &rec);
     ASSERT_EQ(gcu_loop_post(gcu, &rec.op), GCU_LOOP_OK);
@@ -2363,11 +2362,10 @@ struct Posted {
 
 void posted_cb(GCU_Loop_Op *, void * ud) {
   Posted * p = static_cast<Posted *>(ud);
-  {
-    std::lock_guard<std::mutex> lk(p->m);
-    p->ran = true;
-    p->thread = std::this_thread::get_id();
-  }
+  // Told under the lock: the waiter destroys both once it has it.
+  std::lock_guard<std::mutex> lk(p->m);
+  p->ran = true;
+  p->thread = std::this_thread::get_id();
   p->cv.notify_all();
 }
 
@@ -3895,7 +3893,7 @@ TEST(ServerTls, AStopEndsASuspendedHandshakeAtOnce) {
     ASSERT_EQ(e.make(), GNIO_OK);
     Fixture f;
     f.make();
-    f.add_loop();
+    TestLoop * loop = f.add_loop();
     GNIO_ListenerConfig c = f.listener_config();
     c.tls = e.ep;
     GCU_Socket_Address a = f.listen(&c);
@@ -3909,7 +3907,12 @@ TEST(ServerTls, AStopEndsASuspendedHandshakeAtOnce) {
     }
     t.flush();
     ASSERT_TRUE(eventually([&] {
-      return gnio_script_fetcher_counts(fetcher).starts == 1;
+      // The fetcher is of the loop's thread, and is asked there.
+      size_t starts = 0;
+      loop->on_thread([&] {
+        starts = gnio_script_fetcher_counts(fetcher).starts;
+      });
+      return starts == 1;
     })) << "the handshake did not suspend";
     EXPECT_FALSE(f.peer(0)->ended);
     auto t0 = std::chrono::steady_clock::now();
