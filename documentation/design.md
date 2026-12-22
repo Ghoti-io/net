@@ -1,10 +1,10 @@
 # Net: design
 
-**Status:** in progress. Streams, memory, deadlines, the test seam, the
-server (listening, the hand-off to event loops, the caps, the PROXY protocol,
-stop and destroy), TLS in both roles and dialing by name or address are
-built, and so are fibers; *What exists* lists them. Everything else here
-(hops and pooling) is design, built in later stages.
+**Status:** in progress. Streams, memory, deadlines, the test seam, the server
+(listening, the hand-off to event loops, the caps, the PROXY protocol, stop and
+destroy), TLS in both roles, dialing by name or address, and fibers are built;
+*What exists* lists them. Dialing through a proxy and connection pooling are
+not built.
 
 ## Purpose
 
@@ -84,7 +84,7 @@ except where its design says why.
 What a protocol decides stays with the protocol: dispatch on the negotiated
 ALPN protocol, message formats and status codes, per-protocol timeout values,
 and early-data policy. SOCKS5 and HTTP CONNECT proxies, connection pooling and
-datagram endpoints are planned for when the first client library needs them.
+datagram endpoints are not built; each waits for a library that needs it.
 
 ## Dependencies
 
@@ -107,9 +107,6 @@ build.
 
 ## What exists
 
-Built so far: streams, memory, deadlines and the test seam, then the server
-on top of them. This list grows as the rest is built.
-
 - The result vocabulary, `GNIO_Result`, with `gnio_result_string`: the nine
   codes every Ghoti.io library shares, in the same order, then the optional
   pair `GNIO_ERR_REFUSED` and `GNIO_ERR_CANCELLED` (see *Results*).
@@ -131,34 +128,45 @@ on top of them. This list grows as the rest is built.
   backpressure both ways, the half-close, the holding read, the output bound,
   the staged close and the end report (see *Streams*), and the deadline and
   progress rates (see *Deadlines and progress*).
-- The scripted transport, `GNIO_Script` (see *The test seam*), and the toy
-  line protocol the tests drive through it.
+- The scripted transport, `GNIO_Script` (see *The test seam*), and the toy line
+  protocol the tests drive through it; the scripted resolver and connector a
+  dial is tested on (see *Dialing*).
 - The PROXY protocol header parser, `gnio_proxy_parse` (see *The PROXY
   protocol*).
-- The server, `GNIO_Server`: event loops attached or run on threads of its
-  own, listeners (bound here or adopted), accept with its backoff, the
-  hand-off to the least-loaded loop, the caps, PROXY listeners, the socket
-  transport, stop and destroy (see *Listening*).
+- The server, `GNIO_Server`: event loops attached or run on threads of its own,
+  listeners (bound here or adopted), accept with its backoff, the hand-off to
+  the least-loaded loop, the caps, PROXY listeners, the socket transport,
+  limits, timeouts and an application's settings changed while it runs
+  (`gnio_server_reconfigure`), work posted to one of its loops
+  (`gnio_server_post`), stop and destroy (see *Listening*).
 - Inherited listening sockets, `gnio_inherited_from_environment` (see
   *Listening*).
-- TLS in the server role (see *TLS*): from the first byte, on a connection or
-  a listener, and mid-stream; the handshake deadline and the per-loop count;
-  suspension for revocation evidence and the fetcher interface, with a
-  scripted fetcher for tests; strict server names, ALPN from the protocol and
-  the NIST preset; endpoints whose contexts are swapped and counted,
-  borrowed objects held by refs, and ticket-key rotation.
+- TLS in both roles (see *TLS*): from the first byte, on a connection, a
+  listener or a dial, and mid-stream; the handshake deadline and the per-loop
+  count; early data, post-handshake client authentication, and a peer's request
+  to renegotiate, refused and reported; suspension for revocation evidence and
+  the fetcher interface, with a scripted fetcher for tests; strict server
+  names, ALPN from the protocol and the NIST preset; endpoints whose contexts
+  are swapped and counted, borrowed objects held by refs, and ticket-key
+  rotation.
+- Dialing, `GNIO_Dialer`, by name or by address, over the resolver interface
+  `GNIO_Resolver` and a connector, with the system's resolver,
+  `gnio_resolver_system` (see *Dialing*).
+- Fibers, `GNIO_FiberConn`: a connection used from a fiber that parks (see
+  *Fibers*).
 - The server's counts and its end hook (see *Observability*).
 - `examples/toyline`, the line protocol served over TLS by a listener, and
-  the interop it is checked by (see *TLS*).
+  `examples/dial`, which sends one line to a server and prints the answer; the
+  interop both are checked by (see *TLS*).
 - Unit tests of all of the above. The connection's mechanisms are tested
-  through the scripted transport with a protocol that records each callback,
-  so that a test can assert the exact order of events; the toy line protocol
-  then runs whole sessions over the same mechanisms, the way a real protocol
-  drives them. The fuzz harnesses `fuzz_net_stream`, `fuzz_net_proxy` and
-  `fuzz_net_tls` (see *Fuzzing*); the gates
-  `make test` runs, among them `check-defects` (see *Plants*) and
-  `fuzz-replay`; and `tools/specs/fetch.sh`, which downloads the texts cited
-  here and checks them against their pins (see *Sources*).
+  through the scripted transport with a protocol that records each callback, so
+  that a test can assert the exact order of events; the toy line protocol then
+  runs whole sessions over the same mechanisms, the way a real protocol drives
+  them. The fuzz harnesses `fuzz_net_stream`, `fuzz_net_proxy` and
+  `fuzz_net_tls` (see *Fuzzing*); the gates `make test` runs, among them
+  `check-defects` (see *Plants*) and `fuzz-replay`; and `tools/specs/fetch.sh`,
+  which downloads the specification texts listed in *Sources* and checks them
+  against their pins.
 
 ## Results
 
@@ -168,39 +176,41 @@ whichever library returned it. After them come the shared vocabulary's
 optional pair, in its order and with its numbers, so that the same name means
 the same number in every Ghoti.io library that uses it:
 
-- `GNIO_ERR_REFUSED` (9): well-formed work the library declines to start, with
-  nothing attempted. An accept taken while the listener is draining, over the
-  connection caps (`max_connections`, `max_connections_per_address`,
-  `max_connections_per_proxy`), or with the memory budget nearly spent, and a
-  dial asked of a dialer that is draining or over its budget, are refused, not
-  failed: no socket was touched, the peer or the caller may try again later or
-  elsewhere, and a server's metrics count refusals apart from faults. Folding it
-  into `GNIO_ERR_LIMIT` would lose that distinction (a limit is something the
-  input passed; a refusal is the library's own state), and into `GNIO_ERR_IO`
-  would report a fault where none happened. A connection the server refuses
-  is reset and counted (see *Listening*; with the budget pressed, as
-  `refused_pressure`), since nobody called anything that
-  could return a code; the code itself is returned by
-  `gnio_server_destroy` while the server holds anything,
-  `gnio_server_detach_loop` while the loop is in use,
-  `gnio_budget_destroy` while a block is live, and `gnio_conn_write` during a
-  TLS handshake (the write is well-formed and is taken once the handshake
-  has completed; nothing is queued). The dialer, built in a later
-  stage, will return it too.
+- `GNIO_ERR_REFUSED` (9): well-formed work the library declines to do in the
+  state it is in, with nothing started. Folding it into `GNIO_ERR_LIMIT` would
+  lose that distinction (a limit is something the input passed; a refusal is
+  the library's own state), and into `GNIO_ERR_IO` would report a fault where
+  none happened. It is returned by:
+  - a destroy of what is still in use: `gnio_server_destroy` while the server
+    holds anything, `gnio_server_detach_loop` while the loop is in use,
+    `gnio_budget_destroy` while a block is live, `gnio_dialer_destroy`,
+    `gnio_tls_endpoint_destroy`, and `gnio_fiber_conn_destroy` with a fiber
+    parked;
+  - `gnio_dial_name` and `gnio_dial_address` with the memory budget nearly
+    spent, before any lookup or attempt: the caller may try again later;
+  - `gnio_server_post` when no loop took the operation;
+  - `gnio_conn_write` during a TLS handshake (the write is well-formed and is
+    taken once the handshake has completed; nothing is queued);
+  - `gnio_conn_start_tls` when plaintext past the upgrade was already read.
+
+  A connection the server turns away at accept - over a cap (`max_connections`,
+  `max_connections_per_address`, `max_connections_per_proxy`), with the budget
+  pressed, or while stopping - is refused in the same sense, but nobody called
+  anything that could return a code: it is reset and counted by reason, apart
+  from faults (see *Listening*).
 - `GNIO_ERR_CANCELLED` (10): the operation was withdrawn before it finished, by
-  its caller or because the object it was waiting on went away. A connection
-  layer has operations that end that way without anything failing: a lookup
-  the dialer no longer needs once another address family answered first (RFC
-  8305, section 3), and a socket handed to an event loop that stopped before
-  taking it. Folding that
+  its caller or because the object it was waiting on went away. Folding that
   into `GNIO_ERR_IO` would make a caller that canceled on purpose treat its own
   decision as a fault, and folding it into `GNIO_OK` would report work that
-  never happened. It is returned now by every connection function that can
-  call the protocol back, when the protocol destroyed the connection inside
-  that call (see *Streams*). A hand-off withdrawn because its loop was
-  destroyed is not reported by a code: nobody is waiting on it, and the
-  socket is reset and its cap given back (see *Listening*). Resolver lookups
-  (dialing), built in a later stage, will return it.
+  never happened. It is returned by every connection function that can call the
+  protocol back, when the protocol destroyed the connection inside that call
+  (see *Streams*), and by a fiber's park under the scheduler over a cutil loop
+  when that loop is being destroyed (see *Fibers*). What nobody waits on is not
+  reported by a code. A hand-off withdrawn because its loop was destroyed has
+  its socket reset and its cap given back (see *Listening*). A lookup or a
+  connection attempt the dialer no longer needs (RFC 8305, sections 3 and 5) is
+  withdrawn inside the dial, and a dial its caller canceled tells nothing (see
+  *Dialing*).
 
 Compare a result with its library's own constant all the same: a library
 that does not use the pair, or that adds a code of its own, numbers
@@ -219,20 +229,18 @@ structs have no padding for that comparison to read, and a test's
 its expected value.
 
 A protocol's own timeouts (a request head, an idle connection, a body's
-progress) are the protocol's settings, built on the deadline and progress
-rates of a connection (see *Deadlines and progress*). Fields read by a
-mechanism a later stage builds are settings already, so that a configuration
-does not change shape when the mechanism arrives.
+progress) are the protocol's settings, built on the deadline and progress rates
+of a connection (see *Deadlines and progress*).
 
 | Field | Default | Read by | Why this number |
 | --- | --- | --- | --- |
-| `max_connections` | 10,000 | listeners | Tight enough that a slow-client attack costs the attacker connections it has to keep open, loose enough for the population one server process sees; with every connection holding a full holding buffer and output buffer (80 KiB) it is 800 MiB of buffers, which the budget refuses before the cap is reached, so the budget and not this cap bounds memory |
+| `max_connections` | 10,000 | listeners | Tight enough that a slow-client attack costs the attacker connections it has to keep open, loose enough for the population one server process sees; with every connection holding a full holding buffer and output buffer (80 KiB) it is about 780 MiB of buffers, which the budget refuses before the cap is reached, so the budget and not this cap bounds memory |
 | `max_connections_per_address` | 256 | listeners | One client opens a few connections (a browser six per origin, an HTTP/2 client one), but many users can share one address behind a NAT gateway; 256 lets such a population through while one address can hold at most 2.56% of the total. An IPv4-mapped IPv6 address counts as its IPv4 address, and IPv6 is keyed per /64, the smallest prefix one subscriber is usually given |
 | `max_connections_per_proxy` | 10,000 | listeners | A trusted proxy whose clients are named only per request, inside the protocol, carries many clients on its own address; the per-address cap would starve them, so it is bounded by the total instead |
 | `max_handshakes_per_loop` | 256 | TLS wrapping | A handshake does public-key work on the loop's thread; 256 in progress bounds what a flood of handshakes can queue on one loop while a reconnect burst still gets through |
-| `hold_bytes` | 16 KiB | connections | The holding read (see *Streams*): 2^14 bytes is the largest TLS record's plaintext (RFC 8446, section 5.1), so a paused protocol never holds less than a whole record, and 10,000 paused connections hold 160 MiB |
+| `hold_bytes` | 16 KiB | connections | The holding read (see *Streams*): 2^14 bytes is the largest TLS record's plaintext (RFC 8446, section 5.1), so a paused protocol never holds less than a whole record, and 10,000 paused connections hold about 156 MiB |
 | `max_output_bytes` | 64 KiB | connections | The output a connection holds for a peer that has not taken it: a hard bound, since a write past it is refused whole. The protocols above write in units far smaller than a flow-control window: a TLS 1.3 record is at most 2^14 + 256 bytes after its 5-byte header (RFC 8446, section 5.2), and an HTTP/2 frame at most 16,384 bytes of payload by default (RFC 9113, section 4.2, `SETTINGS_MAX_FRAME_SIZE`) after its 9-byte header; an HTTP/2 sender writes its window as a series of frames, never at once. The bound must take one whole unit after a drain, about 16.3 KiB; 64 KiB takes three whole TLS records (3 x 16,645 bytes) with room to spare, so a protocol can queue the next record while the last is still being taken, without waiting on `on_drain` for each. Beyond that a larger buffer adds no throughput (the operating system's send buffer is behind it) and only lets a peer that does not read pin more memory. `gnio_conn_output_room` tells a protocol how much the next write may hold |
-| `budget_bytes` | 512 MiB | the budget | Bounds everything a server holds (see *Memory*): room for 10,000 connections' holding buffers (160 MiB) and their TLS state with headroom, while staying well inside a small host's memory |
+| `budget_bytes` | 512 MiB | the budget | Bounds everything a server holds (see *Memory*): room for the holding buffers of 10,000 paused connections (about 156 MiB) beside the read and write buffers their socket transports keep (`hold_bytes` each at the defaults, about 312 MiB together). Together that is past the pressed share (448 MiB), and TLS state and queued output come on top, so with every connection paused on a full buffer the budget and not `max_connections` is what stops new ones. It stays well inside a small host's memory |
 | `budget_pressure_permille` | 875 | listeners | The share of the budget at which the server is pressed and refuses new connections (see *Memory*): seven-eighths leaves 64 MiB of the default budget for the connections already admitted to finish their work, which is what frees memory. A share rather than a fixed reserve, so that it scales with any budget: a fixed 64 MiB reserve would leave a budget of 64 MiB or less pressed from the start. 1 to 1000, 0 selecting 875; 1000 is pressed only when full |
 | `max_dial_lookups` | 256 | the dialer | Lookups in flight at once on one dialer. A lookup of the system resolver is two of cutil's, so the resolver the dialer makes has its `max_queued` raised to twice this, and every one can wait; it is where a resolver that dials by name from its own completions ends (see *Dialing*) |
 | `first_address_family_count` | 1 | the dialer | RFC 8305, section 4: how many addresses of the first family are tried before the families alternate. 1 gets the other family tried as early as the recommendation allows; section 8 lets an implementation that favors one family set more |
@@ -262,11 +270,12 @@ default for either.
 A server's memory is bounded by one budget, `GNIO_Budget`: a limit, a count of
 the bytes held under it, and a counting allocator that wraps the caller's.
 Every connection allocates through it (its own state, its holding buffer, its
-output), and so, from the TLS stage on, does every TLS context and the stores
-its caller builds, through the same wrapper, so that TLS state is counted
-server-wide rather than per connection: a connection allocates through its
-context's allocator, so a context built with the counting wrapper is what makes
-its connections counted.
+output, its socket transport's buffers), and so can every TLS context and the
+stores its caller builds, when the caller gives them the same wrapper
+(`gnio_budget_allocator()`), so that TLS state is counted server-wide rather
+than per connection: a connection allocates through its context's allocator, so
+a context built with the counting wrapper is what makes its connections
+counted.
 
 - **What is counted.** Each block's requested size plus a header in front of it
   that records the size (`gnio_budget_overhead()`, a whole number of the
@@ -286,8 +295,7 @@ its connections counted.
 - **Held, and the peak.** Bytes count as held (`gnio_budget_in_use()`) and can
   raise the peak only once the underlying allocator has handed them out. A
   reservation the allocator refused was never memory the process held, and a
-  peak that counted it would overstate what the process needed: the figure the
-  load gate compares with the operating system's own account.
+  peak that counted it would overstate what the process needed.
 - **A limit that changes.** `gnio_budget_set_limit()` changes the limit from
   any thread, for the next allocation. A server shedding load lowers it below
   what is held: nothing is freed, and new allocations are refused until frees
@@ -322,12 +330,8 @@ its connections counted.
   to interleave between the check and the add, so it is not a gate for that
   defect, and no test here makes the interleaving happen on demand. A race
   detector does not see it either, since both halves would be atomic
-  operations: it is a logic race, not a data race. A deterministic check of
-  that interleaving is owed.
-- **Not trusted alone.** A counter can be wrong in a way its own tests share,
-  so the load gate compares the budget's peak with the operating system's
-  account of the server process's memory, and both must stay under the budget
-  plus a stated slack (run with the heavy gates, once the listener exists).
+  operations: it is a logic race, not a data race. That defect is therefore
+  untested.
 
 ## Clocks
 
@@ -364,12 +368,14 @@ the whole process and may be read from any thread.
 A connection (`GNIO_Conn`, `conn.h`) joins a protocol to a transport. The
 protocol is a set of callbacks; the transport (`GNIO_Transport`) is four
 non-blocking functions - read, write, close the sending side, release - over a
-socket or, in a test, a scripted peer, and an optional fifth, `unsent`: the
-bytes it has taken and not yet passed on. A driver (the event loop, or a script)
-tells the connection when the transport is readable or writable and when its
-wakeup time has come; the connection does the rest and calls the protocol back
-from inside those calls. Nothing in it reads a clock or a socket by itself,
-which is what lets every behavior below be tested byte for byte.
+socket or, in a test, a scripted peer, and two optional ones: `unsent`, the
+bytes it has taken and not yet passed on, and `unacked`, the bytes (and the
+FIN) it has passed on that the peer has not acknowledged. A driver (the event
+loop, or a script) tells the connection when the transport is readable or
+writable and when its wakeup time has come; the connection does the rest and
+calls the protocol back from inside those calls. Nothing in it reads a clock or
+a socket by itself, which is what lets every behavior below be tested byte for
+byte.
 
 - **Callbacks are never nested.** Callbacks run only from the outermost call
   into the connection; a protocol that writes, pauses, resumes or closes from
@@ -501,23 +507,27 @@ which is what lets every behavior below be tested byte for byte.
   refused: that call declared the stream complete.
 - **How it ended** is reported once, by `on_end`, with a reason
   (`GNIO_EndReason`): closed cleanly, closed locally, reset by the peer, a
-  transport failure, a buffer the budget refused, or a limit the protocol
-  enforced. A transport that reports more bytes than it was asked for is
-  treated as failed. The reason is what the connection-end hook carries; never
-  a payload byte.
+  transport failure, a buffer the budget refused, a limit (one the protocol
+  enforced, or the cap on handshakes), the deadline, a stall or a rate of the
+  read or the write rule, a staged close's time or byte bound, a server's stop,
+  or TLS: a failure, a stream cut short of its `close_notify`, plaintext past
+  an upgrade, or the handshake's deadline. A transport that reports more bytes
+  than it was asked for is treated as failed. The reason is what the
+  connection-end hook carries; never a payload byte.
 
 ## Deadlines and progress
 
 A connection has one deadline and two progress rules, all on the monotonic
 clock, and one wakeup time for its driver: `gnio_conn_next_wakeup` is the
-earliest of them, and `gnio_conn_tick` fires what is due. Timers are also
-checked at the end of every outermost call into the connection, so a driver
-that ticks late fires them late, never not at all. Each timer fires at most
-once in one call: a protocol that re-arms one from `on_timeout` for a time
-already passed is told again at the next call, never again within the same
-one, where a protocol that always re-arms would keep the call from returning.
-A connection not yet started wants no wakeup (`GNIO_NEVER`), as `tick`
-refuses it.
+earliest of them and of the bounds the connection keeps itself (the handshake's
+deadline, a staged or truncated close's time), and `gnio_conn_tick` fires what
+is due. Timers are also checked at the end of every outermost call into the
+connection, so a driver that ticks late fires them late, never not at all. Each
+timer fires at most once in one call: a protocol that re-arms one from
+`on_timeout` for a time already passed is told again at the next call, never
+again within the same one, where a protocol that always re-arms would keep the
+call from returning. A connection not yet started wants no wakeup
+(`GNIO_NEVER`), as `tick` refuses it.
 
 - **The deadline** (`gnio_conn_set_deadline`) is an absolute monotonic time.
   It is never compared with the wall clock: setting the system clock forward
@@ -719,38 +729,37 @@ the lowest in order of attaching on a tie, by posting a record to that loop
 uses the socket: a cutil socket is bound to the first loop that starts an
 operation on it, so the loop it is handed to must be the first.
 
-**A loop's life.** A loop is attached on its own thread, and the server
-starts one timer of its own there that never fires in practice (its delay is
-past what cutil keeps, about 73 years). cutil gives no notice that a loop is
-being destroyed, and a post to a loop already freed is a use after free; but
-a destroy cancels every operation and delivers each completion before it
-frees the loop, and it refuses posts from the moment it starts. So the
-timer's cancellation is the notice: its completion marks the loop gone under
-the server's lock, and every post to a loop (a hand-off, a listener's start,
-a stop) is made under that lock and skips a loop that is gone. A loop
-destroyed while attached is therefore never chosen again, what was queued to
-it is cancelled with it, and the other loops go on; the gone loop counts as
-drained once its destroy has delivered everything. A loop's
-destroy ends every connection on it, with `GNIO_END_IO` unless what was
-cancelled first says more (see *Listening*, the socket transport). A loop is detached on its
-thread or after its destroy: after, it is freed at once; before, the timer is
-cancelled and the loop freed when that completion arrives (its next
-iteration, or its destroy), and until then `gnio_server_destroy` counts it.
-A detach from inside `on_closed` is refused, on whatever thread and for
-whatever loop: the call can come from the middle of the server's work on a
-loop that is being destroyed, which a detach would free at once. `on_stopped`
-may detach, so the server does not look at a loop after reporting it drained.
-Attach starts the timer itself, so a loop the server could not watch (a call
-from another thread, no memory for the timer) is refused rather than
-attached unwatched. `gnio_server_run_threads` holds a lock of its own for the
-whole call, so two calls at once each start their threads in turn. A
-connection's loop (`GNIO_ConnInfo.loop`) gives its cutil loop through
-`gnio_loop_cutil`, so a protocol can post work to run on that connection's
-thread. Work that any of the loops may run is posted with
-`gnio_server_post`, from any thread: it takes the first loop that is not
-being destroyed, under the same lock as the server's own posts, which is what
-makes it safe where naming a loop would not be. It does not look for an idle
-one: what is posted stays in order, and waits while that loop is held up.
+**A loop's life.** A loop is attached on its own thread, and the server starts
+one timer of its own there that never fires in practice (its delay is past what
+cutil keeps, about 73 years). cutil gives no notice that a loop is being
+destroyed, and a post to a loop already freed is a use after free; but a
+destroy cancels every operation and delivers each completion before it frees
+the loop, and it refuses posts from the moment it starts. So the timer's
+cancellation is the notice: its completion marks the loop gone under the
+server's lock, and every post to a loop (a hand-off, a listener's start, a
+stop) is made under that lock and skips a loop that is gone. A loop destroyed
+while attached is therefore never chosen again, what was queued to it is
+cancelled with it, and the other loops go on; the gone loop counts as drained
+once its destroy has delivered everything. A loop's destroy ends every
+connection on it, with `GNIO_END_IO` unless what was cancelled first says more
+(see *The connection*, below). A loop is detached on its thread or after its
+destroy: after, it is freed at once; before, the timer is cancelled and the
+loop freed when that completion arrives (its next iteration, or its destroy),
+and until then `gnio_server_destroy` counts it. A detach from inside
+`on_closed` is refused, on whatever thread and for whatever loop: the call can
+come from the middle of the server's work on a loop that is being destroyed,
+which a detach would free at once. `on_stopped` may detach, so the server does
+not look at a loop after reporting it drained. Attach starts the timer itself,
+so a loop the server could not watch (a call from another thread, no memory for
+the timer) is refused rather than attached unwatched. `gnio_server_run_threads`
+holds a lock of its own for the whole call, so two calls at once each start
+their threads in turn. A connection's loop (`GNIO_ConnInfo.loop`) gives its
+cutil loop through `gnio_loop_cutil`, so a protocol can post work to run on
+that connection's thread. Work that any of the loops may run is posted with
+`gnio_server_post`, from any thread: it takes the first loop that is not being
+destroyed, under the same lock as the server's own posts, which is what makes
+it safe where naming a loop would not be. It does not look for an idle one:
+what is posted stays in order, and waits while that loop is held up.
 
 **The last use.** Whatever holds the server (a count its destroy refuses on)
 is given back after the last use of what it holds, since another thread may
@@ -793,15 +802,17 @@ listener has been told. A listen that returned an error made no listener, and
 nothing is told.
 
 **Caps at accept.** Under the server's lock, in order: a server that is
-stopping refuses; a PROXY listener refuses a source not on its list; the total
-cap; then the per-client cap (`max_connections_per_address`, or
-`max_connections_per_proxy` for a source on the listener's list of forwarding
-proxies), keyed as *Caps on connections* says. A refused connection is closed
-at once with a reset (`SO_LINGER` 0), so the client is told nothing will be
-served and no `TIME_WAIT` is left here, and it is counted by reason in
-`GNIO_ServerStats`. The listener accepts again whatever happened: a cap never
-stops a listener. `gnio_server_set_limits` changes the caps for connections
-accepted from then on; open ones are not closed.
+stopping, or that has no loop to take the connection, refuses; a PROXY listener
+refuses a source not on its list; a pressed budget refuses
+(`refused_pressure`); the total cap; then the per-client cap
+(`max_connections_per_address`, or `max_connections_per_proxy` for a source on
+the listener's list of forwarding proxies), keyed as *Caps on connections*
+says. A refused connection is closed at once with a reset (`SO_LINGER` 0), so
+the client is told nothing will be served and no `TIME_WAIT` is left here, and
+it is counted by reason in `GNIO_ServerStats`. The listener accepts again
+whatever happened: a cap never stops a listener. `gnio_server_set_limits`
+changes the caps for connections accepted from then on; open ones are not
+closed.
 
 **Changing a running server.** `gnio_server_reconfigure` takes new limits, new
 timeouts, an application's own settings, or any of the three (NULL leaves one
@@ -991,21 +1002,22 @@ service is not passed sockets this way, and the call is
 `GNIO_ERR_UNSUPPORTED`; a parent there passes a socket with cutil's
 `gcu_socket_share`.
 
-**PROXY listeners.** A listener with `proxy_protocol` takes a connection
-only from a source on its list (prefixes; an IPv4 prefix also matches the
+**PROXY listeners.** A listener with `proxy_protocol` takes a connection only
+from a source on its list (prefixes; an IPv4 prefix also matches the
 IPv4-mapped form). The rule is public as `gnio_prefix_match`, so that a
-protocol which decides for itself whether a peer is a trusted proxy applies
-the one the caps and the PROXY sources do. The header is required: the first bytes are read, under
-`proxy_header_ms`, into a buffer that grows to a version 2 header's stated
-length (at most 16 + 65,535 bytes), and bytes that are not a valid header
-close the connection (`refused_header`). They are never taken for a client
-that sent none, which would let any client on a listed source's path name
-itself. The addresses a header carries become the connection's peer and local
-addresses (`GNIO_ConnInfo.peer`, `.local`, with the socket's own kept as
+protocol which decides for itself whether a peer is a trusted proxy applies the
+one the caps and the PROXY sources do. The header is required: the first bytes
+are read, under `proxy_header_ms`, into a buffer that grows to a version 2
+header's stated length (at most 16 + 65,535 bytes), and bytes that are not a
+valid header close the connection (`refused_header`). They are never taken for
+a client that sent none, which would let any client on a listed source's path
+name itself. The addresses a header carries become the connection's peer and
+local addresses (`GNIO_ConnInfo.peer`, `.local`, with the socket's own kept as
 `socket_peer` and `socket_local`); a `LOCAL` or `UNKNOWN` header keeps the
 socket's. The per-address cap is taken once the header has named the client,
-keyed by it; until then the connection counts only against the total. The
-bytes after the header are the protocol's first bytes.
+keyed by it, or, for a header that names none, `max_connections_per_proxy`
+keyed by the proxy's address; until then the connection counts only against the
+total. The bytes after the header are the protocol's first bytes.
 
 **The connection.** On the loop it was handed to, the listener's
 `on_accept` is asked for the protocol (`GNIO_ConnHandler`, with its
@@ -1100,13 +1112,12 @@ accessors).
 **The client role.** `gnio_conn_start_tls` with a client's endpoint takes the
 server's name in `GNIO_TlsStart.host`, which `tls` verifies against the
 certificate; a server's endpoint takes none. An upgrade mid-stream is refused
-when the server's bytes run past its go-ahead, as a server refuses a
-client's (RFC 3207, section 4.2), and nothing of them reaches `tls`. A client
-handshake is not counted against a loop's handshake cap, which bounds what
-peers can make this process do. A client's settings name no ticket keys and
-leave `strict_server_name` AUTO, and it takes no `status_store`. A client does
-not resume sessions yet: resumption is planned with connection pooling, which
-will hold them.
+when the server's bytes run past its go-ahead, as a server refuses a client's
+(RFC 3207, section 4.2), and nothing of them reaches `tls`. A client handshake
+is not counted against a loop's handshake cap, which bounds what peers can make
+this process do. A client's settings name no ticket keys and leave
+`strict_server_name` AUTO, and it takes no `status_store`. A client does not
+resume sessions: there is no store here to hold them.
 
 **Starting it.** `gnio_conn_start_tls(conn, endpoint, start)` takes a
 reference to the endpoint's current context and starts a `tls` connection
@@ -1152,6 +1163,14 @@ post-handshake authentication) is not the handshake's: the connection is
 connected, its peer's end of stream is the ordinary one, and the connection
 ends in the ordinary way, with the `close_notify` it owes; what the peer sent
 before its FIN waits in `tls` for the verdict, as it does for any suspension.
+
+The transport is read and fed to
+`tls` whatever the protocol's pause, so that a protocol paused before its
+greeting cannot stall its own handshake; when `tls` takes fewer bytes than
+offered, the rest is kept and the transport is not read again until `tls`
+takes more. After the handshake the protocol's pause applies again: nothing
+more is read out of `tls`, and feeding stops once `tls` holds its own
+application-data bound.
 
 **Early data.** A TLS 1.3 server whose configuration accepts early data
 (0-RTT, RFC 9846 section 2.3) receives application bytes with the client's
@@ -1205,13 +1224,6 @@ sent it first: a request pipelined behind the one that asked takes the
 identity of the answer, which is the same peer's. A gateway that carries
 several users' requests on one connection must not use post-handshake
 authentication, because the identity it establishes is the connection's.
-The transport is read and fed to
-`tls` whatever the protocol's pause, so that a protocol paused before its
-greeting cannot stall its own handshake; when `tls` takes fewer bytes than
-offered, the rest is kept and the transport is not read again until `tls`
-takes more. After the handshake the protocol's pause applies again: nothing
-more is read out of `tls`, and feeding stops once `tls` holds its own
-application-data bound.
 
 **The output bound under TLS.** A write is admitted when what is buffered -
 plaintext not yet sealed and ciphertext `tls` holds, together - plus the
@@ -1313,16 +1325,15 @@ two checks are layered (a failure met while flushing satisfies both), and
 are planted together; no input was found that fails `tls` in the length
 read alone, since by then its output buffer has the room.
 
-**The accessors** - `gnio_conn_is_tls`, `gnio_conn_tls_alpn`,
-`_server_name`, `_version`, `_suite`, `_identity`, `_local_certificate`,
-`_client_auth`, `_peer_chain`,
-`_revocation`, `_failure` and `_alert` - pass through to `tls`'s own. A
-plaintext connection answers `GNIO_ERR_INVALID` (or 0); what they return is
-valid until `on_end` returns.
+**The accessors** - `gnio_conn_is_tls`, `gnio_conn_tls_alpn`, `_server_name`,
+`_version`, `_suite`, `_identity`, `_local_certificate`, `_client_auth`,
+`_peer_chain`, `_revocation`, `_early_status`, `_failure` and `_alert` - pass
+through to `tls`'s own. A plaintext connection answers `GTLS_ERR_INVALID` (or
+0); what they return is valid until `on_end` returns.
 
-**A suspended handshake.** `tls` can pause a handshake to wait for
-revocation evidence (a server checking a client certificate with
-`revocation_fetch` on). While it waits:
+**A suspended handshake.** `tls` can pause a handshake to wait for revocation
+evidence (when it checks the peer's certificate with `revocation_fetch` on).
+While it waits:
 
 - received bytes are still fed; `tls` holds them, bounded by its limits;
 - nothing `tls` forbids while suspended is called: neither its end of
@@ -1450,16 +1461,17 @@ the thread the last connection holding the context ended on, which can be a
 loop thread; it must not call into the endpoint. Releasing the owner's
 reference twice is `GNIO_ERR_INVALID` and changes nothing.
 
-**The server's stores** are given to the endpoint once, as refs, and passed
-into every context it builds, so that no swap can lose or replace one. The
-status store goes into every context. The revocation store goes into those
-that check a client's certificate (`client_auth` or `post_handshake_auth`
-set): it is evidence only for that check, and `tls` refuses revocation
-settings on a server that checks no client. Settings for a swap that name a
-store of their own are refused. The trust store and the responders belong to
-the settings, and may change at a swap. A configuration that sets a trust
-store, responders or a store itself, rather than through a ref, is refused,
-since the endpoint could not then hold it.
+**The status and revocation stores** are given to the endpoint once, as refs,
+and passed into every context it builds, so that no swap can lose or replace
+one. The status store, which only a server's endpoint takes, goes into every
+context. The revocation store goes into those that check a peer's certificate -
+every client's context, and a server's with `client_auth` or
+`post_handshake_auth` set: it is evidence only for that check, and `tls`
+refuses revocation settings on a server that checks no client. Settings for a
+swap that name a store of their own are refused. The trust store and the
+responders belong to the settings, and may change at a swap. A configuration
+that sets a trust store, responders or a store itself, rather than through a
+ref, is refused, since the endpoint could not then hold it.
 
 **Ticket keys** (RFC 9325, section 3.4: ticket keys changed regularly, and
 old ones destroyed at the end of their validity).
@@ -1505,10 +1517,10 @@ caller's to make and keep.
   reason every other want of memory gives, not `GNIO_END_TLS_FAILED`.
 - The output bound admits writes against plaintext and ciphertext together,
   and the overage sealing adds is reported, not hidden (see above).
-- `on_tls_ready` returns `GNIO_ERR_CANCELLED` to its caller only when the
+- The call that ran `on_tls_ready` returns `GNIO_ERR_CANCELLED` only when the
   connection was destroyed inside it; a close inside it is an ordinary end.
-- The revocation store goes only into contexts that check a client, since
-  `tls` refuses it elsewhere.
+- In the server role the revocation store goes only into contexts that check a
+  client, since `tls` refuses it elsewhere.
 - The NIST preset sets the TLS 1.2 list only when TLS 1.2 is enabled, since
   `tls` refuses it otherwise, and the endpoint completes or drops it when it
   builds a context, so that the order of the preset and the versions does
@@ -1578,21 +1590,20 @@ nothing of the server's to be printed. A client's upgrade mid-stream has no
 case, since neither server speaks a protocol with STARTTLS as a server; it is
 tested on the scripted transport.
 
-The driver runs each client's container with `--log-driver=passthrough`, so
-the client's stdout and stderr are the driver's own pipes and podman keeps no
-copy of what it prints, and reads them itself,
-keeping at most 8 MiB of each and counting the rest behind a marker. A client
-that outlives its 40 s is killed and its container removed by name, and a
-container still there afterwards stops the run. Three checks of the driver
-itself run first, against a client that prints without end for five
-seconds: its output is capped, it reaches the driver with no log driver in
-between, and its container is
-gone after the timeout; and every container the run created must be gone at
-its end. (A client left running once filled the build host's disk through
-podman's log of its debug output. `--log-driver=none` keeps no log either,
-but relays the output and now and then loses its end as the client exits: 3
-of 940 refused gnutls-cli connections reached the driver cut short, where
-the default driver and passthrough each lost none of 900.)
+The driver runs each client's container with `--log-driver=passthrough`, so the
+client's stdout and stderr are the driver's own pipes and podman keeps no copy
+of what it prints, and reads them itself, keeping at most 8 MiB of each and
+counting the rest behind a marker. A client that outlives its 40 s is killed
+and its container removed by name, and a container still there afterwards stops
+the run. Three checks of the driver itself run first, against a client that
+prints without end for five seconds: its output is capped, it reaches the
+driver with no log driver in between, and its container is gone after the
+timeout; and every container the run created must be gone at its end. (Under
+podman's default log driver, a client left running can fill the disk with the
+log of its debug output. `--log-driver=none` keeps no log either, but relays
+the output and now and then loses its end as the client exits: 3 of 940 refused
+gnutls-cli connections reached the driver cut short, where the default driver
+and passthrough each lost none of 900.)
 
 Before each case the client's own version string is read and compared with
 the pin, and the image's local ID with the one recorded beside it: a
@@ -1617,15 +1628,14 @@ The engine is podman, or docker (`$GHOTI_CONTAINER_ENGINE`). Docker has no
 keeps no log and loses no output; `interop-client-output-dropped` is a defect
 only podman can have, and its run says it was not run under docker.
 
-The interop gates run on the host, outside the build image: the peers
-run in containers, which the build image cannot start. `make test` does not
-run them; a result from them is the host compiler's, not a result of the
-image's compiler, and is recorded with the commit it ran on.
+The interop gates start containers, so they run where a container engine does;
+`make test` does not run them, and a result from them is that of the compiler
+that built the two programs.
 
 | Plant | The defect | Caught by |
 | --- | --- | --- |
 | `interop-starttls-plaintext` | the 220 reply to STARTTLS is sent after the switch, under TLS | every check of each client's STARTTLS case |
-| `interop-no-alpn` | the listener's protocols never reach the context | the ALPN and ALPN-mismatch checks, every case |
+| `interop-no-alpn` | the endpoint's protocols never reach the context | the ALPN and ALPN-mismatch checks, every case, and every dialing check that is served |
 | `interop-sni-not-strict` | strict SNI resolves to off | the unknown-name check, every case |
 | `interop-nist-chacha` | the preset lists ChaCha20-Poly1305 | the NIST check, every case |
 | `interop-no-close-notify` | a shutdown sends its FIN without the close_notify | every served check, every case |
@@ -1781,10 +1791,10 @@ A dialed connection reports its end to the dialer's `end_hook` and counts, as
 an accepted one does to a server's, with no listener name, and it may outlive
 the dialer.
 
-**Not here.** Proxies are planned (`GNIO_DialOptions.hops` is refused), as is
-connection pooling, for which `GNIO_PoolKey` names what two dials must share.
-NAT64 prefix discovery (RFC 8305, section 7) needs a resolver that can ask for
-it.
+**Not here.** Dialing through a proxy is not built (`GNIO_DialOptions.hops` is
+refused), nor is connection pooling, for which `GNIO_PoolKey` names what two
+dials must share. NAT64 prefix discovery (RFC 8305, section 7) needs a resolver
+that can ask for it.
 
 **TLS.** `GNIO_DialOptions.tls` is a client-role endpoint, held until the
 dial's outcome. The outcome is the TCP connect; the handshake follows on the
@@ -1888,21 +1898,22 @@ lock, so that a cap is decided and counted as one step; `gnio_server_stats`
 reads under the same lock. Counts that only grow are read without any claim
 that two of them were true at the same instant.
 
-**The end hook.** `GNIO_ServerConfig.end_hook` is called once for each
-connection that was started, on its loop's thread, after its `on_end` has
-returned. The `GNIO_EndReport` is taken before `on_end` runs, so that nothing
-the protocol does there changes it. It holds the reason; whether a timer ended
-the connection and which (one of the connection's own, including a close made
+**The end hook.** `GNIO_ServerConfig.end_hook`, and for dialed connections
+`GNIO_DialerConfig.end_hook`, is called once for each connection that was
+started, on its loop's thread, after its `on_end` has returned. The
+`GNIO_EndReport` is taken before `on_end` runs, so that nothing the protocol
+does there changes it. It holds the reason; whether a timer ended the
+connection and which (one of the connection's own, including a close made
 inside `on_timeout`; the handshake deadline and the staged close's bounds are
 named by their reasons); the TLS failure and the alert sent; bytes in and out;
 the time since the accept; the two addresses, the client's behind a PROXY
-listener; and the listener's configured name. A connection refused at accept
-or by `on_accept` was never a connection to the protocol: it is counted and
-not reported. The same figures can be read while the connection lives:
+listener; and the listener's configured name. A connection refused at accept or
+by `on_accept` was never a connection to the protocol: it is counted and not
+reported. The same figures can be read while the connection lives:
 `gnio_conn_bytes_in()`, `gnio_conn_bytes_out()` and `gnio_conn_age_ms()` are
-what the report will say, and from inside `on_end` on they are what it says,
-so that a protocol can account for its connection without the hook, which
-carries no pointer to it. A test sends a marked payload and a server name through a TLS
+what the report will say, and from inside `on_end` on they are what it says, so
+that a protocol can account for its connection without the hook, which carries
+no pointer to it. A test sends a marked payload and a server name through a TLS
 connection and looks for them in everything the hook and the counts hold.
 
 ## The test seam
@@ -1910,14 +1921,18 @@ connection and looks for them in everything the hook and the counts hold.
 `GNIO_Script` (`script.h`) is a transport whose far side is a script of the
 peer's actions: bytes sent, in the cuts the test chooses (a read never joins
 two cuts); time passing on the virtual clock; the peer reading part of the
-output, opening its receive window; the peer closing its sending side;
-a reset; a transport error on reading (in its place in the stream, after the
-bytes sent before it) or on writing (from then on); and a call into the test
-between actions. Running the script carries the actions out in order against
-a connection and tells it what a socket's readiness would have; the script
-records every byte the peer received, whether the connection closed its
-sending side, and whether it closed the transport, orderly or abortively. A
-reset loses the bytes not yet read, as a reset does.
+output, opening its receive window; the peer closing its sending side; a reset;
+a transport error on reading (in its place in the stream, after the bytes sent
+before it) or on writing (from then on); and a call into the test between
+actions. Running the script carries the actions out in order against a
+connection and tells it what a socket's readiness would have; the script
+records every byte the peer received, whether the connection closed its sending
+side, and whether it closed the transport, orderly or abortively. A reset loses
+the bytes not yet read, as a reset does. By default the transport cannot tell
+what the peer has acknowledged; `gnio_script_track_acks` makes it, and
+`gnio_script_ack` scripts the acknowledgment. The scripted resolver and
+connector, and `gnio_script_dial_run`, which drives a dial over them, are
+described in *Dialing*.
 
 - **A script that could not happen is refused as it is written**
   (`GNIO_ERR_INVALID`): no byte, fin or read error after the peer's fin, a
@@ -2046,8 +2061,7 @@ printed as `fuzz_net_proxy: invariant: <name>`:
 
 - **decision changed**: once a prefix gets an answer (a header or a refusal),
   every longer one gets the same;
-- **used out of range**: the header's length is within the input and its
-  version's bounds, and a version 1 header ends in CRLF;
+- **used out of range**: the header's length is within the input;
 - **not reparsed**: the header's own bytes, alone or with a byte after them,
   give the same header;
 - **guessed**: input that does not begin a signature is refused;
@@ -2265,7 +2279,6 @@ rules out:
 | `pressure-limit-unvalidated` | the server takes a share past 1000 in its limits | `ServerLimits.APressureShareOverAThousandIsRefused` |
 | `pressure-zero-not-default` | a zero share is refused instead of selecting 875 | `ServerLimits.AZeroPressureShareSelectsTheDefault` |
 | `destroy-frees-before-refusing` | destroy frees the server's own blocks, then finds the budget held elsewhere and refuses: a second destroy frees them again | `ServerTls.ADestroyRefusedForItsBudgetLeavesTheServerWhole` |
-| `pressure-not-set-at-create`, `pressure-not-changed-by-set-limits` | the configured share never reaches the budget | `ServerLimits.ThePressureShareIsTheBudgets` |
 | `loop-cutil-wrong-loop` | the cutil loop handed back is the first loop's, whichever was asked | `ServerLoops.TheCutilLoopOfARunThreadsLoopRunsWorkOnItsThread` |
 | `outstanding-counts-connections-only` | the outstanding count leaves out listeners and loops | `ServerDestroy.OutstandingIsTheCountDestroyRefusesWith` |
 | `proxy-unspec-family-discards` | an `UNSPEC` family's bytes that are not fields are discarded, so a family byte changed to `UNSPEC` hides the checksum that would refuse it | `ProxyV2.AChangedCommandFamilyOrLengthBitIsNeverTaken` |
@@ -2284,9 +2297,7 @@ rules out:
 | `rotation-keyring-unwiped` | the keyring a rotation builds is freed without being wiped | `TicketRotation.TheKeyringBuiltIsWipedBeforeItIsFreed` |
 | `stop-skips-suspended` | a handshake suspended on a fetch is not counted as handshaking, so a stop tells the protocol and waits rather than ending it | `ServerTls.AStopEndsASuspendedHandshakeAtOnce` |
 | `count-leak-io`, `count-leak-stopped` | the handshake count is not given back on an end for an I/O error, or for a stop (the other ends are the `handshake-count-leak-on-*` rows below) | `TlsHandshake.CountReturnsOnIoError`, `ServerTls.AStopEndsAHandshakeAtOnce` |
-| `accessor-peer-chain-invalid`, `accessor-revocation-empty`, `accessor-alert-zero` | an accessor answers nothing instead of `tls`'s answer | `TlsSuspension.AnAnsweredFetchCompletesTheHandshake`, `TlsSuspension.AnUnavailableFetchRefusesUnderHardMode` |
 | `nist-touches-other-field` | the NIST preset changes a field it does not own | `TlsSettings.NistPresetHasNoChaChaAndNoX25519` |
-| `rotation-keeps-key-at-not-after`, `rotation-cut-from-not-before` | a key at its `not_after` is kept; older keys are cut from a past `not_before` rather than from the rotation | `TicketRotation.TheBoundariesAreTheRotationsSecond` |
 | `staged-close-no-close-notify` | a staged close sends no close_notify before its FIN | `TlsWrap.StagedCloseOverTlsSendsCloseNotifyThenFin` |
 | `shutdown-during-suspension-not-deferred` | a shutdown during a suspension is attempted before the handshake completes | `TlsSuspension.AShutdownDuringTheSuspensionIsSentAfterTheHandshake` |
 | `seal-each-write` | each write is sealed at once, so small writes to a slow peer each cost the bound a record's framing | `TlsWrap.SmallWritesFillTheBoundWithTheirBytes` |
@@ -2299,7 +2310,7 @@ rules out:
 | `truncated-close-unbounded` | the sending has no bound of its own | `TruncatedClose.APeerThatDoesNotReadIsLetGoAtTheBound` |
 | `truncated-close-bound-after-fin` | the sending's bound goes on past the FIN | `TruncatedClose.TheSendingsBoundEndsAtTheFin` |
 | `truncated-close-after-shutdown` | a stream declared complete can still be "truncated" | `TruncatedClose.IsRefusedOnceTheStreamIsDeclaredComplete` |
-| `staged-close-handshake-abortive` | a staged close during the handshake resets rather than closing with a FIN | the same |
+| `staged-close-handshake-abortive` | a staged close during the handshake resets rather than closing with a FIN | `TlsHandshake.AStagedCloseDuringTheHandshakeEndsAtOnce` |
 | `no-close-notify` | the shutdown sends its FIN without a close_notify | `TlsWrap.ShutdownSendsCloseNotifyBeforeFin` |
 | `close-notify-before-the-data` | the close_notify is queued before every plaintext byte is sealed | `TlsWrap.CloseNotifyComesAfterAFullOutput` |
 | `eof-with-plaintext-unread` | `tls` is told of the peer's end before its plaintext is read out | `TlsWrap.PeerEofDeliversEveryPlaintextByteFirst` |
@@ -2329,7 +2340,6 @@ rules out:
 | `nist-tls12-list-kept` | the preset applied before TLS 1.2 was disabled keeps a TLS 1.2 list tls refuses | `TlsSettings.NistPresetThenTls12DisabledIsServed` |
 | `nist-excluded-suite-served` | a TLS 1.2 list naming a suite the preset excludes is served | `TlsSettings.NistPresetWithAChaChaTls12ListIsRefused` |
 | `fetch-without-fetcher` | settings that fetch with no fetcher are taken | `TlsSettings.FetchWithoutFetcherIsRefused` |
-| `trust-by-hand-accepted`, `responders-by-hand-accepted` | a trust store or responders set in the configuration, which the endpoint would not hold, are taken | `TlsSettings.BorrowedObjectsSetByHandAreRefused` |
 | `swap-replaces-store` | a store named by a swap's configuration is taken | `TlsEndpoint.SwapNamingAStoreIsRefused` |
 | `stores-lost-on-swap` | contexts after the first are built without the endpoint's stores | `TlsEndpoint.StoresAreTheSameAcrossSwaps` |
 | `revocation-store-in-every-context` | the revocation store goes into a context that checks no client | `TlsEndpoint.StoresAreTheSameAcrossSwaps` |
@@ -2359,8 +2369,6 @@ rules out:
 | `accessor-alert-zero` | the alert accessor answers nothing | `TlsSuspension.AnUnavailableFetchRefusesUnderHardMode` |
 | `rotation-keeps-key-at-not-after` | a ticket key at its `not_after` second is kept at a rotation | `TicketRotation.TheBoundariesAreTheRotationsSecond` |
 | `rotation-cut-from-not-before` | older ticket keys are cut from the new key's `not_before`, not the rotation's time | `TicketRotation.TheBoundariesAreTheRotationsSecond` |
-| `handshake-count-leak-on-completion` | a completed handshake keeps its place in the count | `TlsHandshake.CountReturnsOnCompletion` |
-| `handshake-count-leak-on-failure` | a failed handshake keeps its place in the count | `TlsHandshake.CountReturnsOnFailure` |
 | `trust-by-hand-accepted` | a trust store set by hand, which the endpoint would not hold, is taken | `TlsSettings.BorrowedObjectsSetByHandAreRefused` |
 | `responders-by-hand-accepted` | local responders set by hand are taken | `TlsSettings.BorrowedObjectsSetByHandAreRefused` |
 | `pressure-not-set-at-create` | the configured pressure share never reaches the budget | `ServerLimits.ThePressureShareIsTheBudgets` |
@@ -2526,19 +2534,29 @@ rules out:
 | `early-net-status-accepted` | a refused offer is reported as accepted | `TlsEarly.ARefusedOfferIsReportedAsRejected` |
 | `early-net-held-after-end` | an ended connection still counts its unread early bytes | `TlsEarly.AnEndedConnectionHoldsNoneOfThem` |
 | `early-net-cut-abortive` | unread early bytes make a cut handshake's close a reset | `TlsEarly.AHandshakeCutShortClosesWithAFinWithThemUnread` |
+| `net-pha-passthrough-dropped` | a post-handshake authentication request never reaches `tls` | `TlsPha.TheRequestIsTlssOwnAnswer` |
+| `net-pha-before-ready` | a request is taken before the handshake completes | `TlsPha.ARequestIsRefusedBeforeTheHandshakeHasCompleted` |
+| `net-pha-while-closing` | a request is taken on a closing connection | `TlsPha.ARequestIsRefusedOnAConnectionThatIsClosing` |
+| `net-pha-no-notify` | the protocol is never told the outcome | `TlsPha.TheOutcomeIsToldOnceAfterTheAnswer` |
+| `net-pha-outcome-after-data` | the outcome is told after the plaintext held behind the answer | `TlsPha.TheOutcomeIsToldBeforeWhatWasHeldBehindTheAnswer` |
+| `net-pha-reads-paused` | plaintext in front of the answer is not moved out of `tls` while the protocol is paused | `TlsPha.TheAnswerBehindPipelinedDataIsReachedWhilePaused` |
+| `net-pha-hold-unbounded` | what is moved out while paused may pass the holding bound | `TlsPha.WhatIsKeptWhilePausedIsBounded` |
+| `net-pha-staged-close-tells` | a staged close still reads the answer and tells the protocol | `TlsPha.AStagedCloseWithARequestPendingEndsInTheOrdinaryWayAndTellsNothing` |
+| `net-pha-deadline-applies` | the handshake deadline applies to a suspension after the handshake | `TlsPha.TheHandshakeDeadlineDoesNotApplyToASuspensionAfterIt` |
+| `net-eof-ends-connected` | the peer's end of stream during a suspension after the handshake is taken for the handshake's | `TlsPha.ASuspensionAfterTheHandshakeLeavesTheConnectionConnected` |
 
 ## Sources
 
-`tools/specs/fetch.sh` (or `make specs`) downloads the specification texts this
-document cites into `.specs/` (not tracked) and checks each against the
-SHA-256 pinned in `tools/specs/SHA256SUMS`, so that a citation is read against
-the text it was written from:
+`tools/specs/fetch.sh` (or `make specs`) downloads the specification texts
+listed below into `.specs/` (not tracked) and checks each against the SHA-256
+pinned in `tools/specs/SHA256SUMS`, so that a citation is read against the text
+it was written from:
 
 - RFC 9293, TCP: section 3.6, closing one direction at a time, and that the
   peer's close is signaled "even if no RECEIVEs are outstanding" (the holding
   read); section 3.6.1, half-closed connections.
 - RFC 3207, SMTP over TLS: section 4.2, the command-injection rule the toy line
-  protocol's reserved `STARTTLS` exists to exercise.
+  protocol's `STARTTLS` is refused under.
 - RFC 5321, SMTP: section 4.2, the reply-code shape the toy line protocol
   borrows.
 - RFC 9112, HTTP/1.1: section 9.6, the staged close, whose bounds are the
@@ -2550,7 +2568,7 @@ the text it was written from:
   other.
 - RFC 8305, Happy Eyeballs version 2: section 3, the address-family queries a
   dialer issues together and stops waiting on, and section 5, the connection
-  attempts it races and abandons; the operations `GNIO_ERR_CANCELLED` reports.
+  attempts it races and abandons.
 - The PROXY protocol, versions 1 and 2, as served with HAProxy 3.0
   (`proxy-protocol.txt`): section 2.1, version 1; 2.2, version 2; 2.2.3, the
   checksum; 2.2.5, the unique ID (see *The PROXY protocol*).
@@ -2577,7 +2595,10 @@ the text it was written from:
 - NIST SP 800-52 Rev. 2 (`sp800-52r2.pdf`): sections 3.3.1.1 and 3.3.1.2, the
   suites, and 3.4.2.2, the groups, of the NIST preset.
 
-## Conventions the code will follow
+RFC 8470, RFC 9846 and RFC 4213 are cited above and are not among the pinned
+texts.
+
+## Conventions
 
 - **Results.** A function that can fail returns `GNIO_Result`; zero is success.
   Output parameters come last and are written only on success, and on failure
