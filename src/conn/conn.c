@@ -320,8 +320,6 @@ static bool protocol_closed(const GNIO_Conn * c) {
   return c->lingering && c->write_shut;
 }
 
-/* Output not yet passed on: queued here, or taken and held by the
- * transport. */
 /* The ciphertext tls holds that the transport has not taken. */
 static size_t tls_out(const GNIO_Conn * c) {
   if (!c->tls) {
@@ -468,12 +466,6 @@ static void conn_free(GNIO_Conn * c, void * p) {
   }
 }
 
-/*
- * End the connection: no more I/O, no more callbacks except on_end. The
- * buffers are emptied now and freed (and on_end called) only when the
- * outermost call into the connection is about to return, because a callback
- * that closed the connection may still be reading the bytes it was given.
- */
 /* The handshake is over, however it ended: give its place back. */
 static void hs_release(GNIO_Conn * c) {
   c->hs_deadline = GNIO_NEVER;
@@ -732,7 +724,6 @@ static void end_for(GNIO_Conn * c, GNIO_IoStatus st) {
   end_conn(c, st == GNIO_IO_RESET ? GNIO_END_RESET : GNIO_END_IO);
 }
 
-/* Send what the transport takes. True if anything changed. */
 static int64_t unix_now(const GNIO_Conn * c) {
   return c->clock.unix_s(c->clock.ctx);
 }
@@ -1084,11 +1075,6 @@ static bool read_once(GNIO_Conn * c) {
   }
 }
 
-/*
- * Move bytes until nothing more can move: output to the transport, held
- * input and a held end of stream to the protocol, then fresh input. Runs only
- * at the outermost call into the connection, so callbacks are never nested.
- */
 /* Make room in phold for at least one more byte. */
 static bool phold_grow(GNIO_Conn * c) {
   size_t cap = c->phold_cap ? c->phold_cap : c->hold_cap;

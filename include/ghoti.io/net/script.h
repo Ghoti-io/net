@@ -73,7 +73,6 @@
 #include <ghoti.io/net/resolve.h>
 #include <ghoti.io/cutil/socket.h>
 #include <stdbool.h>
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 

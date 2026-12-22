@@ -1256,14 +1256,7 @@ static void backoff(GNIO_Listener * l, int os_error, bool shed) {
 
 static GNIO_AcceptError classify(GCU_Loop_Result status, int e);
 
-/* The accept op takes the memory for the new socket before it takes a
- * connection, so when memory is short the connection stays in the backlog:
- * its client has completed its handshake and would wait, unanswered, for as
- * long as memory stays short. Take each waiting connection here instead, by
- * the listening socket's own handle and with no allocation, and reset it at
- * once, as any refused connection is (up to SHED_MAX attempts). The listening
- * socket is non-blocking, so an empty backlog ends this. On the listener's
- * loop thread, which is the only one accepting on it. */
+/* One waiting connection is about to be reset for want of memory. */
 static void shed_one(GNIO_Server * s) {
   // Counted before the reset, so an operator sees it no later than the
   // client does.
@@ -1287,6 +1280,14 @@ void gnio_server_shed_close(GNIO_Server * s, intptr_t handle) {
 #endif
 }
 
+/* The accept op takes the memory for the new socket before it takes a
+ * connection, so when memory is short the connection stays in the backlog:
+ * its client has completed its handshake and would wait, unanswered, for as
+ * long as memory stays short. Take each waiting connection here instead, by
+ * the listening socket's own handle and with no allocation, and reset it at
+ * once, as any refused connection is (up to SHED_MAX attempts). The listening
+ * socket is non-blocking, so an empty backlog ends this. On the listener's
+ * loop thread, which is the only one accepting on it. */
 static void shed_backlog(GNIO_Listener * l) {
   GNIO_Server * s = l->server;
 #ifdef _WIN32

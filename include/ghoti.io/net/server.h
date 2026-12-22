@@ -336,8 +336,8 @@ GNIO_API void gnio_server_config_default(GNIO_ServerConfig * config);
  * @param config The configuration, copied; NULL is the default.
  * @param out_server Receives the server.
  * @return ::GNIO_OK; ::GNIO_ERR_INVALID for a NULL @p out_server, a
- *         `hold_bytes` or `max_output_bytes` of zero, or a
- *         `budget_pressure_permille` over 1000 (0 selects
+ *         `hold_bytes` or `max_output_bytes` of zero, a `proxy_header_ms` of
+ *         zero, or a `budget_pressure_permille` over 1000 (0 selects
  *         875); ::GNIO_ERR_OOM.
  */
 GNIO_API GNIO_Result gnio_server_create(const GNIO_ServerConfig * config,
@@ -345,8 +345,8 @@ GNIO_API GNIO_Result gnio_server_create(const GNIO_ServerConfig * config,
 
 /**
  * @brief Attach a loop: the server will hand it connections. The first
- *        loop attached also accepts, for every listener. On the loop's
- *        thread.
+ *        loop attached that is still running when a listener starts also
+ *        accepts, for every listener. On the loop's thread.
  *
  * The loop's thread must go on running it (gcu_loop_run()) until the
  * server has stopped. If accepted sockets reach this loop from another,

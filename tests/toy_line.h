@@ -20,9 +20,8 @@
  *   ECHO <text>     250 <text>
  *   BIG <n>         250 followed by n bytes of 'x' (n up to 1,000,000), to
  *                   push output past the output bound
- *   STARTTLS        454 TLS not available: reserved for TLS wrapping, which
- *                   will answer 220 and then refuse any plaintext the client
- *                   sent after the command (RFC 3207, section 4.2)
+ *   STARTTLS        454 TLS not available: this one is always in the clear.
+ *                   examples/toyline.c is the one that upgrades
  *   QUIT            221 bye, then a half-close: input is still read, and
  *                   ignored
  *   anything else   500 unknown command

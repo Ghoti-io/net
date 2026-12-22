@@ -209,7 +209,8 @@ typedef struct GNIO_TlsSettings {
   /** ::GNIO_SNI_STRICT_AUTO by default. */
   GNIO_SniStrict strict_server_name;
   /** A client that sends no name is served by the default identity. True by
-   *  default; false refuses it (`missing_extension`). */
+   *  default; false refuses it (`missing_extension`, or
+   *  `handshake_failure` under TLS 1.2). */
   bool serve_absent_name;
   /** The trust store (a `GCERT_TrustStore`) client certificates are checked
    *  against; NULL for none. */
@@ -294,10 +295,10 @@ typedef struct GNIO_TlsEndpointConfig {
    *  can lose or replace it. */
   GNIO_TlsRef * status_store;
   /** The revocation store (a `GCERT_RevocationStore`); NULL for none. Passed
-   *  into every context that checks a client's certificate (`client_auth`
-   *  or `post_handshake_auth` set): `tls` refuses revocation settings on a
-   *  server that checks none, and the store is evidence only for that
-   *  check. */
+   *  into every context that checks a peer's certificate (a client's, and a
+   *  server's with `client_auth` or `post_handshake_auth` set): `tls` refuses
+   *  revocation settings on a server that checks none, and the store is
+   *  evidence only for that check. */
   GNIO_TlsRef * revocation_store;
   /** What contexts and connections are allocated with: a server's budget
    *  allocator (gnio_budget_allocator() of gnio_server_budget()), so that

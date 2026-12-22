@@ -50,7 +50,7 @@
 
 #include <string.h>
 
-/** Addresses of one dial past which more are ignored: a dial's whole time
+/** Addresses of one family past which more are ignored: a dial's whole time
  *  holds fewer attempts than this at the recommended stagger. */
 #define MAX_ADDRESSES 128 // of each family
 #define MAX_ENTRIES (2 * MAX_ADDRESSES)

@@ -75,7 +75,8 @@ typedef enum {
 /**
  * @brief The far side of a connection's bytes.
  *
- * Every function must be non-NULL. None blocks: one that cannot move a byte
+ * Every function must be non-NULL, except `unsent` and `unacked`, which a
+ * transport that cannot tell leaves NULL. None blocks: one that cannot move a byte
  * now returns ::GNIO_IO_WOULD_BLOCK, and the driver later calls
  * gnio_conn_readable() or gnio_conn_writable().
  */
@@ -709,7 +710,8 @@ GNIO_API GNIO_Result gnio_conn_set_write_progress(GNIO_Conn * conn,
 
 /**
  * @brief When the connection next needs gnio_conn_tick(): the earliest of its
- *        deadline and its running progress rules, on the monotonic clock.
+ *        deadline, its running progress rules, a TLS handshake's own deadline,
+ *        and the bounds of a close in progress, on the monotonic clock.
  *
  * @param conn The connection; NULL gives ::GNIO_NEVER.
  * @return The time, or ::GNIO_NEVER when nothing is armed or the connection
@@ -803,8 +805,8 @@ GNIO_API uint64_t gnio_conn_age_ms(const GNIO_Conn * conn);
  * may still refuse the buffer (::GNIO_ERR_OOM).
  *
  * @param conn The connection; NULL gives 0.
- * @return The room; 0 for a connection not started, ended, or shut for
- *         writing.
+ * @return The room; 0 for a connection not started, ended, shut for writing,
+ *         or still in its TLS handshake.
  */
 GNIO_API size_t gnio_conn_output_room(const GNIO_Conn * conn);
 
@@ -817,7 +819,8 @@ GNIO_API size_t gnio_conn_output_room(const GNIO_Conn * conn);
  *
  * @param conn The connection; NULL gives 0.
  * @return The count: never above `hold_bytes`, plus the early data `tls`
- *         holds.
+ *         holds; and, over TLS, once the peer has ended its side, plus what
+ *         `tls` had already decrypted.
  */
 GNIO_API size_t gnio_conn_held(const GNIO_Conn * conn);
 
@@ -897,7 +900,9 @@ GNIO_API GNIO_EndReason gnio_conn_end_reason(const GNIO_Conn * conn);
  *         cap; the connection has ended); ::GNIO_ERR_OOM (the connection
  *         has ended); ::GNIO_ERR_INVALID (a NULL argument, an ended or
  *         half-closed connection, one already over TLS, or a `host` the
- *         endpoint's role does not take);
+ *         endpoint's role does not take); ::GNIO_ERR_IO (no random bytes
+ *         could be had; the connection has ended); ::GNIO_ERR_INTERNAL (`tls`
+ *         could not start the handshake; the connection has ended);
  *         ::GNIO_ERR_CANCELLED.
  */
 GNIO_API GNIO_Result gnio_conn_start_tls(GNIO_Conn * conn,

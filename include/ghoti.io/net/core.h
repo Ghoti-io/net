@@ -69,9 +69,9 @@ typedef enum {
   GNIO_ERR_INVALID,     ///< A caller-supplied argument is wrong.
   GNIO_ERR_INTERNAL,    ///< The library's own invariant failed; a bug.
   /**
-   * Well-formed work the library declines to start: an accept or a dial
-   * while draining, over a connection cap, or with the memory budget nearly
-   * spent. Nothing was attempted, and the same call may succeed later or
+   * Well-formed work the library declines to start: a dial with a dialer
+   * that is stopping or at its cap, a connection of a server that is
+   * stopping, over a cap, or with the memory budget nearly spent. Nothing was attempted, and the same call may succeed later or
    * elsewhere. `documentation/design.md`, under *Results*, says which calls
    * return it.
    */
@@ -81,8 +81,8 @@ typedef enum {
    * object it was waiting on going away: a lookup canceled, a socket handed
    * to an event loop that stopped before taking it. It is not a failure of
    * the operation itself, and a caller that canceled must not treat it as
-   * one. Nothing built so far returns it; `documentation/design.md`, under
-   * *Results*, says which calls will.
+   * one. `documentation/design.md`, under *Results*, says which calls return
+   * it.
    */
   GNIO_ERR_CANCELLED,
   GNIO_RESULT_COUNT     ///< Number of result codes; not itself one.
@@ -103,10 +103,9 @@ GNIO_API const char * gnio_result_string(GNIO_Result result);
  * Every field is a `uint64_t` (a count or a number of bytes) so that the
  * struct has no padding and one test can see that gnio_limits_default() sets
  * every field. Each default and its reason is in `documentation/design.md`,
- * under *Limits and timeouts*. A field that belongs to a mechanism built in a
- * later stage (listeners, TLS) is a setting already, so that a caller's
- * configuration does not change shape when the mechanism arrives; the
- * mechanism that reads it is named on the field.
+ * under *Limits and timeouts*. The mechanism that reads a field (a listener,
+ * TLS, a dialer) is named on it; a connection made on its own reads only its
+ * own two, the holding buffer and the output bound.
  */
 typedef struct {
   /** Connections open at once, in total (read by the listener). 10,000. */
