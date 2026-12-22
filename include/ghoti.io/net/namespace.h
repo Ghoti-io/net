@@ -154,6 +154,7 @@
 #define gnio_inherited_from_environment GHOTIIO_NET(gnio_inherited_from_environment)
 #define gnio_limits_default GHOTIIO_NET(gnio_limits_default)
 #define gnio_listener_address GHOTIIO_NET(gnio_listener_address)
+#define gnio_listener_close GHOTIIO_NET(gnio_listener_close)
 #define gnio_loop_cutil GHOTIIO_NET(gnio_loop_cutil)
 #define gnio_proxy_parse GHOTIIO_NET(gnio_proxy_parse)
 #define gnio_result_string GHOTIIO_NET(gnio_result_string)

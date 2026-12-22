@@ -146,9 +146,9 @@ typedef GNIO_Result (*GNIO_AcceptCallback)(void * ctx,
  *
  * Called once for each listener gnio_server_listen() or
  * gnio_server_adopt_listener() returned, and never for a call of theirs that
- * failed. A listener closes when the server stops, when the loop that accepts
- * for it is destroyed and when it fails
- * (::GNIO_SERVER_EVENT_LISTENER_FAILED, which is told first). The call comes
+ * failed. A listener closes when it is asked to (gnio_listener_close()), when
+ * the server stops, when the loop that accepts for it is destroyed and when it
+ * fails (::GNIO_SERVER_EVENT_LISTENER_FAILED, which is told first). The call comes
  * once it has closed and the last connection it accepted has been freed, each
  * after its `on_end` and the end hook. From then on:
  *
@@ -165,7 +165,8 @@ typedef GNIO_Result (*GNIO_AcceptCallback)(void * ctx,
  * may be listened on, stopped and read; gnio_server_detach_loop() is
  * ::GNIO_ERR_REFUSED inside it, and gnio_server_destroy() is
  * ::GNIO_ERR_REFUSED until it has returned, so every listener's call has
- * returned once a destroy succeeds. `listener` itself stays valid until then.
+ * returned once a destroy succeeds. `listener` itself stays valid until then,
+ * or, once given back with gnio_listener_close(), until this call returns.
  *
  * The call may come before the listen that made the listener has returned
  * (on another thread, or for a listener whose first accept fails), but never
@@ -224,7 +225,7 @@ typedef struct GNIO_ListenerConfig {
    * `GNIO_Timeouts.handshake_ms` of the accept, and is counted against the
    * loop's `max_handshakes_per_loop`. NULL for plaintext. The endpoint is
    * held, and refuses its own destruction, until the listener has closed
-   * (after gnio_server_stop()) and every connection it accepted has ended:
+   * (gnio_listener_close(), gnio_server_stop()) and every connection it accepted has ended:
    * so an endpoint allocated from gnio_server_budget() is destroyed after
    * stop and join and before gnio_server_destroy(). A client-role endpoint
    * is ::GNIO_ERR_INVALID.
@@ -248,6 +249,13 @@ typedef enum GNIO_ServerEventKind {
    *  connecting afterwards is refused by the system. Listening again with
    *  gnio_server_listen() is the recovery. */
   GNIO_SERVER_EVENT_LISTENER_FAILED,
+  /** A listener given back with gnio_listener_close() has closed its socket:
+   *  a client connecting afterwards is refused by the system, unless another
+   *  handle keeps the socket open, and the address can be listened on again.
+   *  Once for each such call, and before the listener's `on_closed` unless
+   *  that had already been told. A listener closed by other means and not
+   *  given back is not reported here. */
+  GNIO_SERVER_EVENT_LISTENER_CLOSED,
 } GNIO_ServerEventKind;
 
 /** @brief An event, valid during the `on_event` call. */
@@ -267,8 +275,9 @@ typedef struct GNIO_ServerConfig {
   /** Where the budget allocates from; NULL is gnio_allocator_default(). It
    *  is used from every loop's thread at once, so it must be safe to. */
   const GNIO_Allocator * allocator;
-  /** Called on a loop's thread for each event; may be NULL. Must not
-   *  block. */
+  /** Called on a loop's thread for each event, or from inside
+   *  gnio_listener_close() for a listener that had closed already; may be
+   *  NULL. Must not block. */
   void (*on_event)(void * ctx, const GNIO_ServerEvent * event);
   /** Called once, on the thread of the last loop to drain, when a stop has
    *  finished; may be NULL. */
@@ -490,6 +499,38 @@ GNIO_API GNIO_Result gnio_server_adopt_listener(GNIO_Server * server,
  */
 GNIO_API GNIO_Result gnio_listener_address(const GNIO_Listener * listener,
     GCU_Socket_Address * out);
+
+/**
+ * @brief Close one listener and give it back, while the server and its other
+ *        listeners go on.
+ *
+ * The call only asks: the loop that accepts for the listener closes the
+ * socket, and ::GNIO_SERVER_EVENT_LISTENER_CLOSED says that it has, from when
+ * the address can be listened on again. For a listener that had closed already
+ * (it failed, the server stopped, its loop was destroyed) the event comes from
+ * inside this call. Either way it comes once.
+ *
+ * - Connections the listener accepted go on, one whose accept had completed
+ *   and one still on its way to its loop included. A client that the system
+ *   had connected and the listener had not accepted is refused by the system,
+ *   as at a stop.
+ * - `on_closed` comes as ever: once those connections are gone.
+ * - A stop that comes meanwhile closes the listener with the others, and ends
+ *   its connections as it ends theirs.
+ * - For an adopted listener it is the server's handle that is closed. When
+ *   another process holds one to the same socket (the parent that passed it
+ *   on), the socket goes on listening and its clients wait for that process.
+ *
+ * Callable from any thread, from inside a callback too, and once for each
+ * listener. **The listener is not the caller's to use from the call on**, except
+ * in the `on_closed` that is still to come: net frees it after that. One never
+ * given back is freed by gnio_server_destroy(), so a server that opens and
+ * closes listeners as it runs gives each back, a failed one too.
+ *
+ * @param listener The listener.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL.
+ */
+GNIO_API GNIO_Result gnio_listener_close(GNIO_Listener * listener);
 
 /**
  * @brief Change the server's limits. The caps apply to connections accepted

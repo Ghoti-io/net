@@ -4439,6 +4439,374 @@ TEST(ListenerClosed, NotToldForAListenThatFailed) {
   EXPECT_EQ(f.closed_calls.load(), 1) << "one listener was made";
 }
 
+/* ---- One listener closed by itself ------------------------------------------- */
+
+namespace {
+
+size_t events_of(Fixture & f, GNIO_ServerEventKind kind) {
+  std::lock_guard<std::mutex> lk(f.m);
+  size_t n = 0;
+  for (const GNIO_ServerEvent & e : f.events) {
+    n += e.kind == kind;
+  }
+  return n;
+}
+
+bool told_closed(Fixture & f, size_t n = 1) {
+  return eventually(
+      [&] { return events_of(f, GNIO_SERVER_EVENT_LISTENER_CLOSED) >= n; });
+}
+
+size_t listeners_of(GNIO_Server * s) {
+  GCU_MUTEX_LOCK(s->lock);
+  size_t n = s->listener_count;
+  size_t listed = 0;
+  for (GNIO_Listener * l = s->listeners; l; l = l->next) {
+    listed++;
+  }
+  GCU_MUTEX_UNLOCK(s->lock);
+  EXPECT_EQ(listed, n);
+  return n;
+}
+
+} // namespace
+
+TEST(ListenerClose, RefusesNull) {
+  EXPECT_EQ(gnio_listener_close(nullptr), GNIO_ERR_INVALID);
+}
+
+TEST(ListenerClose, ItsConnectionsGoOnAndSoDoTheOtherListeners) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  f.add_loop();
+  GNIO_Listener * l = nullptr;
+  GCU_Socket_Address a = f.listen(nullptr, "127.0.0.1", &l);
+  GCU_Socket_Address other = f.listen();
+  Client c[2];
+  for (size_t i = 0; i < 2; i++) { // one on each loop
+    ASSERT_TRUE(c[i].connect_to(a));
+    expect_echo(c[i], "before");
+  }
+  ASSERT_EQ(gnio_listener_close(l), GNIO_OK);
+  ASSERT_TRUE(told_closed(f));
+  // From the event on the system refuses.
+  Client late;
+  EXPECT_FALSE(late.connect_to(a));
+  expect_echo(c[0], "after");
+  expect_echo(c[1], "after");
+  Client on_other;
+  ASSERT_TRUE(on_other.connect_to(other));
+  expect_echo(on_other, "the other");
+  EXPECT_EQ(f.closed_calls.load(), 0) << "told while its connections run";
+  c[0].shut_write();
+  ASSERT_TRUE(f.wait_ended(0));
+  std::this_thread::sleep_for(20ms);
+  EXPECT_EQ(f.closed_calls.load(), 0) << "told while one runs";
+  c[1].shut_write();
+  EXPECT_TRUE(eventually([&] { return f.closed_calls.load() == 1; }));
+  EXPECT_FALSE(f.stopped);
+  EXPECT_EQ(events_of(f, GNIO_SERVER_EVENT_LISTENER_CLOSED), 1u);
+}
+
+// The address is free from the event on, with connections of the listener that
+// had it still open; and a listener given back leaves nothing behind.
+TEST(ListenerClose, TheAddressCanBeListenedOnAgainAndNothingAccumulates) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GNIO_Listener * l = nullptr;
+  GCU_Socket_Address a = f.listen(nullptr, "127.0.0.1", &l);
+  Client held;
+  ASSERT_TRUE(held.connect_to(a));
+  expect_echo(held, "held");
+  size_t held_by_two = 0;
+  for (size_t i = 1; i <= 20; i++) {
+    ASSERT_EQ(gnio_listener_close(l), GNIO_OK);
+    ASSERT_TRUE(told_closed(f, i));
+    GNIO_ListenerConfig c = f.listener_config();
+    ASSERT_EQ(gnio_server_listen(f.s, &a, &c, &l), GNIO_OK) << "round " << i;
+    // The first is kept by its connection; the others are gone.
+    ASSERT_TRUE(eventually([&] { return listeners_of(f.s) == 2; }))
+        << listeners_of(f.s) << " after round " << i;
+    size_t own = gcu_atomic_size_load(&f.s->own_bytes);
+    if (i == 1) {
+      held_by_two = own;
+    }
+    EXPECT_EQ(own, held_by_two) << "round " << i;
+  }
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  expect_echo(c, "on the last");
+  expect_echo(held, "on the first");
+  EXPECT_EQ(f.closed_calls.load(), 19);
+}
+
+// A connection handed to a loop that has not taken it yet is served.
+TEST(ListenerClose, AConnectionOnItsWayToItsLoopIsServed) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  TestLoop * other = f.add_loop(true, true);
+  GNIO_Listener * l = nullptr;
+  GCU_Socket_Address a = f.listen(nullptr, "127.0.0.1", &l);
+  Client c[2];
+  for (Client & one : c) {
+    ASSERT_TRUE(one.connect_to(a));
+  }
+  ASSERT_TRUE(eventually([&] {
+    GNIO_ServerStats st = stats_of(f.s);
+    return st.accepted == 2 && st.handoffs == 1;
+  }));
+  ASSERT_EQ(gnio_listener_close(l), GNIO_OK);
+  ASSERT_TRUE(told_closed(f));
+  EXPECT_EQ(f.closed_calls.load(), 0);
+  other->open_gate();
+  expect_echo(c[0], "the one taken");
+  expect_echo(c[1], "the one on its way");
+  EXPECT_EQ(stats_of(f.s).refused_stopping, 0u);
+}
+
+// An accept that completes although the listener is closing: the cancellation
+// came too late for it. Its connection is served.
+TEST(ListenerClose, AnAcceptThatBeatTheCloseIsServed) {
+  Fixture f;
+  f.make();
+  TestLoop * t = f.add_loop();
+  GNIO_Listener * l = nullptr;
+  GCU_Socket_Address a = f.listen(nullptr, "127.0.0.1", &l);
+  ASSERT_TRUE(eventually([&] {
+    bool armed = false;
+    t->on_thread([&] { armed = gcu_loop_op_is_pending(&l->accept_op); });
+    return armed;
+  }));
+  // Closing, with the accept left in flight for a connection to complete.
+  t->on_thread([&] { l->closing = true; });
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  expect_echo(c, "served");
+  EXPECT_TRUE(eventually([&] {
+    Client late;
+    return !late.connect_to(a);
+  }));
+  EXPECT_EQ(stats_of(f.s).accepted, 1u);
+}
+
+// Closed while it pauses after a failed accept, which is when no accept is in
+// flight for the close to cancel.
+TEST(ListenerClose, APausedListenerClosesAtOnce) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  f.s->accept_start = failing_accept;
+  g_accept_errno = 0;
+  g_accept_fail = 1000;
+  GNIO_Listener * l = nullptr;
+  GCU_Socket_Address a = f.listen(nullptr, "127.0.0.1", &l);
+  // The seventh pause in a row is of 640 ms.
+  ASSERT_TRUE(eventually([&] { return stats_of(f.s).backoffs >= 7; }));
+  ASSERT_EQ(gnio_listener_close(l), GNIO_OK);
+  auto asked = std::chrono::steady_clock::now();
+  ASSERT_TRUE(told_closed(f));
+  EXPECT_LT(std::chrono::steady_clock::now() - asked, 250ms);
+  EXPECT_TRUE(eventually([&] { return f.closed_calls.load() == 1; }));
+  Client late;
+  EXPECT_FALSE(late.connect_to(a));
+  g_accept_fail = 0;
+}
+
+// Closed before its loop has run the start.
+TEST(ListenerClose, ClosesOneThatHasNotStarted) {
+  Fixture f;
+  f.make();
+  TestLoop * t = f.add_loop(true, true);
+  GNIO_Listener * l = nullptr;
+  GCU_Socket_Address a = f.listen(nullptr, "127.0.0.1", &l);
+  ASSERT_EQ(gnio_listener_close(l), GNIO_OK);
+  EXPECT_EQ(events_of(f, GNIO_SERVER_EVENT_LISTENER_CLOSED), 0u);
+  t->open_gate();
+  EXPECT_TRUE(told_closed(f));
+  EXPECT_TRUE(eventually([&] { return listeners_of(f.s) == 0; }));
+  EXPECT_EQ(f.closed_calls.load(), 1);
+  Client late;
+  EXPECT_FALSE(late.connect_to(a));
+}
+
+TEST(ListenerClose, FromInsideOnClosedAndAfterAFailure) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  f.s->accept_start = failing_accept;
+#ifdef _WIN32
+  g_accept_errno = 10038; // WSAENOTSOCK
+#else
+  g_accept_errno = EBADF;
+#endif
+  // The first is given back from inside its on_closed, the second later.
+  std::atomic<int> closed_in{0};
+  f.on_closed_hook = [&](GNIO_Listener * l) {
+    if (closed_in == 0) {
+      closed_in = gnio_listener_close(l) == GNIO_OK ? 1 : -1;
+    }
+  };
+  g_accept_fail = 1;
+  (void)f.listen();
+  EXPECT_TRUE(eventually([&] { return closed_in.load() == 1; }));
+  EXPECT_TRUE(eventually([&] { return listeners_of(f.s) == 0; }));
+  EXPECT_EQ(events_of(f, GNIO_SERVER_EVENT_LISTENER_FAILED), 1u);
+  EXPECT_EQ(events_of(f, GNIO_SERVER_EVENT_LISTENER_CLOSED), 1u);
+
+  g_accept_fail = 1;
+  GNIO_Listener * l = nullptr;
+  (void)f.listen(nullptr, "127.0.0.1", &l);
+  ASSERT_TRUE(eventually([&] { return f.closed_calls.load() == 2; }));
+  EXPECT_EQ(listeners_of(f.s), 1u) << "the caller's still";
+  GCU_Socket_Address still;
+  EXPECT_EQ(gnio_listener_address(l, &still), GNIO_OK);
+  // It had closed: the event comes from inside the call. on_closed may still
+  // be returning, and the listener goes when it has.
+  ASSERT_EQ(gnio_listener_close(l), GNIO_OK);
+  EXPECT_EQ(events_of(f, GNIO_SERVER_EVENT_LISTENER_CLOSED), 2u);
+  EXPECT_TRUE(eventually([&] { return listeners_of(f.s) == 0; }));
+  EXPECT_EQ(f.closed_calls.load(), 2);
+}
+
+TEST(ListenerClose, AStopThatComesMeanwhileEndsItsConnections) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GNIO_Listener * l = nullptr;
+  GCU_Socket_Address a = f.listen(nullptr, "127.0.0.1", &l);
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  expect_echo(c, "before");
+  ASSERT_EQ(gnio_listener_close(l), GNIO_OK);
+  ASSERT_TRUE(told_closed(f));
+  ASSERT_EQ(gnio_server_stop(f.s, 50), GNIO_OK);
+  ASSERT_TRUE(f.wait_ended(0));
+  EXPECT_TRUE(f.peer(0)->told_stop);
+  EXPECT_EQ(f.peer(0)->end, GNIO_END_STOPPED);
+  EXPECT_TRUE(eventually([&] { return f.closed_calls.load() == 1; }));
+  EXPECT_TRUE(f.wait([&] { return f.stopped; }));
+}
+
+// One close for each listener from threads of their own, while the server
+// stops: each is told once, whichever closed it.
+TEST(ListenerClose, RacesAStop) {
+  for (int round = 0; round < 40; round++) {
+    Fixture f;
+    f.make();
+    f.add_loop();
+    GNIO_Listener * l[4];
+    for (GNIO_Listener *& one : l) {
+      (void)f.listen(nullptr, "127.0.0.1", &one);
+    }
+    std::vector<std::thread> threads;
+    std::atomic<bool> go{false};
+    for (GNIO_Listener * one : l) {
+      threads.emplace_back([&go, one] {
+        while (!go) {
+        }
+        EXPECT_EQ(gnio_listener_close(one), GNIO_OK);
+      });
+    }
+    go = true;
+    EXPECT_EQ(gnio_server_stop(f.s, 0), GNIO_OK);
+    for (std::thread & t : threads) {
+      t.join();
+    }
+    ASSERT_TRUE(told_closed(f, 4));
+    ASSERT_TRUE(eventually([&] { return f.closed_calls.load() == 4; }));
+    EXPECT_TRUE(eventually([&] { return listeners_of(f.s) == 0; }));
+    EXPECT_EQ(events_of(f, GNIO_SERVER_EVENT_LISTENER_CLOSED), 4u);
+  }
+}
+
+// The loop it accepts on is destroyed with the close posted and not run.
+TEST(ListenerClose, ItsLoopIsDestroyedFirst) {
+  Fixture f;
+  f.make();
+  TestLoop * idle = f.add_loop(false); // never run
+  GNIO_Listener * l = nullptr;
+  (void)f.listen(nullptr, "127.0.0.1", &l);
+  ASSERT_EQ(gnio_listener_close(l), GNIO_OK);
+  EXPECT_EQ(events_of(f, GNIO_SERVER_EVENT_LISTENER_CLOSED), 0u);
+  idle->finish();
+  EXPECT_EQ(events_of(f, GNIO_SERVER_EVENT_LISTENER_CLOSED), 1u);
+  EXPECT_EQ(f.closed_calls.load(), 1);
+  EXPECT_EQ(listeners_of(f.s), 0u);
+}
+
+TEST(ListenerClose, ItsEndpointCanGoWhileTheServerRuns) {
+  tlsfx::Endpoint e;
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GNIO_ListenerConfig c = f.listener_config();
+  c.tls = e.ep;
+  GNIO_Listener * l = nullptr;
+  (void)f.listen(&c, "127.0.0.1", &l);
+  ASSERT_EQ(gnio_listener_close(l), GNIO_OK);
+  ASSERT_TRUE(eventually([&] { return f.closed_calls.load() == 1; }));
+  EXPECT_EQ(gnio_tls_endpoint_destroy(e.ep, nullptr), GNIO_OK);
+  e.ep = nullptr;
+  EXPECT_FALSE(f.stopped);
+}
+
+namespace {
+// Another handle for the same socket, as another process would hold.
+ClientSocket another_handle(ClientSocket fd) {
+#ifdef _WIN32
+  WSAPROTOCOL_INFOW info;
+  if (WSADuplicateSocketW(fd, GetCurrentProcessId(), &info) != 0) {
+    return CLIENT_INVALID;
+  }
+  return WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO,
+      &info, 0, WSA_FLAG_OVERLAPPED);
+#else
+  return dup(fd);
+#endif
+}
+} // namespace
+
+// Only the server's handle to an adopted socket is closed: whoever else holds
+// the socket goes on being connected to.
+TEST(ListenerClose, AnAdoptedSocketIsLeftToWhoeverElseHoldsIt) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  ClientSocket fd = native_listener(AF_INET, true);
+  ASSERT_NE(fd, CLIENT_INVALID);
+  ClientSocket other = another_handle(fd);
+  ASSERT_NE(other, CLIENT_INVALID);
+  GNIO_ListenerConfig lc = f.listener_config();
+  GNIO_Listener * l = nullptr;
+  ASSERT_EQ(gnio_server_adopt_listener(f.s, static_cast<GCU_Socket_Native>(fd),
+                GCU_SOCKET_IPV4, &lc, &l),
+      GNIO_OK);
+  GCU_Socket_Address a;
+  ASSERT_EQ(gnio_listener_address(l, &a), GNIO_OK);
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  expect_echo(c, "adopted");
+  ASSERT_EQ(gnio_listener_close(l), GNIO_OK);
+  ASSERT_TRUE(told_closed(f));
+  Client next;
+  ASSERT_TRUE(next.connect_to(a));
+  ClientSocket taken = CLIENT_INVALID; // the socket is non-blocking
+  EXPECT_TRUE(eventually([&] {
+    taken = accept(other, nullptr, nullptr);
+    return taken != CLIENT_INVALID;
+  })) << "the connection went to the closed listener";
+  EXPECT_EQ(stats_of(f.s).accepted, 1u);
+  if (taken != CLIENT_INVALID) {
+    client_close(taken);
+  }
+  client_close(other);
+  Client late;
+  EXPECT_FALSE(late.connect_to(a));
+}
+
 TEST(ListenerClosed, ToldWhenTheAcceptingLoopIsDestroyed) {
   Fixture f;
   f.make();

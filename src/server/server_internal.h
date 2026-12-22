@@ -107,9 +107,12 @@ struct GNIO_Listener {
   GNIO_Server * server;
   GNIO_Loop * loop;      // the accepting loop
   GNIO_Listener * next;  // (lock) the server's list; a listener stays in it
-                         // until the server is destroyed, so a link may keep
-                         // a pointer to the one that made it
+                         // until it is given back and finished, or the server
+                         // is destroyed, so a link, which holds a reference,
+                         // may keep a pointer to the one that made it
   bool closed;           // (lock) its socket is closed
+  bool given_back;       // (lock) by gnio_listener_close(): freed once finished
+  bool close_posted;     // (lock) close_op is on its way to the loop
   char * name;
   GNIO_AcceptCallback on_accept;
   void * ctx;
@@ -131,6 +134,7 @@ struct GNIO_Listener {
   GCU_Loop_Op start_op;
   GCU_Loop_Op accept_op;
   GCU_Loop_Op backoff_op;
+  GCU_Loop_Op close_op;  // posted from any thread, under the lock
   uint64_t backoff_ms;   // the last pause; 0 after a success
   bool closing;
 };

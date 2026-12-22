@@ -1006,9 +1006,35 @@ server has learned that it is going. Only once the
 listener has started is the caller's handle closed (before `on_closed` can
 come, as `out_listener` is written before it can); the server holds the
 socket through its copy. A listener is closed by the
-stop (or by a fatal accept error) once nothing of it is in flight, and stays
-in the server's list until the server is destroyed, so that a connection may
-keep its name.
+stop, by a fatal accept error or by itself (below) once nothing of it is in
+flight, and stays in the server's list until the server is destroyed or it has
+been given back, so that a connection may keep its name.
+
+**One listener closed by itself.** `gnio_listener_close` closes one listener of
+a running server, from any thread: an address no longer wanted, or one to be
+listened on with another configuration. All of a listener's work is its
+accepting loop's, so the call posts to that loop and returns, and the event
+`GNIO_SERVER_EVENT_LISTENER_CLOSED` says when the socket is closed, from when
+the address can be bound again. An event and not `on_closed`, which waits for
+the connections: they go on, as long as they like. An accept that had completed
+when the close reached it is a connection like any other and is served, while
+one the system had connected and nobody had accepted goes with the socket, as at
+a stop. (To lose none of those either, keep the socket: adopt a copy of it with
+the new configuration first and close the old listener then.)
+
+The call also gives the listener back. A caller holds a pointer to it, so
+otherwise a closed listener's record could go only with the server, and one that
+opens and closes listeners for as long as it runs would grow. So the pointer is
+the caller's until this call and not after, once for each listener, one that
+closed by failing included, and the record is freed when its `on_closed` has
+returned. Every such call gets its event: from the loop when it closes the
+socket, whatever made it (a stop that came first, the loop's destroy), or, if it
+had closed before, from inside the call, since there may be no loop left to tell
+it on. A post that is still on its way holds the listener open, so that the loop
+is not detached and the record not freed under it; a loop being destroyed
+refuses the post, and closes the listener as it cancels what that has in flight.
+Closing an adopted listener closes the server's handle; if another process has
+one to the same socket, it goes on listening.
 
 **Inherited sockets.** `gnio_inherited_from_environment` reads what a
 service manager passed, as sd_listen_fds(3) describes it: `LISTEN_FDS`
@@ -2310,6 +2336,11 @@ rules out:
 | `listener-start-tries-one-loop` | a loop being destroyed refuses a listener's start and no other loop is tried | `ListenerClosed.ListeningAgainFromALoopsDestroyUsesAnotherLoop` |
 | `listener-given-after-the-unlock` | `out_listener` is written after the listener may have been told as closed | `ListenerClosed.NotToldBeforeListenHasGivenTheListener` |
 | `adopted-handle-closed-after-the-unlock` | the caller's handle is closed after the listener may have been told as closed | `ListenerClosed.NotToldBeforeAdoptHasClosedTheHandle` |
+| `listener-close-not-posted` | a listener asked to close goes on accepting | `ListenerClose.ItsConnectionsGoOnAndSoDoTheOtherListeners` |
+| `listener-close-resets-an-accept` | a connection accepted as its listener closes is reset | `ListenerClose.AnAcceptThatBeatTheCloseIsServed` |
+| `listener-close-kept` | a listener given back stays until the server is destroyed | `ListenerClose.TheAddressCanBeListenedOnAgainAndNothingAccumulates` |
+| `listener-close-late-not-told` | one given back after it had closed is not reported | `ListenerClose.FromInsideOnClosedAndAfterAFailure` |
+| `listener-close-not-told` | one that closes after it was given back is not reported | `ListenerClose.ItsLoopIsDestroyedFirst` |
 | `unsent-unbounded` | what the system holds unsent for an accepted connection is not bounded | `ServerUnsent.WhatTheSystemHoldsForAStoppedReaderIsBounded` |
 | `unsent-unbounded-dialed` | the same for a dialed one | `DialLoop.BothEndsBoundWhatTheSystemHoldsUnsent` |
 | `unsent-zero-is-none` | a zeroed `max_unsent_bytes` is no bound | `ServerUnsent.WhatTheSystemHoldsForAStoppedReaderIsBounded` |

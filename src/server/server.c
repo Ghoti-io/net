@@ -367,6 +367,22 @@ static bool listener_outstanding(const GNIO_Listener * l) {
   return !l->finished && (listener_open(l) || l->links == 0);
 }
 
+static void free_listener(GNIO_Server * s, GNIO_Listener * l);
+
+/* Take a finished listener out of the server's list and free it. The last use
+ * of it, and of the server's memory: under the lock, so that a destroy, which
+ * takes it, comes after. (lock) */
+static void listener_forget(GNIO_Listener * l) {
+  GNIO_Server * s = l->server;
+  GNIO_Listener ** at = &s->listeners;
+  while (*at != l) {
+    at = &(*at)->next;
+  }
+  *at = l->next;
+  s->listener_count--;
+  free_listener(s, l);
+}
+
 void gnio_server_listener_hold(GNIO_Listener * l) {
   lock(l->server);
   l->refs++;
@@ -391,6 +407,9 @@ void gnio_server_listener_unref(GNIO_Listener * l, bool link) {
   }
   lock(s);
   l->finished = true;
+  if (l->given_back) {
+    listener_forget(l);
+  }
   unlock(s);
 }
 
@@ -422,8 +441,6 @@ size_t gnio_server_outstanding(GNIO_Server * s) {
 GCU_Loop * gnio_loop_cutil(const GNIO_Loop * loop) {
   return loop ? loop->gcu : NULL;
 }
-
-static void free_listener(GNIO_Server * s, GNIO_Listener * l);
 
 GNIO_Result gnio_server_destroy(GNIO_Server * s, size_t * out_outstanding) {
   if (!s) {
@@ -831,6 +848,7 @@ void gnio_loop_handshake_end(GNIO_Loop * loop) {
 static void start_done(GCU_Loop_Op * op, void * ud);
 static void accept_done(GCU_Loop_Op * op, void * ud);
 static void backoff_done(GCU_Loop_Op * op, void * ud);
+static void close_done(GCU_Loop_Op * op, void * ud);
 
 static char * copy_name(GNIO_Server * s, const char * name) {
   if (!name) {
@@ -919,6 +937,7 @@ static GNIO_Result listener_prepare(GNIO_Server * s,
   gcu_loop_op_init(&l->start_op, start_done, l);
   gcu_loop_op_init(&l->accept_op, accept_done, l);
   gcu_loop_op_init(&l->backoff_op, backoff_done, l);
+  gcu_loop_op_init(&l->close_op, close_done, l);
   *out = l;
   return GNIO_OK;
 }
@@ -1162,7 +1181,8 @@ GNIO_Result gnio_listener_address(const GNIO_Listener * l,
 
 /* Close a listener once nothing of it is in flight: its socket is closed, and
  * it stays in the server's list (its name is still read by connections) until
- * the server is destroyed. Its hold on the endpoint ends here, since each
+ * it has been given back and is finished with, or the server is destroyed. Its
+ * hold on the endpoint ends here, since each
  * connection it accepted holds the endpoint itself: a stopped server's
  * endpoint can then be destroyed before the server, as one allocated from the
  * server's budget must be. On the accepting loop's thread. */
@@ -1172,15 +1192,25 @@ static void listener_maybe_close(GNIO_Listener * l) {
       || gcu_loop_op_is_pending(&l->start_op) || !l->sock) {
     return;
   }
-  (void)gcu_socket_close(l->sock);
-  l->sock = NULL;
   GNIO_Server * s = l->server;
   lock(s);
+  if (l->close_posted) {
+    unlock(s); // close_done() is on its way, and comes here
+    return;
+  }
+  // Closed and known to be closed as one step, for a gnio_listener_close() on
+  // another thread.
+  (void)gcu_socket_close(l->sock);
+  l->sock = NULL;
   l->closed = true;
+  bool told = l->given_back;
   unlock(s);
   if (l->tls) {
     gnio_tls_endpoint_unhold(l->tls);
     l->tls = NULL;
+  }
+  if (told) {
+    event(s, GNIO_SERVER_EVENT_LISTENER_CLOSED, l, 0, 0);
   }
   GNIO_Loop * loop = l->loop;
   gnio_server_listener_unref(l, false); // the open listener's
@@ -1200,6 +1230,44 @@ static void listener_close(GNIO_Listener * l) {
     (void)gcu_loop_timer_cancel(l->loop->gcu, &l->backoff_op);
   }
   listener_maybe_close(l);
+}
+
+static void close_done(GCU_Loop_Op * op, void * ud) {
+  (void)op; // cancelled by the loop's destroy, it closes the listener too
+  GNIO_Listener * l = ud;
+  lock(l->server);
+  l->close_posted = false;
+  unlock(l->server);
+  listener_close(l);
+}
+
+GNIO_Result gnio_listener_close(GNIO_Listener * l) {
+  if (!l) {
+    return GNIO_ERR_INVALID;
+  }
+  GNIO_Server * s = l->server;
+  lock(s);
+  if (!l->closed) {
+    // The accepting loop is still attached: it cannot be detached while it has
+    // an open listener. One being destroyed refuses the post, and closes the
+    // listener as it cancels what the listener has in flight.
+    l->given_back = true;
+    l->close_posted = !l->loop->gone
+        && gcu_loop_post(l->loop->gcu, &l->close_op) == GCU_LOOP_OK;
+    unlock(s);
+    return GNIO_OK;
+  }
+  unlock(s);
+  // Closed by a stop, a failure or its loop's destroy. It is given back after
+  // the event, which names it.
+  event(s, GNIO_SERVER_EVENT_LISTENER_CLOSED, l, 0, 0);
+  lock(s);
+  l->given_back = true;
+  if (l->finished) {
+    listener_forget(l);
+  }
+  unlock(s);
+  return GNIO_OK;
 }
 
 static void arm_accept(GNIO_Listener * l);
@@ -1596,11 +1664,8 @@ static void accept_done(GCU_Loop_Op * op, void * ud) {
   GNIO_Server * s = l->server;
   GCU_Loop_Completion * r = &op->result;
   if (r->status == GCU_LOOP_OK) {
-    if (l->closing) {
-      gnio_server_reset_socket(r->accepted);
-      listener_maybe_close(l);
-      return;
-    }
+    // Taken before a close reached the accept: a connection like any other,
+    // which accept_one() refuses when it is the server that is stopping.
     l->backoff_ms = 0;
     accept_one(l, r->accepted, &r->peer);
     arm_accept(l);
@@ -1756,12 +1821,18 @@ static void stop_done(GCU_Loop_Op * op, void * ud) {
     loop_drained(loop);
     return;
   }
-  // No listener is added once the server is stopping, and none is ever
-  // removed before the server is destroyed, so the list is stable here.
-  for (GNIO_Listener * l = s->listeners; l; l = l->next) {
-    if (l->loop == loop) {
-      listener_close(l);
+  // One at a time, since another thread may take a finished listener out of
+  // the list. One of this loop's that is not closing is open, so it stays.
+  for (;;) {
+    GNIO_Listener * l;
+    lock(s);
+    for (l = s->listeners; l && (l->loop != loop || l->closing); l = l->next) {
     }
+    unlock(s);
+    if (!l) {
+      break;
+    }
+    listener_close(l);
   }
   GNIO_Link * link = loop->link_list;
   while (link) {

@@ -4068,6 +4068,53 @@ plant unsent-change-ignored src/server/server.c testServer \
   '  st.max_unsent_bytes = s->limits.max_unsent_bytes;' \
   '  st.max_unsent_bytes = s->config.limits.max_unsent_bytes;'
 
+# A listener asked to close goes on accepting.
+plant listener-close-not-posted src/server/server.c testServer \
+  'ListenerClose.ItsConnectionsGoOnAndSoDoTheOtherListeners' \
+  'assert: tests/unit/test_server.cpp: Value of: told_closed(f)' \
+  '    l->close_posted = !l->loop->gone
+        && gcu_loop_post(l->loop->gcu, &l->close_op) == GCU_LOOP_OK;' \
+  '    l->close_posted = false;'
+
+# A connection accepted as its listener closes is reset.
+plant listener-close-resets-an-accept src/server/server.c testServer \
+  'ListenerClose.AnAcceptThatBeatTheCloseIsServed' \
+  'assert: tests/unit/test_server.cpp: c.read_exactly(got, text.size()) == Got::DATA' \
+  '    // Taken before a close reached the accept: a connection like any other,
+' \
+  '    if (l->closing) {
+      gnio_server_reset_socket(r->accepted);
+      listener_maybe_close(l);
+      return;
+    }
+    // Taken before a close reached the accept: a connection like any other,
+'
+
+# A listener given back stays until the server is destroyed.
+plant listener-close-kept src/server/server.c testServer \
+  'ListenerClose.TheAddressCanBeListenedOnAgainAndNothingAccumulates' \
+  'assert: tests/unit/test_server.cpp: Value of: eventually([&] { return listeners_of(f.s) == 2; })' \
+  '  l->finished = true;
+  if (l->given_back) {
+    listener_forget(l);
+  }' \
+  '  l->finished = true;'
+
+# One given back after it had closed is not reported.
+plant listener-close-late-not-told src/server/server.c testServer \
+  'ListenerClose.FromInsideOnClosedAndAfterAFailure' \
+  'assert: tests/unit/test_server.cpp: events_of(f, GNIO_SERVER_EVENT_LISTENER_CLOSED) == 2u' \
+  '  // the event, which names it.
+  event(s, GNIO_SERVER_EVENT_LISTENER_CLOSED, l, 0, 0);' \
+  '  // the event, which names it.'
+
+# One that closes after it was given back is never reported.
+plant listener-close-not-told src/server/server.c testServer \
+  'ListenerClose.ItsLoopIsDestroyedFirst' \
+  'assert: tests/unit/test_server.cpp: events_of(f, GNIO_SERVER_EVENT_LISTENER_CLOSED) == 1u' \
+  '  bool told = l->given_back;' \
+  '  bool told = false;'
+
 # ---- Run what was queued above ---------------------------------------------------
 
 run_queued
