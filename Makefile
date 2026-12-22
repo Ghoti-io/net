@@ -237,7 +237,7 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 # coverage clears this: --coverage links the gcov runtime, whose mangle_path
 # check-symbols is right to reject in a shipping library.
 TEST_GATES ?= check-symbols check-aliasing check-stamps check-counters check-edges examples check-sanitizer-build \
-	fuzz-replay check-interop-anchors check-defects
+	fuzz-replay check-interop-anchors check-defects-selftest check-defects
 
 VALGRIND_FLAGS := --leak-check=full --show-leak-kinds=definite,indirect,possible --track-origins=yes --error-exitcode=1
 
@@ -354,7 +354,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
 
 .PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges check-counters
-.PHONY: check-defects fuzz-replay specs check-interop interop-plants check-interop-anchors
+.PHONY: check-defects check-defects-selftest fuzz-replay specs check-interop interop-plants check-interop-anchors
 .PHONY: libver-gen
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
@@ -458,8 +458,15 @@ check-interop-anchors: ## Fail if an interop plant no longer applies exactly onc
 specs: ## Download the cited specification texts into .specs/ and check their pins
 	@tools/specs/fetch.sh
 
-# The nested makes get this make's own -j (none given means 1), so that the
-# gate never runs more jobs than its caller asked for, and the same BUILD.
+# A gate nobody has seen fail is not known to be one: with a stand-in for
+# make, this drives check-defects.sh through a caught plant and each way a
+# plant, a worker or a result can go wrong, and the exit status is required.
+check-defects-selftest: ## Fail unless check-defects.sh turns red for a failing plant
+	@tools/check-defects-selftest.sh
+
+# The nested makes get this make's own -j (none given means 1) and the same
+# BUILD. How many plants run at once is the script's to say, from
+# GHOTI_PLANT_WORKERS or the machine, whatever -j is.
 check-defects: ## Fail unless the tests catch each planted defect
 	@GHOTI_CHECK_JOBS=$(or $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS))),1) \
 		tools/check-defects.sh "$(MAKE)" "$(BUILD_DIR)" "$(EXE_EXTENSION)" \

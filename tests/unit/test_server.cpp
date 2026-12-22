@@ -189,8 +189,15 @@ struct Client {
     return false;
   }
 
+  // Sending after a reset is a failure told here, not a signal that ends the
+  // test program.
   bool send_text(const std::string & text) {
-    return send(fd, text.data(), static_cast<int>(text.size()), 0)
+#ifdef MSG_NOSIGNAL
+    const int flags = MSG_NOSIGNAL;
+#else
+    const int flags = 0;
+#endif
+    return send(fd, text.data(), static_cast<int>(text.size()), flags)
         == static_cast<int>(text.size());
   }
 
@@ -659,8 +666,10 @@ Got refused(Client & c, const GCU_Socket_Address & a,
   return answer(c, text);
 }
 
+// Not fatal at the send: a connection reset by then has to reach the read,
+// which is what a test names.
 void expect_echo(Client & c, const std::string & text) {
-  ASSERT_TRUE(c.send_text(text));
+  EXPECT_TRUE(c.send_text(text));
   std::string got;
   EXPECT_EQ(c.read_exactly(got, text.size()), Got::DATA);
   EXPECT_EQ(got, text);
@@ -785,7 +794,8 @@ TEST(ServerHandOff, TheLeastLoadedLoopTakesTheNextConnection) {
   ASSERT_TRUE(c1.connect_to(a));
   expect_echo(c1, "one");
   Client c2;
-  ASSERT_TRUE(c2.connect_to(a));
+  // Not fatal: a connect can see the reset of a server that lost the socket.
+  EXPECT_TRUE(c2.connect_to(a));
   expect_echo(c2, "two");
   ASSERT_EQ(f.accepted(), 2u);
   EXPECT_EQ(f.peer(0)->info.loop, f.loops[0]->loop);
@@ -823,9 +833,10 @@ TEST(ServerHandOff, ACancelledHandOffClosesItsSocketAndReturnsItsCap) {
   EXPECT_EQ(c2.read_to_end(got), Got::RESET);
   // The cap came back: a second connection from this address is taken.
   Client c3;
-  ASSERT_TRUE(c3.connect_to(a));
-  // Before anything is sent: a refusal resets the socket, and whether the
-  // send or the read saw it first would be a matter of timing.
+  // Not fatal: a refusal resets the socket, and the connect can see that. The
+  // count is read before anything is sent, since whether the send or the read
+  // saw the reset first would be a matter of timing too.
+  EXPECT_TRUE(c3.connect_to(a));
   ASSERT_TRUE(eventually([&] { return stats_of(f.s).connections == 2; }));
   expect_echo(c3, "three");
 }
@@ -1334,7 +1345,10 @@ struct Server {
   // Memory is back: clients connect until one is accepted. A client that
   // arrives while an accept refused just before is still being handled is
   // reset with the backlog, as any refused connection is, so a few tries
-  // are allowed; each try that is not accepted must have been told.
+  // are allowed; each try that is not accepted must have been told. The
+  // connection accepted has no handler and ends at once, which the connect
+  // itself can see as a reset: the server's count, taken first, tells the two
+  // apart.
   bool recovers() {
     for (int i = 0; i < 5; i++) {
       Client cl;
@@ -1342,9 +1356,12 @@ struct Server {
         if (!cl.connect_reset) {
           return false;
         }
+        if (stats_of(s).accepted >= 1) {
+          return true;
+        }
         continue;
       }
-      if (eventually([&] { return stats_of(s).accepted == 1; }, 2000ms)) {
+      if (eventually([&] { return stats_of(s).accepted >= 1; }, 2000ms)) {
         return true;
       }
       std::string got;
@@ -3010,7 +3027,7 @@ TEST(ServerReconfigure, AnOpenConnectionKeepsItsProxyHeaderTime) {
   Client old_one;
   ASSERT_TRUE(old_one.connect_to(a));
   ASSERT_TRUE(old_one.send_text("PROXY TCP4 192.0.2.1")); // and nothing more
-  EXPECT_TRUE(eventually([&] { return stats_of(f.s).connections == 1; }));
+  EXPECT_TRUE(eventually([&] { return stats_of(f.s).accepted == 1; }));
   GNIO_Timeouts t = cfg.timeouts;
   t.proxy_header_ms = 60000;
   ASSERT_EQ(gnio_server_reconfigure(f.s, nullptr, &t, nullptr), GNIO_OK);
@@ -3051,12 +3068,14 @@ TEST(ServerReconfigure, AnOpenConnectionKeepsItsHandshakeTime) {
   GCU_Socket_Address a = f.listen(&c);
   Client old_one;
   ASSERT_TRUE(old_one.connect_to(a)); // and says nothing
-  EXPECT_TRUE(eventually([&] { return stats_of(f.s).connections == 1; }));
+  // Accepted, not still open: on a busy machine its time can pass before this
+  // reads the counts.
+  EXPECT_TRUE(eventually([&] { return stats_of(f.s).accepted == 1; }));
   t.handshake_ms = 60000;
   ASSERT_EQ(gnio_server_reconfigure(f.s, nullptr, &t, nullptr), GNIO_OK);
   Client kept;
   ASSERT_TRUE(kept.connect_to(a));
-  EXPECT_TRUE(eventually([&] { return stats_of(f.s).connections == 2; }));
+  EXPECT_TRUE(eventually([&] { return stats_of(f.s).accepted == 2; }));
   std::string got;
   EXPECT_NE(old_one.read_to_end(got, 5000), Got::TIMEOUT);
   EXPECT_TRUE(
@@ -3238,7 +3257,8 @@ TEST(ServerReconfigure, NoAcceptSeesPartOfAChange) {
   size_t changes = 0;
   uint64_t last = 100;
   const auto until = std::chrono::steady_clock::now() + 10s;
-  while (changes < 20000 && mixed == 0 && budget_mixed == 0
+  // Not only until the first is seen: a change can show one of them alone.
+  while (changes < 20000 && (mixed == 0 || budget_mixed == 0)
       && std::chrono::steady_clock::now() < until) {
     GCU_MUTEX_LOCK(f.s->lock);
     const uint64_t a = f.s->limits.max_connections;
@@ -3258,51 +3278,41 @@ TEST(ServerReconfigure, NoAcceptSeesPartOfAChange) {
   EXPECT_GT(changes, 100u) << "too few changes were seen to say anything";
 }
 
-// What is in force is read whole: the first and the last fields of each
-// struct are always one change's.
+// What is in force is read whole. A change is held half written here, under
+// the lock it is made under, while another thread asks: it is told nothing
+// until the other half is written.
 TEST(ServerReconfigure, WhatIsInForceIsReadWhole) {
   Fixture f;
   f.make();
-  GNIO_Limits l[2];
-  GNIO_Timeouts t[2];
-  for (int i = 0; i < 2; i++) {
-    gnio_limits_default(&l[i]);
-    gnio_timeouts_default(&t[i]);
-    l[i].budget_bytes = (1u << 22) + i;
-    l[i].max_connections = 100u + i;
-    t[i].handshake_ms = 100u + i;
-    t[i].connection_attempt_delay_ms = 100u + i;
-  }
-  ASSERT_EQ(gnio_server_reconfigure(f.s, &l[0], &t[0], nullptr), GNIO_OK);
-  std::atomic<bool> stop{false};
-  std::thread changer([&] {
-    for (unsigned n = 1; !stop.load(); n++) {
-      EXPECT_EQ(gnio_server_reconfigure(f.s, &l[n % 2], &t[n % 2], nullptr),
-          GNIO_OK);
-    }
-  });
-  size_t torn_limits = 0;
-  size_t torn_timeouts = 0;
-  size_t changes = 0;
-  uint64_t last = 100;
-  const auto until = std::chrono::steady_clock::now() + 10s;
-  for (size_t n = 0; (n < 300000 || changes < 1000)
-      && std::chrono::steady_clock::now() < until; n++) {
-    GNIO_Limits a;
-    GNIO_Timeouts b;
+  GNIO_Limits a;
+  GNIO_Timeouts b;
+  std::atomic<int> asking{0};
+  std::atomic<int> told{0};
+  GCU_MUTEX_LOCK(f.s->lock);
+  f.s->limits.budget_bytes = 1u << 22;
+  f.s->timeouts.handshake_ms = 1234;
+  std::thread limits([&] {
+    asking++;
     EXPECT_EQ(gnio_server_limits(f.s, &a), GNIO_OK);
+    told++;
+  });
+  std::thread timeouts([&] {
+    asking++;
     EXPECT_EQ(gnio_server_timeouts(f.s, &b), GNIO_OK);
-    torn_limits +=
-        a.budget_bytes - (1u << 22) != a.max_connections - 100u;
-    torn_timeouts += b.handshake_ms != b.connection_attempt_delay_ms;
-    changes += a.max_connections != last;
-    last = a.max_connections;
-  }
-  stop = true;
-  changer.join();
+    told++;
+  });
+  EXPECT_TRUE(eventually([&] { return asking == 2; }));
+  // Time for an answer that does not wait for the lock.
+  (void)eventually([&] { return told > 0; }, 200ms);
+  f.s->limits.max_connections = 1u << 22;
+  f.s->timeouts.connection_attempt_delay_ms = 1234;
+  GCU_MUTEX_UNLOCK(f.s->lock);
+  limits.join();
+  timeouts.join();
+  const size_t torn_limits = a.budget_bytes != a.max_connections;
+  const size_t torn_timeouts = b.handshake_ms != b.connection_attempt_delay_ms;
   EXPECT_EQ(torn_limits, 0u);
   EXPECT_EQ(torn_timeouts, 0u);
-  EXPECT_GT(changes, 100u) << "too few changes were seen to say anything";
 }
 
 TEST(ServerReconfigure, SettingNoLimitsIsRefused) {

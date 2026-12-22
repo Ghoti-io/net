@@ -207,7 +207,8 @@ library includes and links nothing but its declared dependencies
 (`check-edges`), the examples build, and the ASan+UBSan test programs build
 (`check-sanitizer-build`), each fuzz harness replays its corpus
 (`fuzz-replay`), and each planted defect turns the tests red
-(`check-defects`). `make test-asan` and `make test-valgrind` run the tests
+(`check-defects`; `GHOTI_PLANT_WORKERS` sets how many run at once), in a script
+shown to fail when one does not (`check-defects-selftest`). `make test-asan` and `make test-valgrind` run the tests
 under the sanitizers and Valgrind, and `make fuzz` runs the fuzz harnesses (it
 needs clang). `make check-interop` runs `examples/toyline` against
 `openssl s_client` and `gnutls-cli` in containers (it needs podman and the

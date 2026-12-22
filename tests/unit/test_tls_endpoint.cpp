@@ -216,13 +216,16 @@ TEST(TlsEndpoint, StoresAreTheSameAcrossSwaps) {
   GNIO_TlsRef * trust = nullptr;
   ASSERT_EQ(gnio_tls_ref_create(nullptr, pki().trust, nullptr, nullptr,
       &trust), GNIO_OK);
+  // Freed blocks are parked: a context freed under its connection stays
+  // readable, where a block used again could hold a lock that never opens.
+  Quarantine q;
   {
     Endpoint e(true, 0, false);
     e.ec.status_store = sref;
     e.ec.revocation_store = rref;
     e.settings.trust = trust;
     e.sc->cfg.client_auth = GTLS_CLIENT_AUTH_REQUEST;
-    ASSERT_EQ(e.make(), GNIO_OK);
+    ASSERT_EQ(e.make(&q.a), GNIO_OK);
     // The endpoint holds its own references.
     ASSERT_EQ(gnio_tls_ref_release(sref), GNIO_OK);
     ASSERT_EQ(gnio_tls_ref_release(rref), GNIO_OK);

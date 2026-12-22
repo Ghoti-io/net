@@ -2106,9 +2106,9 @@ handshake.
 ## Plants
 
 A test is a gate only once it has been seen to fail. `tools/check-defects.sh`
-(run by `make test` as `check-defects`) copies the tree, plants one defect at a
-time by an exact textual edit, and requires that the test written for it fails,
-naming that test, while the unpatched copy passes. It also requires the
+(run by `make test` as `check-defects`) copies the tree, plants each defect in a
+copy of its own by an exact textual edit, and requires that the test written for
+it fails, naming that test, while the unpatched copy passes. It also requires the
 failure to be at the assertion recorded for the plant: each row carries one,
 as `tools/gtest-failure.py` prints it from the planted run (the test's source
 file and the assertion as written, `a == b` or `Value of: x`, without the
@@ -2120,13 +2120,27 @@ error even in a partial run. Each run has a time limit
 has not been shown to turn the tests red, so it fails the gate rather than
 holding it open, and so does a control that does not finish. The nested builds
 use the same `BUILD` as the make that runs the gate, so `make test-debug` plants
-into a debug build, and no more parallel jobs than that make was given. Each
-plant caught is reported with every test (or fuzz invariant) it fails in the
-program run, not only the one named for it, and the same is written, one
+into a debug build. Each plant caught is reported with every test (or fuzz
+invariant) it fails in the program run, not only the one named for it, and the same is written, one
 tab-separated line per plant, to `check-defects.txt` in the build directory,
 which outlives the scratch copies: a plant that turns many tests red says
-something different from one only its own test sees. The
-script is the plant list; each plant stands for a defect the design above
+something different from one only its own test sees.
+
+Plants run side by side: `GHOTI_PLANT_WORKERS` sets how many, by default half
+the CPUs, or fewer where memory does not hold `GHOTI_PLANT_WORKER_MIB` (1024)
+for each; `tools/check-defects.sh` gives the rule in full. Two things follow
+from running them together. A plant whose worker is lost, or whose result never
+arrives, counts as not run and fails the gate. And a test that fails under load
+on its own would "catch" whatever was planted, so each test program named by a
+plant also runs once with nothing planted, among the plants, and must pass. So
+no test may depend on having the machine to itself: a port that must stay
+closed, for one, is held by a socket that does not listen. Results are printed,
+and recorded, in the order the plants are listed.
+`tools/check-defects-selftest.sh` (`check-defects-selftest` in `make test`)
+drives the script with a stand-in for `make` and requires each of these to turn
+it red.
+
+The script is the plant list; each plant stands for a defect the design above
 rules out:
 
 | Plant | The defect | Caught by |

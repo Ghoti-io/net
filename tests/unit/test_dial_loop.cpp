@@ -59,17 +59,26 @@ using loopfx::address;
 
 namespace {
 
-// A port with nothing listening on it: bound, read and closed again.
-uint16_t closed_port() {
+// A port with nothing listening on it. The socket bound to it stays open and
+// never listens, so that no other process is given the port meanwhile.
+struct ClosedPort {
   GCU_Socket * s = nullptr;
-  EXPECT_EQ(gcu_socket_create(&s, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM, nullptr),
-      GCU_SOCKET_OK);
-  GCU_Socket_Address a = address("127.0.0.1");
-  EXPECT_EQ(gcu_socket_bind(s, &a), GCU_SOCKET_OK);
-  EXPECT_EQ(gcu_socket_local_address(s, &a), GCU_SOCKET_OK);
-  (void)gcu_socket_close(s);
-  return a.port;
-}
+  uint16_t port = 0;
+  ClosedPort() {
+    EXPECT_EQ(
+        gcu_socket_create(&s, GCU_SOCKET_IPV4, GCU_SOCKET_STREAM, nullptr),
+        GCU_SOCKET_OK);
+    GCU_Socket_Address a = address("127.0.0.1");
+    EXPECT_EQ(gcu_socket_bind(s, &a), GCU_SOCKET_OK);
+    EXPECT_EQ(gcu_socket_local_address(s, &a), GCU_SOCKET_OK);
+    port = a.port;
+  }
+  ~ClosedPort() {
+    (void)gcu_socket_close(s);
+  }
+  ClosedPort(const ClosedPort &) = delete;
+  ClosedPort & operator=(const ClosedPort &) = delete;
+};
 
 void echo_once(Loop & loop, Client & c, const std::string & word) {
   ASSERT_EQ(c.send(word), GNIO_OK);
@@ -806,6 +815,13 @@ TEST(DialLoop, ADialWhoseSecondLookupCannotStartLeavesNoneBehind) {
   ASSERT_EQ(dialer.dial(refused, "refused.test", 80), GNIO_ERR_LIMIT);
   ASSERT_EQ(gnio_dial_cancel(first.dial), GNIO_OK);
   EXPECT_EQ(dialer.dial(after, "after.test", 80), GNIO_OK);
+  if (!after.dial) {
+    // The lookup left behind would be answered into memory already freed: the
+    // loop is not run again, and is leaked with the dialer.
+    dialer.d = nullptr;
+    loop.gcu = nullptr;
+    return;
+  }
   narrow.names.let();
   EXPECT_TRUE(loop.until([&] { return !gnio_dialer_outstanding(dialer.d); }));
 }
@@ -1169,7 +1185,8 @@ TEST(DialLoop, APortWithNoListenerIsRefused) {
   Loop loop;
   Dialer dialer(loop);
   Client c;
-  ASSERT_EQ(dialer.dial(c, address("127.0.0.1", closed_port())), GNIO_OK);
+  ClosedPort closed;
+  ASSERT_EQ(dialer.dial(c, address("127.0.0.1", closed.port)), GNIO_OK);
   ASSERT_TRUE(loop.until([&] { return c.calls; }));
   EXPECT_EQ(c.result, GNIO_ERR_IO);
   EXPECT_EQ(c.report.failure, GNIO_DIAL_REFUSED);

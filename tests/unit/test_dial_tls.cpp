@@ -301,7 +301,7 @@ TEST(DialTls, TheDialersCountsHoldHandshakesAndBytes) {
   ASSERT_EQ(c.send("counted"), GNIO_OK);
   ASSERT_TRUE(loop.until([&] { return c.read.size() >= 7; }));
   c.destroy();
-  GNIO_DialerStats st;
+  GNIO_DialerStats st{}; // a count the call leaves out is 0, not chance
   ASSERT_EQ(gnio_dialer_stats(dialer.get(), &st), GNIO_OK);
   EXPECT_EQ(st.handshakes_started, 1u);
   EXPECT_EQ(st.handshakes_completed, 1u);
