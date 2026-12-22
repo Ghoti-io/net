@@ -749,7 +749,8 @@ connection's loop (`GNIO_ConnInfo.loop`) gives its cutil loop through
 thread. Work that any of the loops may run is posted with
 `gnio_server_post`, from any thread: it takes the first loop that is not
 being destroyed, under the same lock as the server's own posts, which is what
-makes it safe where naming a loop would not be.
+makes it safe where naming a loop would not be. It does not look for an idle
+one: what is posted stays in order, and waits while that loop is held up.
 
 **The last use.** Whatever holds the server (a count its destroy refuses on)
 is given back after the last use of what it holds, since another thread may

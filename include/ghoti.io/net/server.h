@@ -601,8 +601,11 @@ GNIO_API GNIO_Result gnio_server_stop(GNIO_Server * server, uint64_t drain_ms);
  * with ::GCU_LOOP_CANCELLED when the loop is destroyed first, and its
  * callback runs on that loop's thread, never inside this call. While the
  * server's loops stay the same, operations posted one after another go to one
- * loop and run in that order. A server that is stopping takes one for as long as it has a loop. The server
- * does not count it: gnio_server_outstanding() is the same before and after.
+ * loop and run in that order. That loop is not passed over while it is busy: a
+ * callback that holds it up delays what is posted here, although other loops
+ * are free. A server that is stopping takes one for as long as it has a loop.
+ * The server does not count it: gnio_server_outstanding() is the same before
+ * and after.
  *
  * @param server The server.
  * @param op The operation, made with gcu_loop_op_init(); it must stay valid
