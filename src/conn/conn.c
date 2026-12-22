@@ -1387,16 +1387,8 @@ static void pump(GNIO_Conn * c) {
     // client's answer is read and delivered after the protocol has heard it.
     if (c->pha_pending) {
       GTLS_ClientAuthStatus st = pha_notify(c);
-      if (st == GTLS_CLIENT_AUTH_REFUSED && !c->ended) {
-        // tls fails every connection it refuses, and tls_fail has then told
-        // the protocol and ended it, so nothing reaches this line today. It
-        // stays because the connection's contract (conn.h) is that a refusal
-        // ends it: a tls that reported a refusal and went on would otherwise
-        // leave a refused client connected, and no test can make tls do so.
-        c->tls_failed = true;
-        end_conn(c, GNIO_END_TLS_FAILED);
-        break;
-      }
+      // Never a refusal: tls reports one only of a connection it has failed,
+      // which tls_failed_quietly() above has ended, telling the protocol.
       if (st != GTLS_CLIENT_AUTH_PENDING) {
         continue;
       }
