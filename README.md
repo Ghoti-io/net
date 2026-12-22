@@ -216,8 +216,13 @@ links with `pkg-config --cflags --libs ghoti.io-net-0`.
 - `check-edges`: the library includes and links nothing but its declared
   dependencies;
 - `examples`: the examples build;
-- `check-sanitizer-build`: the ASan+UBSan test programs build;
+- `check-sanitizer-build`: the ASan+UBSan and ThreadSanitizer test programs
+  build;
 - `fuzz-replay`: each fuzz harness replays its corpus;
+- `check-gate-tools`: what the heavier gates below are made of tells a fault
+  from none, and each fault planted for them has its place;
+- `check-fuzz-ub`: undefined behavior ends a fuzzing campaign (skipped, with a
+  message, where there is no clang);
 - `check-interop-anchors`: each defect planted for the interoperability check
   still applies to the source (no container is run);
 - `check-defects`: each planted defect turns the tests red
@@ -225,10 +230,24 @@ links with `pkg-config --cflags --libs ghoti.io-net-0`.
 - `check-defects-selftest`: the script behind `check-defects` fails when one
   does not.
 
-`make test-asan` and `make test-valgrind` run the tests under the sanitizers
-and Valgrind. `make fuzz` runs the harnesses `fuzz_net_stream` and
-`fuzz_net_proxy` as campaigns (it needs clang); `fuzz_net_tls` is only
-replayed, by `fuzz-replay`. `make check-interop` runs `examples/toyline`
+These run the same tests under an instrument, or look for what no test asks.
+They take longer, so `make test` leaves them out:
+
+| Target | What it does |
+| --- | --- |
+| `test-asan` | the tests under AddressSanitizer and UndefinedBehaviorSanitizer |
+| `test-valgrind` | the tests under Valgrind |
+| `test-tsan` | the tests under ThreadSanitizer; every Ghoti.io library in the prefix has to be built with it too, and the target names one that is not |
+| `check-alloc-sweep` | each fuzz corpus file once for every allocation made during it, with that one refused, and again with every later one refused too (glibc only) |
+| `fuzz` | each fuzz harness as a campaign of `FUZZ_TIME` seconds (it needs clang) |
+| `coverage` | the lines the tests run, and a list of those they do not |
+| `check-gate-plants` | for each gate above but `coverage`, planted faults it has to report (`GATE` names one gate) |
+
+Each runs every program to its end and names what failed; `TEST_ONLY` (or
+`SWEEP_ONLY`) then runs only that again, and `TEST_FILTER` is a googletest
+filter.
+
+`make check-interop` runs `examples/toyline`
 against `openssl s_client` and `gnutls-cli`, and `examples/dial` against
 `openssl s_server` and `gnutls-serv`, in containers (it needs podman, or the
 engine `$GHOTI_CONTAINER_ENGINE` names, and the pinned images), and `make

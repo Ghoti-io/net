@@ -51,6 +51,8 @@
  *                                   is done, the buffered count passes the
  *                                   bound by no more than the record framing
  *                                   of one bound's worth of records
+ *   output bound, measured at the   the same, from what the peer has read and
+ *   peer                            not from the connection's own count
  *
  * Copyright 2026 by Corey Pennycuff
  */
@@ -60,6 +62,7 @@
 #include <ghoti.io/net/net.h>
 
 #include "../../src/conn/conn_internal.h"
+#include "sweep.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -68,6 +71,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -98,8 +102,12 @@ std::vector<uint8_t> load(const char * name) {
                          "tests/data/tls/%s is missing\n", name);
     std::abort();
   }
-  return std::vector<uint8_t>(std::istreambuf_iterator<char>(f),
-      std::istreambuf_iterator<char>());
+  // Said one by one: the campaign's checks stop at a conversion nobody wrote.
+  std::vector<uint8_t> bytes;
+  for (std::istreambuf_iterator<char> at(f), end; at != end; ++at) {
+    bytes.push_back(static_cast<uint8_t>(*at));
+  }
+  return bytes;
 }
 
 // What every input shares: the certificates and keys.
@@ -239,6 +247,7 @@ struct Peer {
   bool failed = false;
   int flip = -1;
   bool make(bool with_cert) {
+    SweepPause own;
     gtls_context_config_default(&cfg);
     cfg.role = GTLS_ROLE_CLIENT;
     cfg.trust = pki().trust;
@@ -259,6 +268,7 @@ struct Peer {
     gtls_context_free(ctx);
   }
   void step(GNIO_Script * s, int64_t now, size_t cut) {
+    SweepPause own;
     if (!failed) {
       size_t len = 0;
       const uint8_t * r = gnio_script_received(s, &len);
@@ -456,6 +466,21 @@ void act(World & w, Input & in, uint8_t op) {
   }
 }
 
+// Gives everything but the connection back; nothing may be left.
+void finish(World & w) {
+  size_t outstanding = 0;
+  if (w.ep && gnio_tls_endpoint_destroy(w.ep, &outstanding) != GNIO_OK) {
+    broken("context released");
+  }
+  gnio_script_fetcher_destroy(w.fetcher);
+  gnio_script_destroy(w.script);
+  gnio_virtual_clock_destroy(w.vc);
+  if (gnio_budget_destroy(w.budget) != GNIO_OK) {
+    std::fprintf(stderr, "fuzz_net_tls: the budget still holds memory\n");
+    std::abort();
+  }
+}
+
 } // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
@@ -469,6 +494,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   GNIO_Limits limits;
   gnio_limits_default(&limits);
   limits.max_output_bytes = w.max_output;
+  // The wire, the clock, the fetcher and the peer are this harness's own.
+  auto own = std::make_unique<SweepPause>();
   if (gnio_budget_create(nullptr, 64u << 20, &w.budget) != GNIO_OK
       || gnio_virtual_clock_create(nullptr, 1000, 1700000000, &w.vc)
           != GNIO_OK
@@ -516,8 +543,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   ec.role = GTLS_ROLE_SERVER;
   ec.settings = &settings;
   ec.allocator = gnio_budget_allocator(w.budget);
+  own.reset();
   if (gnio_tls_endpoint_create(&ec, &w.ep) != GNIO_OK) {
-    std::abort();
+    if (!MemoryRefused() || w.ep) {
+      std::abort();
+    }
+    (void)gnio_tls_ref_release(w.trust);
+    finish(w);
+    return 0;
   }
   (void)gnio_tls_ref_release(w.trust);
 
@@ -525,7 +558,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   if (gnio_conn_create(gnio_budget_allocator(w.budget), &limits,
           gnio_script_transport(w.script), gnio_virtual_clock_clock(w.vc), &h,
           &w.proto, &w.conn) != GNIO_OK) {
-    std::abort();
+    if (!MemoryRefused() || w.conn) {
+      std::abort();
+    }
+    finish(w);
+    return 0;
   }
   w.proto.conn = w.conn;
   w.proto.max_output = w.max_output;
@@ -560,16 +597,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
   if (w.proto.ends != 1) {
     broken("end once");
   }
-  size_t outstanding = 0;
-  if (gnio_tls_endpoint_destroy(w.ep, &outstanding) != GNIO_OK) {
-    broken("context released");
-  }
-  gnio_script_fetcher_destroy(w.fetcher);
-  gnio_script_destroy(w.script);
-  gnio_virtual_clock_destroy(w.vc);
-  if (gnio_budget_destroy(w.budget) != GNIO_OK) {
-    std::fprintf(stderr, "fuzz_net_tls: the budget still holds memory\n");
-    std::abort();
-  }
+  finish(w);
   return 0;
 }

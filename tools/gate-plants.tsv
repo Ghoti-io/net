@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: LGPL-3.0-only
+# name	gate	with	file	find	put	says (see tools/check-gate-plants.py)
+asan-overflow	test-asan	TEST_ONLY=testInherit	src/inherit/inherit.c	char * v = a->malloc_fn(a->ctx, n);	char * v = a->malloc_fn(a->ctx, n - 1);	AddressSanitizer: heap-buffer-overflow
+asan-leak	test-asan	TEST_ONLY=testClock	src/clock/clock.c	  clock->allocator->free_fn(clock->allocator->ctx, clock);	  (void)clock;	LeakSanitizer: detected memory leaks
+ubsan-overflow	test-asan	TEST_ONLY=testClock	src/clock/clock.c	if (clock->unix_s >= 0 && seconds > (uint64_t)(INT64_MAX - clock->unix_s)) {	if (clock->unix_s < 0 && seconds > (uint64_t)INT64_MAX) {	runtime error: signed integer overflow
+valgrind-uninitialized	test-valgrind	TEST_ONLY=testClock	src/clock/clock.c	  clock->carry_ms = 0;\n  *out_clock = clock;	  *out_clock = clock;	uninitialised value
+valgrind-leak	test-valgrind	TEST_ONLY=testClock	src/clock/clock.c	  clock->allocator->free_fn(clock->allocator->ctx, clock);	  (void)clock;	definitely lost
+tsan-settings-unlocked	test-tsan	TEST_ONLY=testServer TEST_FILTER=ServerReconfigure.*	src/server/server.c	  lock(s);\n  *out = s->timeouts;\n  unlock(s);	  *out = s->timeouts;	ThreadSanitizer: data race
+fuzz-stream-leak	fuzz-run-net-stream	FUZZ_ARGS=-runs=0	src/conn/conn.c	  conn_free(c, c->hold);\n  c->hold = NULL;	  c->hold = NULL;	invariant: allocation not freed
+fuzz-proxy-guessed	fuzz-run-net-proxy	FUZZ_ARGS=-runs=0	src/proxy/proxy.c	    // Not a header, and never taken for a connection without one.\n    r = GNIO_ERR_FORMAT;	    r = NEED_MORE;	invariant: guessed
+fuzz-tls-end-twice	fuzz-run-net-tls	FUZZ_ARGS=-runs=0	src/conn/conn.c	    c->h.on_end(c, c->ctx, c->reason);\n  }	    c->h.on_end(c, c->ctx, c->reason);\n    if (c->tls_on) {\n      c->h.on_end(c, c->ctx, c->reason);\n    }\n  }	invariant: end once
+sweep-hold-leak	check-alloc-sweep	SWEEP_ONLY=net_tls	src/conn/conn.c	      if (r == GTLS_ERR_OOM) {\n        end_conn(c, GNIO_END_OOM);	      if (r == GTLS_ERR_OOM) {\n        c->hold = NULL;\n        end_conn(c, GNIO_END_OOM);	the budget still holds memory

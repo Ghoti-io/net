@@ -2127,6 +2127,42 @@ bound at small and large sizes and with ciphertext still held, garbage, a flippe
 callback, and a close, a shutdown, the deadline and an EOF during the
 handshake.
 
+## The heavier gates
+
+**One runner.** `tools/run-tests.py` runs the test programs under an
+instrument, several at once, each with a time limit, and all of them whatever
+the ones before did. A program that fails, crashes, hangs, runs no test or ends
+without a summary is a failure, and skipped tests are named.
+
+**ThreadSanitizer sees only what was built with it.** A race inside a library
+that was not is invisible, and the run would pass. So `make test-tsan` refuses
+to start while a Ghoti.io library the tests load has not been built with it. It
+runs every test, not a list of the ones that start threads.
+
+**The allocation sweep.** `make check-alloc-sweep` takes the fuzz corpora as
+scripted conversations: a file is what a peer sends, the time that passes and
+what the application calls. Each file runs once to count its allocations and
+then once for each of them, refused alone and refused with every later one. The
+refusals are made in `malloc` itself, so the libraries underneath are swept
+with this one. In every run the harness's invariants hold, nothing is left
+allocated, and no freed block is written to. It does not know what the peer
+should be told; the unit tests that refuse allocations say that.
+
+**A campaign can fail.** The fuzzers are built so that undefined behavior ends
+the run (`check-fuzz-ub` plants some). What a campaign finds goes under
+`build/`, never into the committed corpus.
+
+**Coverage lists what did not run**, line by line with its function. A line is
+to be classified by its file, function and text, so that an edit above it does
+not move the reason; then a line with no reason fails, and so does a reason
+that fits nothing. Until there is such a file the target reports and does not
+judge.
+
+**Each is shown to fail.** `tools/gate-plants.tsv` has a fault for each gate
+and the words the gate must say; `make check-gate-plants` plants them one at a
+time, after the unplanted tree has passed. They are apart from the plants of
+`check-defects` because ordinary tests do not see them.
+
 ## Plants
 
 A test is a gate only once it has been seen to fail. `tools/check-defects.sh`
