@@ -121,6 +121,9 @@ typedef struct GNIO_PoolTarget {
    * long as the pool remembers the target.
    */
   uint64_t hold_back_ms;
+  /** Places for this target, instead of the pool's GNIO_PoolConfig::max_per_key; 0 for
+   *  that. No part of what is compared, and kept as `hold_back_ms` is. */
+  size_t max_places;
 } GNIO_PoolTarget;
 
 /** @brief Why the pool asks for a connection to be closed. */
@@ -141,7 +144,12 @@ typedef enum GNIO_PoolUse {
    * behind it can be served before it. When the target has as many places as it may,
    * one of its idle ones is closed.
    */
-  GNIO_POOL_NEW
+  GNIO_POOL_NEW,
+  /**
+   * One that is open and has room now. None is opened for it: without one the outcome is
+   * ::GNIO_POOL_NONE. For a request that has another way to go.
+   */
+  GNIO_POOL_OPEN
 } GNIO_PoolUse;
 
 /** @brief What came of a wait. */
@@ -151,7 +159,8 @@ typedef enum GNIO_PoolOutcome {
    *  canceled, does not count: this one is given an attempt of its own then. */
   GNIO_POOL_FAILED,
   GNIO_POOL_TIMED_OUT, ///< No place came free in its time.
-  GNIO_POOL_DRAINING   ///< The pool gives out nothing more.
+  GNIO_POOL_DRAINING,  ///< The pool gives out nothing more.
+  GNIO_POOL_NONE       ///< With ::GNIO_POOL_OPEN: no place is open and has room.
 } GNIO_PoolOutcome;
 
 /**

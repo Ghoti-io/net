@@ -3285,8 +3285,15 @@ plant pool-key-partition src/pool/pool.c testPool \
 plant pool-key-cap src/pool/pool.c testPool \
   'Pool.WaitsInTurnAtTheCapForATarget' \
   'assert: tests/unit/test_pool.cpp: p.next() == "open P1 a.test for A, open P2 a.test for B"' \
-  '    if (hungry || k->count >= p->config.max_per_key' \
-  '    if (hungry || k->count > p->config.max_per_key'
+  '    if (hungry || w->use == GNIO_POOL_OPEN || k->count >= cap(k)' \
+  '    if (hungry || w->use == GNIO_POOL_OPEN || k->count > cap(k)'
+
+# A target's own cap is not looked at.
+plant pool-target-cap src/pool/pool.c testPool \
+  'Pool.ATargetMayHaveACapOfItsOwn' \
+  'assert: tests/unit/test_pool.cpp: p.next() == "open P1 a.test for A, open P2 a.test for B, open P3 a.test for C"' \
+  '  return k->target.max_places ? k->target.max_places : k->pool->config.max_per_key;' \
+  '  return k->pool->config.max_per_key;'
 
 # The pools together get a connection more than the total.
 plant pool-total-cap src/pool/pool.c testPool \
@@ -3431,6 +3438,24 @@ plant pool-new-reused src/pool/pool.c testPool \
   'assert: tests/unit/test_pool.cpp: p.next() == "D has P2, close P1 room, open P3 a.test for C, gone P1"' \
   '    if (use == GNIO_POOL_NEW && c->uses) {' \
   '    if (use == GNIO_POOL_NEW && !c) {'
+
+# A wait for an open connection has one opened for it.
+plant pool-open-opens src/pool/pool.c testPool \
+  'Pool.AWaitForAnOpenConnectionOpensNone' \
+  'assert: tests/unit/test_pool.cpp: p.next() == "A has none, empty"' \
+  '    if (!c && w->use == GNIO_POOL_OPEN) {' \
+  '    if (!c && !k) {' \
+  '    if (hungry || w->use == GNIO_POOL_OPEN || k->count >= cap(k)' \
+  '    if (hungry || k->count >= cap(k)'
+
+# A wait for an open connection waits behind one that nothing is free for.
+plant pool-open-waits src/pool/pool.c testPool \
+  'Pool.AWaitForAnOpenConnectionOpensNone' \
+  'assert: tests/unit/test_pool.cpp: p.next() == "C has none, open P1 a.test for B"' \
+  '      none = none || w->use == GNIO_POOL_ANY;' \
+  '      if (w->use == GNIO_POOL_ANY) {
+        break;
+      }'
 
 # No idle place makes room for a new one of the same target.
 plant pool-new-no-room src/pool/pool.c testPool \

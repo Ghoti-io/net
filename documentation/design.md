@@ -2151,7 +2151,9 @@ dial's pool key (scheme, host, port, TLS endpoint, the name TLS verifies, the ro
 partition of the caller's. The endpoint stands for the trust, the client certificate
 and the ALPN list. The partition is for what this library cannot see; a client that
 limits a request to public addresses puts the rule there, or the request could ride a
-connection that another made to a private one.
+connection that another made to a private one. A target may have a cap of its own
+(`max_places`) instead of the pool's `max_per_key`: connections that are kept for hours, as
+WebSockets are, need another number than those that requests share.
 
 **One place where callbacks are made.** Every call changes the books and asks for a turn,
 by one record posted to the loop, which allocates nothing. The turn alone calls back.
@@ -2164,7 +2166,9 @@ the same reason. A connection being opened belongs to the wait it was opened for
 that wait is served by one that came free earlier, the next wait gets it, and with none
 left it is idle, and closed like the others when its place is needed. A wait can ask for a
 connection that was never used, because a request made again after a kept connection had
-died must not be given the next dead one; those behind it are not held up. A failure is told to the wait it belongs to alone. The time a
+died must not be given the next dead one; those behind it are not held up. It can also ask for a
+connection that is open now or none (`GNIO_POOL_OPEN`), for a use that is only worth having as
+one more on a connection that is there. A failure is told to the wait it belongs to alone. The time a
 wait may take runs only while nothing is being opened for it, because the opening has
 its own.
 
@@ -2962,6 +2966,7 @@ rules out:
 | `pool-key-parts` | a request rides a connection of another scheme or TLS endpoint | `Pool.KeepsTargetsApart` |
 | `pool-key-partition` | a request rides a connection that the caller's partition keeps from it | `Pool.KeepsTargetsApart` |
 | `pool-key-cap` | a target gets a connection more than its cap | `Pool.WaitsInTurnAtTheCapForATarget` |
+| `pool-target-cap` | a target's own cap is not looked at | `Pool.ATargetMayHaveACapOfItsOwn` |
 | `pool-total-cap` | the pools together get a connection more than the total | `Pool.PoolsShareATotalAndTakeTurns` |
 | `pool-last-come-first` | the newest wait is served first | `Pool.WaitsInTurnAtTheCapForATarget` |
 | `pool-closing-given` | a connection that was asked to close is given out | `PoolWalk.KeepsItsPromisesAtRandom` |
@@ -2982,6 +2987,8 @@ rules out:
 | `pool-closing-uncounted` | a connection being closed no longer counts, though its socket is open | `Pool.AConnectionBeingClosedStillCounts` |
 | `pool-drain-keeps-opening` | a drain leaves a connection being opened | `Pool.DrainsWhenWhatIsInUseHasEnded` |
 | `pool-new-reused` | a wait for a new connection is given one that was used | `Pool.AWaitForANewConnectionGetsNoOther` |
+| `pool-open-opens` | a wait for an open connection has one opened for it | `Pool.AWaitForAnOpenConnectionOpensNone` |
+| `pool-open-waits` | a wait for an open connection waits behind one that nothing is free for | `Pool.AWaitForAnOpenConnectionOpensNone` |
 | `pool-new-no-room` | no idle place makes room for a new one of the same target | `Pool.AWaitForANewConnectionGetsNoOther` |
 | `pool-new-behind-hungry` | a wait the total holds up holds up the closing a later one needs | `Pool.ANewConnectionGetsItsPlaceWhateverTheTotalSays` |
 | `pool-unwanted-kept` | a connection being opened for nobody keeps its place from the others | `Pool.WhatNobodyWaitsForAnyMoreMakesRoom` |

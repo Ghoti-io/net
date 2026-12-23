@@ -511,6 +511,11 @@ static uint32_t hash_of(const GNIO_PoolTarget * t) {
   return mix(h, &t->dial.port, sizeof t->dial.port);
 }
 
+/* How many places a target may have. */
+static size_t cap(const Key * k) {
+  return k->target.max_places ? k->target.max_places : k->pool->config.max_per_key;
+}
+
 static bool same_target(const GNIO_PoolTarget * a, const GNIO_PoolTarget * b) {
   return gnio_pool_key_equal(&a->dial, &b->dial)
       && a->partition_len == b->partition_len
@@ -634,12 +639,17 @@ static GNIO_PoolPlace * best(const Key * k, GNIO_PoolUse use, uint64_t now) {
 static void match(GNIO_Pool * p, Key * k, uint64_t now) {
   GNIO_PoolPlace * c;
   GNIO_PoolWait * w = k->waits;
+  bool none = false; // for one that takes any, so nor for another
   while (w) {
-    c = best(k, w->use, now);
+    c = none ? NULL : best(k, w->use, now);
+    if (!c && w->use == GNIO_POOL_OPEN) {
+      tell(p, w, GNIO_POOL_NONE, NULL, GNIO_OK);
+      w = k->waits;
+      none = false;
+      continue;
+    }
     if (!c) {
-      if (w->use != GNIO_POOL_NEW) {
-        break; // nor is there one for those after it
-      }
+      none = none || w->use == GNIO_POOL_ANY;
       w = w->next;
       continue;
     }
@@ -746,13 +756,14 @@ static void open_more(GNIO_Pool * p, uint64_t now) {
   while (w) {
     Key * k = w->key;
     GNIO_PoolPlace * old = NULL;
-    if (w->use == GNIO_POOL_NEW && k->count >= p->config.max_per_key
+    if (w->use == GNIO_POOL_NEW && k->count >= cap(k)
         && (old = spare(k)) != NULL) {
       ask_to_close(old, GNIO_POOL_CLOSE_ROOM);
       w = p->loose;
       continue;
     }
-    if (hungry || k->count >= p->config.max_per_key
+    // One for GNIO_POOL_OPEN came during this turn, and is told in the next round.
+    if (hungry || w->use == GNIO_POOL_OPEN || k->count >= cap(k)
         || (k->connecting && !k->single && now < k->held_until)) {
       w = w->loose_next;
       continue;
@@ -830,7 +841,7 @@ static uint64_t wakeup(const GNIO_Pool * p, uint64_t now) {
   for (const GNIO_PoolWait * w = p->loose; w; w = w->loose_next) {
     at = w->deadline < at ? w->deadline : at;
     if (w->key->connecting && !w->key->single && w->key->held_until > now
-        && w->key->count < p->config.max_per_key && w->key->held_until < at) {
+        && w->key->count < cap(w->key) && w->key->held_until < at) {
       at = w->key->held_until;
     }
   }
@@ -1096,7 +1107,7 @@ GNIO_Result gnio_pool_acquire(GNIO_Pool * p, const GNIO_PoolTarget * target,
     *out_wait = NULL;
   }
   if (!p || !target || !target->dial.scheme || !fn
-      || (use != GNIO_POOL_ANY && use != GNIO_POOL_NEW)
+      || (unsigned)use > GNIO_POOL_OPEN
       || (target->partition_len && !target->partition)) {
     return GNIO_ERR_INVALID;
   }

@@ -73,6 +73,7 @@ struct Pool {
   GNIO_Result begin = GNIO_OK;
   bool ends_at_once = true;
   uint64_t hold_back = 0;
+  size_t max_places = 0;
 
   static std::string name(GNIO_PoolPlace * c) {
     return c ? "P" + std::to_string(
@@ -148,6 +149,7 @@ struct Pool {
     GNIO_PoolTarget t = poolwalk::target(0);
     std::strcpy(t.dial.host, host);
     t.hold_back_ms = hold_back;
+    t.max_places = max_places;
     names.emplace_back(this, who);
     GNIO_PoolWait * w = nullptr;
     EXPECT_EQ(gnio_pool_acquire(
@@ -162,6 +164,7 @@ struct Pool {
                             + (r == GNIO_ERR_OOM ? "OOM"
                                     : r == GNIO_ERR_REFUSED ? "REFUSED" : "?")
                         : o == GNIO_POOL_TIMED_OUT ? " timed out"
+                        : o == GNIO_POOL_NONE      ? " has none"
                                                    : " drained";
                     n->first->said.push_back(s);
                   },
@@ -341,6 +344,22 @@ TEST(Pool, WaitsInTurnAtTheCapForATarget) {
   EXPECT_EQ(p.next(), "D has P1") << "the one used last goes first";
 }
 
+TEST(Pool, ATargetMayHaveACapOfItsOwn) {
+  Total total(10);
+  Clock clock;
+  Pool p(total, clock, [](GNIO_PoolConfig & c) { c.max_per_key = 2; });
+  p.max_places = 3;
+  for (const char * who : {"A", "B", "C", "D"}) {
+    p.ask(who);
+  }
+  EXPECT_EQ(p.next(),
+      "open P1 a.test for A, open P2 a.test for B, open P3 a.test for C");
+  p.max_places = 1;
+  p.ask("E", "b.test");
+  p.ask("F", "b.test");
+  EXPECT_EQ(p.next(), "open P4 b.test for E");
+}
+
 TEST(Pool, AnEarlierConnectionThatComesFreeIsUsedFirst) {
   Total total(10);
   Clock clock;
@@ -417,6 +436,30 @@ TEST(Pool, AWaitForANewConnectionGetsNoOther) {
   (void)gnio_pool_opened(p.at(3), 1);
   EXPECT_EQ(p.next(), "C has P3");
   EXPECT_EQ(p.stats().reused, 1u);
+}
+
+TEST(Pool, AWaitForAnOpenConnectionOpensNone) {
+  Total total(10);
+  Clock clock;
+  Pool p(total, clock);
+  const auto open = [&](const char * who) {
+    p.ask(who, "a.test", GNIO_NEVER, GNIO_OK, GNIO_POOL_OPEN);
+  };
+  open("A");
+  EXPECT_EQ(p.next(), "A has none, empty");
+  p.ask("B");
+  open("C");
+  EXPECT_EQ(p.next(), "C has none, open P1 a.test for B");
+  open("D");
+  EXPECT_EQ(p.next(), "D has none") << "one that is being opened is not open";
+  (void)gnio_pool_opened(p.at(1), 2);
+  open("E");
+  open("F");
+  EXPECT_EQ(p.next(), "B has P1, E has P1, F has none");
+  p.ask("G");
+  open("H");
+  EXPECT_EQ(p.next(), "H has none, open P2 a.test for G")
+      << "nor does it wait behind one that does";
 }
 
 TEST(Pool, ANewConnectionGetsItsPlaceWhateverTheTotalSays) {
@@ -727,6 +770,8 @@ TEST(Pool, RefusesWhatMakesNoSense) {
   EXPECT_EQ(gnio_pool_release(c1), GNIO_ERR_INVALID) << "no use to end";
   p.turn();
   EXPECT_EQ(gnio_pool_cancel(nullptr), GNIO_ERR_INVALID);
+  p.ask("B", "a.test", GNIO_NEVER, GNIO_ERR_INVALID,
+      static_cast<GNIO_PoolUse>(GNIO_POOL_OPEN + 1));
   EXPECT_EQ(gnio_pool_destroy(p.p), GNIO_ERR_REFUSED);
 }
 
