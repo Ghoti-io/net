@@ -4127,6 +4127,55 @@ plant unsent-change-ignored src/server/server.c testServer \
   '  st.max_unsent_bytes = s->limits.max_unsent_bytes;' \
   '  st.max_unsent_bytes = s->config.limits.max_unsent_bytes;'
 
+# What the system holds unread is not looked at after a read: a buffer grows
+# with its reader's speed, and a pause leaves it to the peer to fill.
+plant unread-unbounded src/server/link.c testServer \
+  'ServerUnread.WhatTheSystemHoldsForAPausedUploadIsBounded' \
+  'assert: tests/unit/test_server.cpp: Value of: one.settled()' \
+  '    bound_unread(link);
+    link->rx_len' \
+  '    link->rx_len'
+
+# A size near the bound is taken for settled and the system goes on.
+plant unread-size-not-kept src/server/link.c testServer \
+  'ServerUnread.ASizeNearTheBoundIsKept' \
+  'assert: tests/unit/test_server.cpp: Value of: one.settled()' \
+  '  return setsockopt(fd, SOL_SOCKET, SO_BUF_LOCK, &which, sizeof which) == 0;' \
+  '  (void)fd;
+  (void)which;
+  return true;'
+
+# A zeroed bound is taken for none.
+plant unread-zero-is-none src/server/link.c testServer \
+  'ServerUnread.WhatTheSystemHoldsForAPausedUploadIsBounded' \
+  'assert: tests/unit/test_server.cpp: Value of: one.settled()' \
+  '    link->max_unread_bytes = defaults.max_unread_bytes;' \
+  '    return;'
+
+# A bound under the size a buffer starts with waits for a first read.
+plant unread-start-unbounded src/server/link.c testServer \
+  'ServerUnread.ASmallBoundHoldsFromTheStart' \
+  'assert: tests/unit/test_server.cpp: one.size() == 48 * 1024u' \
+  '    link->max_unread_bytes = 0;
+  }
+  bound_unread(link);' \
+  '    link->max_unread_bytes = 0;
+  }'
+
+# A dialed connection is given no bound.
+plant unread-unbounded-dialed src/server/link.c testDial_loop \
+  'DialLoop.ADialedConnectionBoundsWhatTheSystemHoldsUnread' \
+  'assert: tests/unit/test_dial_loop.cpp: sockets_at(port, true).most_unread == 48 * 1024' \
+  '  link->max_unread_bytes = limits->max_unread_bytes;' \
+  ''
+
+# A changed bound is not a new connection's.
+plant unread-change-ignored src/server/server.c testServer \
+  'ServerUnread.AChangedBoundIsANewConnections' \
+  'assert: tests/unit/test_server.cpp: one.size() == 48 * 1024u' \
+  '  st.max_unread_bytes = s->limits.max_unread_bytes;' \
+  '  st.max_unread_bytes = s->config.limits.max_unread_bytes;'
+
 # A listener asked to close goes on accepting.
 plant listener-close-not-posted src/server/server.c testServer \
   'ListenerClose.ItsConnectionsGoOnAndSoDoTheOtherListeners' \

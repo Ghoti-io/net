@@ -43,6 +43,10 @@
  * ::GNIO_ERR_CANCELLED).
  */
 
+#ifdef __linux__
+#define _DEFAULT_SOURCE // SO_BUF_LOCK, which the C library keeps from strict C
+#endif
+
 #include <ghoti.io/net/macros.h>
 
 #include <ghoti.io/cutil/clock.h>
@@ -58,6 +62,7 @@
 #include <string.h>
 
 #ifdef __linux__
+#include <linux/socket.h>
 #include <linux/sockios.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -104,6 +109,7 @@ struct GNIO_Link {
   size_t hold_bytes;
   size_t max_output_bytes;
   uint64_t max_unsent_bytes;
+  uint64_t max_unread_bytes; // 0 once there is nothing left to bound
   uint64_t proxy_until; // monotonic ms
   uint64_t accepted_ms;  // monotonic ms: the TLS handshake's time runs from here
   uint64_t handshake_ms;
@@ -174,6 +180,73 @@ static void l_free_link(GNIO_Link * link) {
   l_free(link->alloc, link);
 }
 
+/* ---- What the system holds unread ----------------------------------------- */
+
+#ifdef __linux__
+/* Keep the receive buffer at the size it has. Linux 5.14. */
+static bool keep_receive_buffer(int fd) {
+#ifdef SO_BUF_LOCK
+  int which = SOCK_RCVBUF_LOCK;
+  return setsockopt(fd, SOL_SOCKET, SO_BUF_LOCK, &which, sizeof which) == 0;
+#else
+  (void)fd;
+  return false;
+#endif
+}
+#endif
+
+/*
+ * Bound what the system holds of the connection's input unread. Linux sizes a
+ * TCP socket's receive buffer by how fast its owner has read (tcp_rmem, to
+ * megabytes), and one that then stops reading leaves it all for the peer to
+ * fill, outside the budget. The system sizes it here too, for as long as it is
+ * well under the bound: an SO_RCVBUF from the start would give a buffer of the
+ * bound to a peer that nobody reads. Past half the bound the size is kept, and
+ * past the bound it is set back to it.
+ *
+ * The buffer grows while its owner reads, so this is looked at after each read,
+ * and the last read before a pause has been looked at when the pause begins.
+ *
+ * SO_RCVBUF is given half of what it is to be, since the system doubles it for
+ * its own overhead, and may give less (net.core.rmem_max). That is why a size
+ * within the bound is kept and not set.
+ */
+static void bound_unread(GNIO_Link * link) {
+#ifdef __linux__
+  const uint64_t most = link->max_unread_bytes;
+  if (most == 0) {
+    return;
+  }
+  const int fd = (int)gcu_socket_native(link->sock);
+  int size = 0;
+  socklen_t len = sizeof size;
+  if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, &len) != 0
+      || (uint64_t)size <= most / 2) {
+    return;
+  }
+  if ((uint64_t)size > most || !keep_receive_buffer(fd)) {
+    int half = (int)(most / 2);
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &half, sizeof half);
+  }
+  link->max_unread_bytes = 0; // the system no longer changes it
+#else
+  (void)link;
+#endif
+}
+
+/* The same as the connection begins: a bound under the size a buffer starts
+ * with holds from there. */
+static void bound_unread_start(GNIO_Link * link) {
+  if (link->max_unread_bytes == 0) {
+    GNIO_Limits defaults;
+    gnio_limits_default(&defaults);
+    link->max_unread_bytes = defaults.max_unread_bytes;
+  } else if (link->max_unread_bytes > INT32_MAX) {
+    link->max_unread_bytes = 0;
+  }
+  bound_unread(link);
+}
+
 GNIO_Link * gnio_link_create(GNIO_Server * s, const GNIO_LinkStart * st) {
   const GNIO_Allocator * a = s->alloc;
   GNIO_Link * link = a->malloc_fn(a->ctx, sizeof *link);
@@ -203,6 +276,7 @@ GNIO_Link * gnio_link_create(GNIO_Server * s, const GNIO_LinkStart * st) {
   link->hold_bytes = st->hold_bytes;
   link->max_output_bytes = st->max_output_bytes;
   link->max_unsent_bytes = st->max_unsent_bytes;
+  link->max_unread_bytes = st->max_unread_bytes;
   link->proxy_until = GNIO_NEVER;
   link->timer_at = GNIO_NEVER;
   link->accepted_ms = now_ms();
@@ -641,6 +715,8 @@ GNIO_Result gnio_link_attach(const GNIO_Transport * transport,
   }
   link->max_unsent_bytes = limits->max_unsent_bytes;
   bound_unsent(link);
+  link->max_unread_bytes = limits->max_unread_bytes;
+  bound_unread_start(link);
   link->clock = clock;
   link->conn = conn;
   GNIO_ConnDriver d;
@@ -869,6 +945,7 @@ static void post_done(GCU_Loop_Op * op, void * ud) {
   }
   link->rx = stopping ? NULL : l_alloc(link, cap);
   link->rx_cap = cap;
+  bound_unread_start(link);
   if (stopping) {
     gnio_server_count(s,
         &s->counts.refused_stopping);
@@ -893,6 +970,7 @@ static void read_done(GCU_Loop_Op * op, void * ud) {
   link_enter(link);
   GCU_Loop_Result st = op->result.status;
   if (st == GCU_LOOP_OK && op->result.bytes > 0) {
+    bound_unread(link);
     link->rx_len += op->result.bytes;
   } else if (st == GCU_LOOP_OK) {
     link->rx_status = GNIO_IO_EOF;

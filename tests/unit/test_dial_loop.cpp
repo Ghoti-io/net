@@ -259,12 +259,13 @@ TEST(DialLoop, ADialedConnectionsDeadlinePasses) {
 }
 
 // How many connected sockets of this process have `port` at the end asked for,
-// how many of those send small writes at once, and the most output the system
-// holds unsent for one of them.
+// how many of those send small writes at once, the most output the system
+// holds unsent for one of them, and its largest receive buffer.
 struct SocketsAt {
   int found = 0;
   int no_delay = 0;
   int most_unsent = 0;
+  int most_unread = 0;
 };
 static SocketsAt sockets_at(uint16_t port, bool peer) {
   SocketsAt n;
@@ -302,6 +303,10 @@ static SocketsAt sockets_at(uint16_t port, bool peer) {
     EXPECT_EQ(
         getsockopt(s, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &unsent, &unsent_len), 0);
     n.most_unsent = std::max(n.most_unsent, unsent);
+    int unread = 0;
+    Length unread_len = sizeof unread;
+    EXPECT_EQ(getsockopt(s, SOL_SOCKET, SO_RCVBUF, &unread, &unread_len), 0);
+    n.most_unread = std::max(n.most_unread, unread);
 #endif
   }
   return n;
@@ -372,9 +377,34 @@ TEST(DialLoop, BothEndsBoundWhatTheSystemHoldsUnsent) {
     }));
   }
 }
+
+// The same for a dialed connection's input: a bound under the size a buffer
+// starts with is seen at once, and the accepted end keeps its own.
+TEST(DialLoop, ADialedConnectionBoundsWhatTheSystemHoldsUnread) {
+  NEEDS_A_LOOP();
+  Loop loop;
+  EchoServer server(loop);
+  uint16_t port = server.listen("127.0.0.1");
+  ASSERT_NE(port, 0);
+  GNIO_DialerConfig config;
+  gnio_dialer_config_default(&config);
+  config.limits.max_unread_bytes = 48 * 1024;
+  Dialer dialer(loop, &config);
+  Client c;
+  ASSERT_EQ(dialer.dial(c, address("127.0.0.1", port)), GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return c.calls; }));
+  ASSERT_EQ(c.result, GNIO_OK);
+  echo_once(loop, c, "x");
+  EXPECT_EQ(sockets_at(port, true).most_unread, 48 * 1024);
+  EXPECT_GT(sockets_at(port, false).most_unread, 48 * 1024);
+  c.destroy();
+}
 #else
 TEST(DialLoop, BothEndsBoundWhatTheSystemHoldsUnsent) {
   GTEST_SKIP() << "TCP_NOTSENT_LOWAT and what is unsent are Linux's";
+}
+TEST(DialLoop, ADialedConnectionBoundsWhatTheSystemHoldsUnread) {
+  GTEST_SKIP() << "a receive buffer's size is told and kept on Linux alone";
 }
 #endif
 

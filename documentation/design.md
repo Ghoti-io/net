@@ -241,6 +241,7 @@ of a connection (see *Deadlines and progress*).
 | `hold_bytes` | 16 KiB | connections | The holding read (see *Streams*): 2^14 bytes is the largest TLS record's plaintext (RFC 8446, section 5.1), so a paused protocol never holds less than a whole record, and 10,000 paused connections hold about 156 MiB |
 | `max_output_bytes` | 64 KiB | connections | The output a connection holds for a peer that has not taken it: a hard bound, since a write past it is refused whole. The protocols above write in units far smaller than a flow-control window: a TLS 1.3 record is at most 2^14 + 256 bytes after its 5-byte header (RFC 8446, section 5.2), and an HTTP/2 frame at most 16,384 bytes of payload by default (RFC 9113, section 4.2, `SETTINGS_MAX_FRAME_SIZE`) after its 9-byte header; an HTTP/2 sender writes its window as a series of frames, never at once. The bound must take one whole unit after a drain, about 16.3 KiB; 64 KiB takes three whole TLS records (3 x 16,645 bytes) with room to spare, so a protocol can queue the next record while the last is still being taken, without waiting on `on_drain` for each. Beyond that a larger buffer adds no throughput (the operating system's send buffer is behind it, as large as `max_unsent_bytes` lets it be) and only lets a peer that does not read pin more memory. `gnio_conn_output_room` tells a protocol how much the next write may hold |
 | `max_unsent_bytes` | 128 KiB | listeners, the dialer | What the operating system may hold of a connection's output that it has not sent (see *What the system holds unsent* under *Streams*). Two of the largest segments Linux builds (64 KiB), so that one is ready while the next is on its way. It took no throughput from a client that reads, at any round trip measured; a client that does not read holds about 190 KiB of the system's memory with it and 2.5 MiB without |
+| `max_unread_bytes` | 2 MiB | listeners, the dialer | The receive buffer the operating system may give a connection, and so the input it can hold that nobody has read (see *What the system holds unread* under *Streams*). The octets are about two thirds of it, 1.4 MiB, and a connection takes at most that in a round trip: 100 Mbit/s over 100 ms, a gigabit over 10 ms. The system starts at 128 KiB and gives more only to a connection that reads fast, so this is what one costs that did and then stopped; unbounded it was up to 32 MiB |
 | `budget_bytes` | 512 MiB | the budget | Bounds everything a server holds (see *Memory*): room for the holding buffers of 10,000 paused connections (about 156 MiB) beside the read and write buffers their socket transports keep (`hold_bytes` each at the defaults, about 312 MiB together). Together that is past the pressed share (448 MiB), and TLS state and queued output come on top, so with every connection paused on a full buffer the budget and not `max_connections` is what stops new ones. It stays well inside a small host's memory |
 | `budget_pressure_permille` | 875 | listeners | The share of the budget at which the server is pressed and refuses new connections (see *Memory*): seven-eighths leaves 64 MiB of the default budget for the connections already admitted to finish their work, which is what frees memory. A share rather than a fixed reserve, so that it scales with any budget: a fixed 64 MiB reserve would leave a budget of 64 MiB or less pressed from the start. 1 to 1000, 0 selecting 875; 1000 is pressed only when full |
 | `max_dial_lookups` | 256 | the dialer | Lookups in flight at once on one dialer. A lookup of the system resolver is two of cutil's, so the resolver the dialer makes has its `max_queued` raised to twice this, and every one can wait; it is where a resolver that dials by name from its own completions ends (see *Dialing*) |
@@ -418,8 +419,47 @@ byte.
   reported writable, not how much a write takes, and cutil has no event loop
   there to run a listener or a dialer on.
 
-  What the system holds *received* for a connection that has paused reading is
-  its own limit's (`tcp_rmem`), and is not in the budget either.
+- **What the system holds unread is bounded.** What a peer sends to a connection
+  that is not reading waits in the socket's receive buffer, which no allocator
+  of the process sees. Linux starts it at 128 KiB, and a peer that is never read
+  gets no more. But it sizes the buffer by what its owner reads in a round trip,
+  up to `tcp_rmem`'s third figure (6 MiB, or 32 MiB on newer kernels), and keeps
+  the size when the reading stops: a client that uploads fast, then asks for
+  something and does not read the answer, has 12 to 32 MiB held for it. On
+  loopback too, where bursts 50 ms apart are taken for a long path.
+
+  So the buffer's size is looked at after each read. Under half of
+  `max_unread_bytes` the system goes on sizing it. Past half it is kept as it is
+  (`SO_BUF_LOCK`, Linux 5.14), and a size that has jumped past the bound is set
+  to it with `SO_RCVBUF`, which also ends the system's sizing. A window already
+  offered is not taken back: what arrives of it beyond the new size is dropped
+  and sent again, once in the connection's life. `SO_RCVBUF` gives no more than
+  twice `net.core.rmem_max`, which many systems have at 208 KiB, so there a
+  buffer that jumped is left with 416 KiB.
+
+  The other ways were measured with one upload on Linux 7 through a device that
+  delays each packet (9,000 octets, none lost), in megabytes a second, the median
+  of three, and the most the system then held for the paused connection:
+
+  | | none | from the start, 2 MiB | past 512 KiB | past 1 MiB | past 2 MiB | past 4 MiB | at each pause, 128 KiB |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 10 ms round trip | 319 | 8.5 | 31 | 64 | 125 | 214 | 323 |
+  | 50 ms round trip | 76 | 1.8 | 7.2 | 15 | 29 | 58 | 75 |
+  | held | 29 MiB | 2 MiB | 512 KiB | 1 MiB | 2 MiB | 4 MiB | 130 to 600 KiB |
+
+  `SO_RCVBUF` from the start gives every connection the whole bound, read or
+  not, and set on an accepted socket it leaves the window at what the handshake
+  offered. Set at each pause and undone after it, it costs a steady upload
+  nothing, but what is dropped then is found again by the peer's retransmission
+  timer: reading came back 1.5 to 9 seconds late, and it does not free what was
+  already waiting. `TCP_WINDOW_CLAMP` bounded nothing: the system moves the clamp
+  when it next sizes the buffer, and set again after each read the buffer still
+  grew to 7 MiB and more. A size kept rather than set can be as low as half the
+  bound, and so can the throughput.
+
+  Windows sizes its receive window too, does not tell its size, and takes a size
+  only as `SO_RCVBUF`, the way that costs most here; nothing is set there, and
+  what it holds was not measured.
 - **Callbacks are never nested.** Callbacks run only from the outermost call
   into the connection; a protocol that writes, pauses, resumes or closes from
   inside one changes state, and the connection acts on it after the callback
@@ -2387,6 +2427,12 @@ rules out:
 | `prefix-host-bits-dropped` | bits beyond a prefix's length are dropped | `Prefix.RefusesBitsBeyondTheLength` |
 | `prefix-leading-zero` | a number with a leading zero is read as decimal | `Prefix.RefusesALeadingZero` |
 | `prefix-mapped-taken` | a prefix of IPv4-mapped addresses is taken, and matches no IPv4 client | `Prefix.RefusesAnIpv4PrefixInAnIpv6Spelling` |
+| `unread-unbounded` | the size of the receive buffer is not looked at after a read | `ServerUnread.WhatTheSystemHoldsForAPausedUploadIsBounded` |
+| `unread-size-not-kept` | a size near the bound is not kept, and the system goes on from it | `ServerUnread.ASizeNearTheBoundIsKept` |
+| `unread-zero-is-none` | a zeroed `max_unread_bytes` is no bound | `ServerUnread.WhatTheSystemHoldsForAPausedUploadIsBounded` |
+| `unread-start-unbounded` | a bound under the size a buffer starts with waits for a first read | `ServerUnread.ASmallBoundHoldsFromTheStart` |
+| `unread-unbounded-dialed` | a dialed connection has no bound | `DialLoop.ADialedConnectionBoundsWhatTheSystemHoldsUnread` |
+| `unread-change-ignored` | a new connection keeps the bound the server was made with | `ServerUnread.AChangedBoundIsANewConnections` |
 | `loop-detached-from-on-closed` | a loop is detached, and freed, from inside `on_closed` in the middle of its destroy | `ListenerClosed.ALoopIsNotDetachedFromInsideIt` |
 | `on-closed-not-marked` | the same, for a listener told as closed by its last connection | `ListenerClosed.ALoopIsNotDetachedFromInsideItAfterAConnection` |
 | `loop-read-after-on-stopped` | a drained loop is read after `on_stopped`, which may have detached it | `ListenerClosed.ALoopDetachedFromOnStoppedIsNotUsedAfter` |

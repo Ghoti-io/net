@@ -71,6 +71,7 @@ void gnio_limits_default(GNIO_Limits * limits) {
   limits->hold_bytes = 16u * 1024u;
   limits->max_output_bytes = 64u * 1024u;
   limits->max_unsent_bytes = 128u * 1024u;
+  limits->max_unread_bytes = 2u * 1024u * 1024u;
   limits->budget_bytes = (uint64_t)512u * 1024u * 1024u;
   limits->budget_pressure_permille = 875;
   limits->max_dial_lookups = 256;

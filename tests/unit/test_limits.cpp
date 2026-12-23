@@ -16,7 +16,7 @@
 // Every field is a uint64_t, so the struct has no padding and these sizes say
 // how many fields there are. A field added without a line below changes the
 // size and fails to compile here, which is what keeps the next test complete.
-static_assert(sizeof(GNIO_Limits) == 11 * sizeof(uint64_t),
+static_assert(sizeof(GNIO_Limits) == 12 * sizeof(uint64_t),
     "GNIO_Limits gained or lost a field: update LimitsDefault below");
 static_assert(sizeof(GNIO_Timeouts) == 5 * sizeof(uint64_t),
     "GNIO_Timeouts gained or lost a field: update TimeoutsDefault below");
@@ -33,6 +33,7 @@ TEST(LimitsDefault, EveryFieldHoldsTheAcceptedDefault) {
   EXPECT_EQ(limits.hold_bytes, 16u * 1024u);
   EXPECT_EQ(limits.max_output_bytes, 64u * 1024u);
   EXPECT_EQ(limits.max_unsent_bytes, 128u * 1024u);
+  EXPECT_EQ(limits.max_unread_bytes, 2u * 1024u * 1024u);
   EXPECT_EQ(limits.budget_bytes, 512ull * 1024u * 1024u);
   EXPECT_EQ(limits.budget_pressure_permille, 875u);
   EXPECT_EQ(limits.budget_pressure_permille,

@@ -150,6 +150,23 @@ typedef struct {
    * nothing. 128 KiB.
    */
   uint64_t max_unsent_bytes;
+  /**
+   * The size of the receive buffer the operating system may give one
+   * connection, and so what it holds of input that the connection has not read
+   * (read by the listener and the dialer). It is the size as `SO_RCVBUF`
+   * reads back: the system's memory, of which the octets are about two thirds
+   * or less. The system sizes the buffer by how fast the connection reads, as
+   * it does by itself, and once that has passed half the bound the size is
+   * settled, never above the bound. So a connection takes at most about two
+   * thirds of the bound in each round trip. A buffer that grew past the bound
+   * between two reads is set back, and then `net.core.rmem_max` can make it
+   * smaller than the bound: a host that takes large uploads over long paths
+   * sets that to half the bound or more. 0 selects the default, so a zeroed
+   * field (a struct from before this field existed) is bounded; a value past
+   * `INT32_MAX` sets nothing and leaves the system's own limits. Linux;
+   * elsewhere it sets nothing. 2 MiB.
+   */
+  uint64_t max_unread_bytes;
   /** The memory budget shared by everything a server holds, in bytes; see
    *  gnio_budget_create(). 512 MiB. */
   uint64_t budget_bytes;

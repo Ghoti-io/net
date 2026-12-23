@@ -64,6 +64,9 @@ static bool client_connect_reset_error() {
 #include <cerrno>
 #include <fcntl.h>
 #include <netinet/in.h>
+#ifdef __linux__
+#include <linux/socket.h>
+#endif
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
@@ -915,6 +918,240 @@ TEST(ServerUnsent, AChangedBoundIsANewConnections) {
 }
 TEST(ServerUnsent, ABoundPastTheOptionsLeavesTheSystemsOwn) {
   GTEST_SKIP() << "TCP_NOTSENT_LOWAT and what is unsent are Linux's";
+}
+#endif // __linux__
+
+/* ---- What the system holds unread ---------------------------------------------- */
+
+#ifdef __linux__
+namespace {
+
+const uint64_t MiB = 1024 * 1024;
+
+// The sizes a socket's receive buffer starts with and grows to on this host.
+struct ReceiveSizes {
+  uint64_t least = 0;
+  uint64_t first = 0;
+  uint64_t most = 0;
+  ReceiveSizes() {
+    std::ifstream f("/proc/sys/net/ipv4/tcp_rmem");
+    f >> least >> first >> most;
+  }
+};
+
+// A client that uploads in bursts, which the system takes for a long path and
+// gives a larger and larger receive buffer. The server reads all of it, and
+// drops what it cannot echo: the client reads nothing.
+struct Upload {
+  Client c;
+  TestLoop * loop = nullptr;
+  int end = -1; // the server's socket
+  uint64_t sent = 0;
+
+  void connect(Fixture & f, TestLoop * t, const GCU_Socket_Address & a) {
+    loop = t;
+    const size_t before = f.accepted();
+    ASSERT_TRUE(c.connect_to(a));
+    ASSERT_TRUE(f.wait_accepted(before + 1));
+    ASSERT_EQ(fcntl(c.fd, F_SETFL, fcntl(c.fd, F_GETFL) | O_NONBLOCK), 0);
+    sockaddr_in mine{};
+    socklen_t len = sizeof mine;
+    ASSERT_EQ(getsockname(c.fd, reinterpret_cast<sockaddr *>(&mine), &len), 0);
+    for (int fd = 0; fd < 4096 && end < 0; fd++) {
+      sockaddr_in far_end{};
+      len = sizeof far_end;
+      if (getpeername(fd, reinterpret_cast<sockaddr *>(&far_end), &len) == 0
+          && far_end.sin_family == AF_INET
+          && far_end.sin_port == mine.sin_port) {
+        end = fd;
+      }
+    }
+    ASSERT_GE(end, 0);
+  }
+
+  // As much as the system takes now.
+  void burst() {
+    static const std::vector<char> piece(256 * 1024, 'u');
+    ssize_t n = 0;
+    while ((n = send(c.fd, piece.data(), piece.size(), MSG_NOSIGNAL)) > 0) {
+      sent += static_cast<uint64_t>(n);
+    }
+    EXPECT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK) << errno;
+  }
+
+  // The receive buffer's size, between two of the loop's callbacks.
+  uint64_t size() {
+    int n = 0;
+    loop->on_thread([&] {
+      socklen_t len = sizeof n;
+      EXPECT_EQ(getsockopt(end, SOL_SOCKET, SO_RCVBUF, &n, &len), 0);
+    });
+    return static_cast<uint64_t>(n);
+  }
+
+  // Whether the system has been told to keep the size (SO_BUF_LOCK, Linux
+  // 5.14), as SO_RCVBUF tells it too.
+  bool settled() {
+    int which = 0;
+    loop->on_thread([&] {
+      socklen_t len = sizeof which;
+      EXPECT_EQ(getsockopt(end, SOL_SOCKET, SO_BUF_LOCK, &which, &len), 0);
+    });
+    return (which & SOCK_RCVBUF_LOCK) != 0;
+  }
+
+  // Uploads until @p enough, or for @p limit; the largest size seen. The pause
+  // is the round trip that the system measures.
+  uint64_t upload(
+      const std::function<bool()> & enough, std::chrono::milliseconds limit) {
+    const auto over = std::chrono::steady_clock::now() + limit;
+    uint64_t largest = size();
+    while (!enough() && std::chrono::steady_clock::now() < over) {
+      burst();
+      std::this_thread::sleep_for(2ms);
+      largest = std::max(largest, size());
+    }
+    return largest;
+  }
+};
+
+void read_all(GNIO_ServerConfig * cfg, uint64_t max_unread) {
+  gnio_server_config_default(cfg);
+  cfg->limits.max_unread_bytes = max_unread;
+}
+
+} // namespace
+
+// The system sizes the buffer until it is near the bound, which it never
+// passes. A connection that then stops reading has no more than that waiting,
+// and gets every octet when it goes on. A zeroed bound is the default.
+TEST(ServerUnread, WhatTheSystemHoldsForAPausedUploadIsBounded) {
+  GNIO_Limits defaults;
+  gnio_limits_default(&defaults);
+  const ReceiveSizes system;
+  for (uint64_t asked : {uint64_t{512 * 1024}, uint64_t{0}}) {
+    SCOPED_TRACE(asked);
+    const uint64_t bound = asked ? asked : defaults.max_unread_bytes;
+    if (system.most <= bound) {
+      GTEST_SKIP() << "tcp_rmem lets a receive buffer grow to " << system.most
+                   << " here";
+    }
+    Fixture f;
+    GNIO_ServerConfig cfg;
+    read_all(&cfg, asked);
+    f.make(&cfg);
+    TestLoop * t = f.add_loop();
+    Upload one;
+    ASSERT_NO_FATAL_FAILURE(one.connect(f, t, f.listen()));
+    EXPECT_LE(one.size(), std::max(system.first * 2, bound));
+    EXPECT_FALSE(one.settled()) << "the system does not size it";
+    EXPECT_LE(one.upload([&] { return one.settled(); }, 30000ms), bound);
+    EXPECT_TRUE(one.settled()) << "at " << one.size();
+    const uint64_t kept = one.size();
+    EXPECT_GT(kept, system.first);
+    EXPECT_EQ(one.upload([] { return false; }, 500ms), kept);
+
+    GNIO_Conn * conn = f.peer(0)->conn;
+    t->on_thread([&] { EXPECT_EQ(gnio_conn_pause_read(conn), GNIO_OK); });
+    for (int i = 0; i < 20; i++) {
+      one.burst();
+      std::this_thread::sleep_for(10ms);
+    }
+    int waiting = 0;
+    ASSERT_EQ(ioctl(one.end, FIONREAD, &waiting), 0);
+    EXPECT_GT(waiting, 0);
+    EXPECT_LE(static_cast<uint64_t>(waiting), bound);
+    EXPECT_LE(one.size(), bound);
+    t->on_thread([&] { EXPECT_EQ(gnio_conn_resume_read(conn), GNIO_OK); });
+    EXPECT_TRUE(eventually(
+        [&] { return stats_of(f.s).bytes_in == one.sent; }, 20000ms))
+        << stats_of(f.s).bytes_in << " of " << one.sent;
+  }
+}
+
+// A bound under the size a buffer starts with holds from there.
+TEST(ServerUnread, ASmallBoundHoldsFromTheStart) {
+  Fixture f;
+  GNIO_ServerConfig cfg;
+  read_all(&cfg, 48 * 1024);
+  f.make(&cfg);
+  TestLoop * t = f.add_loop();
+  Upload one;
+  ASSERT_NO_FATAL_FAILURE(one.connect(f, t, f.listen()));
+  EXPECT_EQ(one.size(), 48 * 1024u);
+  EXPECT_EQ(one.upload([] { return false; }, 300ms), 48 * 1024u);
+}
+
+// A size that is within the bound and past half of it is kept as it is. Set, it
+// would be the bound, or what net.core.rmem_max leaves of it.
+TEST(ServerUnread, ASizeNearTheBoundIsKept) {
+  Fixture f;
+  GNIO_ServerConfig cfg;
+  read_all(&cfg, uint64_t{1} << 31);
+  f.make(&cfg);
+  TestLoop * t = f.add_loop();
+  GCU_Socket_Address a = f.listen();
+  Upload first;
+  ASSERT_NO_FATAL_FAILURE(first.connect(f, t, a));
+  const uint64_t starts = first.size();
+  EXPECT_FALSE(first.settled());
+  cfg.limits.max_unread_bytes = starts + starts / 2;
+  ASSERT_EQ(gnio_server_set_limits(f.s, &cfg.limits), GNIO_OK);
+  Upload one;
+  ASSERT_NO_FATAL_FAILURE(one.connect(f, t, a));
+  EXPECT_TRUE(one.settled());
+  EXPECT_EQ(one.size(), starts);
+  EXPECT_EQ(one.upload([] { return false; }, 300ms), starts);
+}
+
+TEST(ServerUnread, AChangedBoundIsANewConnections) {
+  Fixture f;
+  GNIO_ServerConfig cfg;
+  read_all(&cfg, 0);
+  f.make(&cfg);
+  TestLoop * t = f.add_loop();
+  GCU_Socket_Address a = f.listen();
+  cfg.limits.max_unread_bytes = 48 * 1024;
+  ASSERT_EQ(gnio_server_set_limits(f.s, &cfg.limits), GNIO_OK);
+  Upload one;
+  ASSERT_NO_FATAL_FAILURE(one.connect(f, t, a));
+  EXPECT_EQ(one.size(), 48 * 1024u);
+}
+
+// A value past INT32_MAX leaves the system's own limits, which also shows that
+// the client of these tests makes a buffer grow past a bound.
+TEST(ServerUnread, ABoundPastTheOptionsLeavesTheSystemsOwn) {
+  const ReceiveSizes system;
+  if (system.most < 4 * MiB) {
+    GTEST_SKIP() << "tcp_rmem lets a receive buffer grow to " << system.most
+                 << " here";
+  }
+  Fixture f;
+  GNIO_ServerConfig cfg;
+  read_all(&cfg, uint64_t{1} << 31);
+  f.make(&cfg);
+  TestLoop * t = f.add_loop();
+  Upload one;
+  ASSERT_NO_FATAL_FAILURE(one.connect(f, t, f.listen()));
+  EXPECT_GT(
+      one.upload([&] { return one.size() > 2 * MiB; }, 30000ms), 2 * MiB);
+  EXPECT_FALSE(one.settled());
+}
+#else
+TEST(ServerUnread, WhatTheSystemHoldsForAPausedUploadIsBounded) {
+  GTEST_SKIP() << "a receive buffer's size is told and kept on Linux alone";
+}
+TEST(ServerUnread, ASmallBoundHoldsFromTheStart) {
+  GTEST_SKIP() << "a receive buffer's size is told and kept on Linux alone";
+}
+TEST(ServerUnread, ASizeNearTheBoundIsKept) {
+  GTEST_SKIP() << "a receive buffer's size is told and kept on Linux alone";
+}
+TEST(ServerUnread, AChangedBoundIsANewConnections) {
+  GTEST_SKIP() << "a receive buffer's size is told and kept on Linux alone";
+}
+TEST(ServerUnread, ABoundPastTheOptionsLeavesTheSystemsOwn) {
+  GTEST_SKIP() << "a receive buffer's size is told and kept on Linux alone";
 }
 #endif // __linux__
 
