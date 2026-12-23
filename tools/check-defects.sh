@@ -4603,6 +4603,29 @@ plant judged-cancel-kept src/dial/resolver_judged.c testResolver_judged \
   '    s->inner.cancel(s->inner.ctx, &j->asked);' \
   '    (void)s;'
 
+plant conn-loop-dialed src/server/link.c testDial_loop \
+  'DialLoop.ADialedConnectionKnowsTheLoopItRunsOn' \
+  'assert: tests/unit/test_dial_loop.cpp: ghotiio_net_0_gnio_conn_loop(c.conn) == loop.gcu' \
+  '  d.loop = link->gcu;
+  d.handshake_ms = handshake_ms;' \
+  '  d.handshake_ms = handshake_ms;'
+
+plant conn-loop-gone-at-end src/conn/conn.c testDial_loop \
+  'DialLoop.ADialedConnectionKnowsTheLoopItRunsOn' \
+  'assert: tests/unit/test_dial_loop.cpp: c.loop_at_end == loop.gcu' \
+  '  c->driven = false;
+  memset(&c->driver, 0, sizeof c->driver);' \
+  '  c->driven = false;
+  c->loop = NULL;
+  memset(&c->driver, 0, sizeof c->driver);'
+
+plant conn-loop-accepted src/server/link.c testServer \
+  'ServerLoops.TheCutilLoopOfARunThreadsLoopRunsWorkOnItsThread' \
+  'assert: tests/unit/test_server.cpp: p[0]->loop_at_open == p[0]->cutil_at_open' \
+  '  d.loop = link->gcu;
+  d.info = &link->info;' \
+  '  d.info = &link->info;'
+
 # ---- Run what was queued above ---------------------------------------------------
 
 run_queued

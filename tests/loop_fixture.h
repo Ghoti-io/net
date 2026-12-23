@@ -181,6 +181,7 @@ struct Client {
   GNIO_Dial * dial = nullptr;
   std::string read;
   GNIO_EndReason ended = GNIO_END_OPEN;
+  GCU_Loop * loop_at_end = nullptr; // gnio_conn_loop() in on_end
 
   ~Client() {
     destroy();
@@ -200,8 +201,10 @@ struct Client {
       static_cast<Client *>(ctx)->read.append(
           reinterpret_cast<const char *>(data), len);
     };
-    o.handler.on_end = [](GNIO_Conn *, void * ctx, GNIO_EndReason reason) {
+    o.handler.on_end = [](GNIO_Conn * conn, void * ctx,
+                           GNIO_EndReason reason) {
       static_cast<Client *>(ctx)->ended = reason;
+      static_cast<Client *>(ctx)->loop_at_end = gnio_conn_loop(conn);
     };
     o.user = this;
     o.on_dialed = [](void * user, GNIO_Dial *, GNIO_Result result,

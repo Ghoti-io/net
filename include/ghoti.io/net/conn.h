@@ -55,6 +55,7 @@
 #include <ghoti.io/net/clock.h>
 #include <ghoti.io/net/core.h>
 #include <ghoti.io/net/tls.h>
+#include <ghoti.io/cutil/loop.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -740,6 +741,21 @@ GNIO_API GNIO_Result gnio_conn_tick(GNIO_Conn * conn);
  * @return The time.
  */
 GNIO_API uint64_t gnio_conn_now_ms(const GNIO_Conn * conn);
+
+/**
+ * @brief The event loop a connection runs on, whether a listener accepted it or
+ *        a dialer made it: every callback comes on that loop's thread, and a
+ *        timer or a posted operation of the loop's runs beside them.
+ *
+ * Known from the connection's start until its `on_end` returns, and so in every
+ * callback and in a fetcher's `start` and `cancel` (::GNIO_TlsFetcher). Later the
+ * loop may be gone, and what this returns is not to be used.
+ *
+ * @param conn The connection.
+ * @return The loop; NULL for NULL, and for a connection on no loop (one over a
+ *         transport of the caller's, a scripted one among them).
+ */
+GNIO_API GCU_Loop * gnio_conn_loop(const GNIO_Conn * conn);
 
 /**
  * @brief Bytes queued for the peer and not yet taken by the transport.

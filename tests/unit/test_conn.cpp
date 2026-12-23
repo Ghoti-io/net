@@ -37,6 +37,7 @@ TEST(Conn, CreateRefusesMissingPartsAndZeroLimits) {
   GNIO_Conn * c = nullptr;
   const GNIO_Transport * t = gnio_script_transport(n.script);
   const GNIO_Clock * k = gnio_virtual_clock_clock(n.vc);
+  EXPECT_EQ(gnio_conn_loop(nullptr), nullptr);
   EXPECT_EQ(gnio_conn_create(nullptr, nullptr, nullptr, k, &h, &r, &c),
       GNIO_ERR_INVALID);
   EXPECT_EQ(gnio_conn_create(nullptr, nullptr, t, nullptr, &h, &r, &c),

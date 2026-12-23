@@ -959,6 +959,7 @@ GNIO_Result gnio_link_attach(const GNIO_Transport * transport,
   memset(&d, 0, sizeof d);
   d.wakeup_changed = wakeup_changed;
   d.ctx = link;
+  d.loop = link->gcu;
   d.handshake_ms = handshake_ms;
   d.caller_owns = true;
   d.tell_failure = tell_failure;
@@ -1009,6 +1010,7 @@ static void begin_protocol(GNIO_Link * link) {
   memset(&d, 0, sizeof d);
   d.wakeup_changed = wakeup_changed;
   d.ctx = link;
+  d.loop = link->gcu;
   d.info = &link->info;
   d.handshakes = &link->loop->counter;
   d.handshake_ms = link->handshake_ms;

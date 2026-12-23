@@ -427,6 +427,26 @@ TEST(DialLoop, ADialedConnectionKnowsWhoItIsWith) {
   echo_once(loop, c, "hello");
 }
 
+TEST(DialLoop, ADialedConnectionKnowsTheLoopItRunsOn) {
+  NEEDS_A_LOOP();
+  Loop loop;
+  EchoServer server(loop);
+  uint16_t port = server.listen("127.0.0.1");
+  ASSERT_NE(port, 0);
+  Dialer dialer(loop);
+  Client c;
+  ASSERT_EQ(dialer.dial(c, address("127.0.0.1", port)), GNIO_OK);
+  ASSERT_TRUE(loop.until([&] { return c.calls; }));
+  ASSERT_EQ(c.result, GNIO_OK);
+  EXPECT_EQ(gnio_conn_loop(c.conn), loop.gcu);
+  EXPECT_EQ(gnio_conn_info(c.conn)->loop, nullptr);
+  // The socket lets go of a dialed connection before its end is told, and a
+  // fetcher's cancel comes in between.
+  (void)gnio_conn_close(c.conn, GNIO_END_LOCAL);
+  EXPECT_EQ(c.ended, GNIO_END_LOCAL);
+  EXPECT_EQ(c.loop_at_end, loop.gcu);
+}
+
 TEST(DialLoop, TheCallersConnectionOutlivesItsSocket) {
   NEEDS_A_LOOP();
   Loop loop;

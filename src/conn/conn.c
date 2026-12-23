@@ -128,6 +128,9 @@ struct GNIO_Conn {
   // the next wakeup may have moved, and gnio_conn_destroy() is a close.
   GNIO_ConnDriver driver;
   bool driven;
+  // The driver's loop, kept when the driver lets go: a dialed connection's
+  // does at its transport's close, before the connection's end is told.
+  GCU_Loop * loop;
 
   // TLS (gnio_conn_start_tls()). In TLS mode `hold` holds ciphertext read
   // from the transport and not yet taken by tls (cin bytes), `pbuf` receives
@@ -1837,6 +1840,10 @@ GNIO_Result gnio_conn_tick(GNIO_Conn * c) {
   return leave(c) ? GNIO_ERR_CANCELLED : GNIO_OK;
 }
 
+GCU_Loop * gnio_conn_loop(const GNIO_Conn * c) {
+  return c ? c->loop : NULL;
+}
+
 uint64_t gnio_conn_now_ms(const GNIO_Conn * c) {
   return c ? now_ms(c) : 0;
 }
@@ -1885,6 +1892,7 @@ GNIO_EndReason gnio_conn_end_reason(const GNIO_Conn * c) {
 void gnio_conn_set_driver(GNIO_Conn * c, const GNIO_ConnDriver * driver) {
   c->driver = *driver;
   c->driven = true;
+  c->loop = driver->loop;
 }
 
 void gnio_conn_set_observer(GNIO_Conn * c, const GNIO_ConnObserver * o) {

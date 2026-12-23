@@ -90,6 +90,7 @@
 #define gnio_conn_deadline GHOTIIO_NET(gnio_conn_deadline)
 #define gnio_conn_next_wakeup GHOTIIO_NET(gnio_conn_next_wakeup)
 #define gnio_conn_now_ms GHOTIIO_NET(gnio_conn_now_ms)
+#define gnio_conn_loop GHOTIIO_NET(gnio_conn_loop)
 #define gnio_conn_set_deadline GHOTIIO_NET(gnio_conn_set_deadline)
 #define gnio_conn_set_read_progress GHOTIIO_NET(gnio_conn_set_read_progress)
 #define gnio_conn_set_write_progress GHOTIIO_NET(gnio_conn_set_write_progress)

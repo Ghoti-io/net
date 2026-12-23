@@ -49,6 +49,8 @@ typedef struct GNIO_ConnDriver {
    *  changes a timer from outside any. */
   void (*wakeup_changed)(void * ctx);
   void * ctx;
+  /** What gnio_conn_loop() returns. */
+  GCU_Loop * loop;
   /** What gnio_conn_info() reports. */
   const void * info;
   /** The loop's handshake count, which gnio_conn_start_tls() uses when it

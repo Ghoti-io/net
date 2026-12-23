@@ -395,6 +395,7 @@ struct Peer {
   // gnio_loop_cutil() of the connection's loop, and the thread on_open ran
   // on.
   GCU_Loop * cutil_at_open = nullptr;
+  GCU_Loop * loop_at_open = nullptr; // gnio_conn_loop() in on_open
   std::thread::id open_thread;
   // When the staged close was asked for and when the connection ended
   // (Fixture::m).
@@ -580,6 +581,7 @@ struct Fixture {
       p->room_at_open = gnio_conn_output_room(c);
       p->settings_gone = i && i->settings == nullptr;
       p->cutil_at_open = i ? gnio_loop_cutil(i->loop) : nullptr;
+      p->loop_at_open = gnio_conn_loop(c);
       p->open_thread = std::this_thread::get_id();
       if (p->f->deadline_ms) {
         (void)gnio_conn_set_deadline(c,
@@ -2937,6 +2939,8 @@ TEST(ServerLoops, TheCutilLoopOfARunThreadsLoopRunsWorkOnItsThread) {
     ASSERT_NE(p[0]->cutil_at_open, nullptr);
     ASSERT_NE(p[1]->cutil_at_open, nullptr);
     EXPECT_NE(p[0]->cutil_at_open, p[1]->cutil_at_open);
+    EXPECT_EQ(p[0]->loop_at_open, p[0]->cutil_at_open);
+    EXPECT_EQ(p[1]->loop_at_open, p[1]->cutil_at_open);
     for (Peer * peer : p) {
       Posted posted;
       GCU_Loop_Op op;

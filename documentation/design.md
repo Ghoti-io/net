@@ -857,9 +857,11 @@ not look at a loop after reporting it drained. Attach starts the timer itself,
 so a loop the server could not watch (a call from another thread, no memory for
 the timer) is refused rather than attached unwatched. `gnio_server_run_threads`
 holds a lock of its own for the whole call, so two calls at once each start
-their threads in turn. A connection's loop (`GNIO_ConnInfo.loop`) gives its
-cutil loop through `gnio_loop_cutil`, so a protocol can post work to run on
-that connection's thread. Work that any of the loops may run is posted with
+their threads in turn. `gnio_conn_loop` gives the cutil loop a
+connection runs on, an accepted one or a dialed one, so a protocol or a fetcher
+can post work to run on that connection's thread. An accepted connection also
+has its server's handle (`GNIO_ConnInfo.loop`), whose cutil loop is
+`gnio_loop_cutil`'s; a dialed one belongs to no server and has none. Work that any of the loops may run is posted with
 `gnio_server_post`, from any thread: it takes the first loop that is not being
 destroyed, under the same lock as the server's own posts, which is what makes
 it safe where naming a loop would not be. It does not look for an idle one:

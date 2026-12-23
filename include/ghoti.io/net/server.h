@@ -151,7 +151,8 @@ typedef struct GNIO_ConnInfo {
   bool proxied;
   /** The listener's name, as configured. */
   const char * listener_name;
-  /** The loop the connection runs on. */
+  /** The loop the connection runs on; NULL for a dialed connection, which is
+   *  no server's: see gnio_conn_loop(). */
   GNIO_Loop * loop;
   /** The application's settings (`GNIO_SettingsData.data`) that were in
    *  force when the connection was accepted, with the limits and timeouts it
@@ -444,7 +445,8 @@ GNIO_API GNIO_Result gnio_server_detach_loop(GNIO_Loop * loop);
  * @brief The cutil loop behind a server's loop handle: where a protocol
  *        posts work (gcu_loop_post()) to run on a connection's loop thread.
  *
- * A connection's loop is `GNIO_ConnInfo.loop`; this is the way to reach the
+ * An accepted connection's handle is `GNIO_ConnInfo.loop` (gnio_conn_loop()
+ * gives the cutil loop of any connection); this is the way to reach the
  * loops gnio_server_run_threads() made, which the caller never sees
  * otherwise. Valid while the handle is: until the loop is detached, which
  * for a loop of gnio_server_run_threads() is after its last connection has
@@ -795,14 +797,16 @@ GNIO_API GNIO_Result gnio_server_stats(GNIO_Server * server,
 GNIO_API GNIO_Budget * gnio_server_budget(GNIO_Server * server);
 
 /**
- * @brief Who a connection a listener made is with.
+ * @brief Who a connection is with.
  *
  * A connection a listener made belongs to the server: gnio_conn_destroy() on
  * it closes it (::GNIO_END_LOCAL, after which `on_end` is called), and the
  * server frees it once its socket is released.
  *
  * @param conn The connection.
- * @return Its information, or NULL for a connection no listener made.
+ * @return Its information; for a dialed connection, its addresses only, with no
+ *         listener's name and no `loop` (gnio_conn_loop() has it). NULL for a
+ *         connection that neither a listener nor a dialer made.
  */
 GNIO_API const GNIO_ConnInfo * gnio_conn_info(const GNIO_Conn * conn);
 
