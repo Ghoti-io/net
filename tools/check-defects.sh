@@ -840,23 +840,23 @@ plant cancelled-handoff-socket-left-open src/server/link.c testServer \
   'ServerHandOff.ACancelledHandOffClosesItsSocketAndReturnsItsCap' \
   'assert: tests/unit/test_server.cpp: c2.read_to_end(got) == Got::RESET' \
   '    gnio_server_reset_socket(link->sock);
-    gnio_server_link_gone(s, loop, link->table, &link->key, false);' \
-  '    gnio_server_link_gone(s, loop, link->table, &link->key, false);'
+    gnio_server_link_gone(s, loop, link->table, &link->key, false, true);' \
+  '    gnio_server_link_gone(s, loop, link->table, &link->key, false, true);'
 
 # A hand-off cancelled by its loop's destroy keeps its client's cap: that
 # client is refused from then on.
 plant cancelled-handoff-cap-kept src/server/link.c testServer \
   'ServerHandOff.ACancelledHandOffClosesItsSocketAndReturnsItsCap' \
   'assert: tests/unit/test_server.cpp: Value of: eventually([&] { return stats_of(f.s).connections == 2; })' \
-  '    gnio_server_link_gone(s, loop, link->table, &link->key, false);' \
-  '    gnio_server_link_gone(s, loop, NULL, &link->key, false);'
+  '    gnio_server_link_gone(s, loop, link->table, &link->key, false, true);' \
+  '    gnio_server_link_gone(s, loop, NULL, &link->key, false, true);'
 
 # The total cap lets one more in than it says.
 plant total-cap-unenforced src/server/server.c testServer \
   'ServerCaps.TheTotalCapRefusesAndTheListenerGoesOn' \
   'assert: tests/unit/test_server.cpp: refused(c2, a) == Got::RESET' \
-  '  } else if (READ_FIELD(s, connections) >= s->limits.max_connections) {' \
-  '  } else if (READ_FIELD(s, connections) > s->limits.max_connections) {'
+  '  return open - s->lingering >= s->limits.max_connections;' \
+  '  return open - s->lingering > s->limits.max_connections;'
 
 # A refused connection stops the listener: it is never armed again.
 plant listener-stops-on-cap src/server/server.c testServer \
@@ -1872,8 +1872,8 @@ plant dialer-handshake-time-ignored src/dial/dial.c testDial_tls \
   'assert: tests/unit/test_dial_tls.cpp: Expected: (std::chrono::steady_clock::now() - from) < (std::chrono::milliseconds(unasked.handshake_ms / 2))' \
   'start.handshake_ms = dialer->timeouts.handshake_ms;' \
   'start.handshake_ms = 0;' \
-  'dialer->timeouts.handshake_ms, dialer->clock);' \
-  '0, dialer->clock);'
+  'dialer->timeouts.handshake_ms, dialer->clock, dialer->budget);' \
+  '0, dialer->clock, dialer->budget);'
 
 # A dial by name verifies the dialed name whatever host is given.
 plant tls-host-override-ignored src/dial/dial.c testDial_tls \
@@ -4203,8 +4203,8 @@ plant tls-failure-rest-dropped src/server/link.c testServer \
 plant tls-failure-told-for-good src/server/link.c testServer \
   'ServerTlsFailure.TellingIsBoundedInTime' \
   'assert: tests/unit/test_server.cpp: Value of: eventually([&] { return open() == n; }, 10000ms)' \
-  '  if (now >= link->tell_until || !may_tell' \
-  '  if (!may_tell'
+  '  if (now >= link->tell_until || gnio_budget' \
+  '  if (gnio_budget'
 
 # One that goes on sending is read for the whole time.
 plant tls-failure-reads-on src/server/link.c testServer \
@@ -4214,14 +4214,49 @@ plant tls-failure-reads-on src/server/link.c testServer \
   '  if (false) {'
 
 # It keeps its place in a server that has run short.
-plant tls-failure-keeps-a-full-server src/server/link.c testServer \
-  'ServerTlsFailure.TellingGivesWayToAServerThatRunsShort' \
-  'assert: tests/unit/test_server.cpp: Expected: (s.until_open(1, 0)) < (1500ms)' \
-  '|| !may_tell(link, &refusals)
-      || refusals != link->refusals) {' \
-  '|| (refusals != 0 && link->refusals != 0)) {'
+plant tls-failure-keeps-pressed-memory src/server/link.c testServer \
+  'ServerTlsFailure.TellingGivesWayToAPressedBudget' \
+  'assert: tests/unit/test_server.cpp: Expected: (s.until_open(0, 0)) < (1500ms)' \
+  '  if (now >= link->tell_until || gnio_budget_pressed(link->budget)) {' \
+  '  if (now >= link->tell_until) {'
 
-# A stop waits for it.
+plant tls-failure-keeps-its-address-out src/server/server.c testServer \
+  'ServerTlsFailure.ABrokenClientKeepsNoOtherOfItsAddressOut' \
+  'assert: tests/unit/test_server.cpp: refused_by_a_cap(s.f.s) == 0u' \
+  '    if (have - lingering >= limit) {' \
+  '    if (have + 0 * lingering >= limit) {'
+
+plant tls-failure-fills-the-server src/server/server.c testServer \
+  'ServerTlsFailure.ABrokenClientDoesNotFillTheServer' \
+  'assert: tests/unit/test_server.cpp: refused_by_a_cap(s.f.s) == 0u' \
+  '  return open - s->lingering >= s->limits.max_connections;' \
+  '  return open >= s->limits.max_connections;'
+
+plant tls-failure-presses-the-budget src/memory/budget.c testBudget \
+  'Budget.WhatLingersDoesNotPressIt' \
+  'assert: tests/unit/test_budget.cpp: Value of: ghotiio_net_0_gnio_budget_pressed(b)' \
+  '  held = held > lingering ? held - lingering : 0;' \
+  '  (void)lingering;'
+
+plant tls-failure-evicted-not-closed src/server/server.c testServer \
+  'ServerTlsFailure.ANewConnectionTakesItsPlace' \
+  'assert: tests/unit/test_server.cpp: Value of: eventually([&] { return links_of(s.f.s) == 1; }, 1000ms)' \
+  '  p->told = !p->loop->gone
+      && gcu_loop_post(p->loop->gcu, &p->op) == GCU_LOOP_OK;' \
+  '  p->told = false;'
+
+plant tls-failure-memory-unbounded src/memory/budget.c testServer \
+  'ServerTlsFailure.TellingIsBoundedInMemory' \
+  'assert: tests/unit/test_server.cpp: Expected: (most) <= (17u)' \
+  '    if (bytes > most || now > most - bytes) {' \
+  '    if (bytes > most) {'
+
+plant tls-failure-number-unbounded src/server/server.c testServer \
+  'ServerTlsFailure.TellingIsBoundedInNumber' \
+  'assert: tests/unit/test_server.cpp: stats_of(f.s).connections == uint64_t{256}' \
+  '  if (s->lingering >= GNIO_LINGER_MOST) {' \
+  '  if (false) {'
+
 plant tls-failure-outlasts-a-stop src/server/link.c testServer \
   'ServerTlsFailure.AStopCutsTellingShort' \
   'assert: tests/unit/test_server.cpp: Expected: (s.until_open(0, 0)) < (1500ms)' \

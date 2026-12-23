@@ -23,6 +23,7 @@
 #include <ghoti.io/cutil/loop.h>
 #include <ghoti.io/net/net.h>
 
+#include "../../src/memory/budget_internal.h"
 #include "../../src/server/server_internal.h"
 #include "tls_fixture.h"
 
@@ -4777,44 +4778,161 @@ TEST(ServerTlsFailure, TellingIsBoundedInOctets) {
   EXPECT_LT(s.until_open(0, 0), 1500ms) << "after " << sent;
 }
 
-// It is a connection still, for the caps.
-TEST(ServerTlsFailure, TellingCountsAgainstTheCaps) {
-  TlsFailure s;
-  s.cfg.limits.max_connections_per_address = 1;
-  s.start();
-  TlsClient t;
-  ASSERT_NO_FATAL_FAILURE(s.fail(t, 0));
-  Client second;
-  EXPECT_EQ(refused(second, s.a), Got::RESET);
-  EXPECT_EQ(stats_of(s.f.s).refused_address, 1u);
+namespace {
+
+// How many sockets the server's one loop has, their connections ended or not.
+size_t links_of(GNIO_Server * s) {
+  GCU_MUTEX_LOCK(s->lock);
+  const size_t n = s->loops ? s->loops->links : 0;
+  GCU_MUTEX_UNLOCK(s->lock);
+  return n;
 }
 
-// It gives way when the server is full, and when its memory runs short.
-TEST(ServerTlsFailure, TellingGivesWayToAServerThatRunsShort) {
-  {
+uint64_t refused_by_a_cap(GNIO_Server * s) {
+  const GNIO_ServerStats st = stats_of(s);
+  return st.refused_address + st.refused_total + st.refused_pressure
+      + st.refused_memory + st.refused_proxy;
+}
+
+// Another client of the address comes and goes for @p how_long, beside one that
+// fails ten times a second, when @p broken, and never closes. How often the
+// first was not served; @p out_tries is of how many times.
+int turned_away(uint64_t GNIO_Limits::* cap, bool broken,
+    std::chrono::milliseconds how_long, int * out_tries) {
+  TlsFailure s;
+  s.cfg.limits.*cap = 8;
+  s.start();
+  std::atomic<bool> over{false};
+  std::thread other([&] {
+    std::vector<std::unique_ptr<TlsClient>> kept;
+    while (broken && !over) {
+      kept.push_back(std::make_unique<TlsClient>());
+      TlsClient & t = *kept.back();
+      if (t.sock.connect_to(s.a) && t.handshake()) {
+        (void)t.sock.send_text(bad_record(0));
+      }
+      std::this_thread::sleep_for(100ms);
+    }
+  });
+  int away = 0;
+  *out_tries = 0;
+  const auto until = std::chrono::steady_clock::now() + how_long;
+  while (std::chrono::steady_clock::now() < until) {
+    TlsClient c;
+    ++*out_tries;
+    away += !(c.sock.connect_to(s.a) && c.handshake());
+  }
+  over = true;
+  other.join();
+  EXPECT_EQ(refused_by_a_cap(s.f.s), 0u);
+  return away;
+}
+
+} // namespace
+
+// It has its place in the limits, until a new connection needs that: which has
+// it in the same step, and the socket closes at once.
+TEST(ServerTlsFailure, ANewConnectionTakesItsPlace) {
+  for (uint64_t GNIO_Limits::* cap : {&GNIO_Limits::max_connections,
+           &GNIO_Limits::max_connections_per_address}) {
     TlsFailure s;
-    s.cfg.limits.max_connections = 2;
+    s.cfg.limits.*cap = 1;
     s.start();
     TlsClient t;
     ASSERT_NO_FATAL_FAILURE(s.fail(t, 0));
     EXPECT_EQ(s.open(), 1u);
-    Client second;
-    ASSERT_TRUE(second.connect_to(s.a));
-    ASSERT_TRUE(s.f.wait_accepted(2));
-    EXPECT_LT(s.until_open(1, 0), 1500ms) << "full";
-    EXPECT_FALSE(s.f.peer(1)->ended);
+    TlsClient second;
+    ASSERT_TRUE(second.sock.connect_to(s.a));
+    EXPECT_TRUE(second.handshake()) << "refused for a connection that ended";
+    EXPECT_EQ(s.open(), 1u);
+    EXPECT_TRUE(eventually([&] { return links_of(s.f.s) == 1; }, 1000ms))
+        << "its socket stays";
+    // The second is a connection that has not ended: nobody has its place.
+    Client third;
+    EXPECT_EQ(refused(third, s.a), Got::RESET);
+    EXPECT_EQ(refused_by_a_cap(s.f.s), 1u);
   }
-  {
-    TlsFailure s;
-    s.start();
-    TlsClient t;
-    ASSERT_NO_FATAL_FAILURE(s.fail(t, 0));
-    EXPECT_EQ(s.open(), 1u) << "closed at once";
-    GNIO_Limits less = s.cfg.limits;
-    less.budget_bytes = 1;
-    ASSERT_EQ(gnio_server_set_limits(s.f.s, &less), GNIO_OK);
-    EXPECT_LT(s.until_open(0, 0), 1500ms) << "pressed";
+}
+
+// Many clients can share one address. One of them that fails again and again
+// keeps none of the others out, as it would with eight sockets kept for two
+// seconds each.
+TEST(ServerTlsFailure, ABrokenClientKeepsNoOtherOfItsAddressOut) {
+  int tries = 0;
+  EXPECT_EQ(turned_away(&GNIO_Limits::max_connections_per_address, false,
+                300ms, &tries),
+      0);
+  EXPECT_GT(tries, 0);
+  EXPECT_EQ(turned_away(&GNIO_Limits::max_connections_per_address, true,
+                2500ms, &tries),
+      0)
+      << "of " << tries;
+}
+
+TEST(ServerTlsFailure, ABrokenClientDoesNotFillTheServer) {
+  int tries = 0;
+  EXPECT_EQ(
+      turned_away(&GNIO_Limits::max_connections, false, 300ms, &tries), 0);
+  EXPECT_GT(tries, 0);
+  EXPECT_EQ(
+      turned_away(&GNIO_Limits::max_connections, true, 2500ms, &tries), 0)
+      << "of " << tries;
+}
+
+// What they hold of the budget is bounded, and the oldest makes way.
+TEST(ServerTlsFailure, TellingIsBoundedInMemory) {
+  TlsFailure s;
+  // Half of the eighth above the pressure share: 512 KiB, for sockets that
+  // hold 32 KiB of buffers each.
+  s.cfg.limits.budget_bytes = 8u << 20;
+  s.start();
+  std::vector<std::unique_ptr<TlsClient>> kept;
+  uint64_t most = 0;
+  for (size_t i = 0; i < 40; i++) {
+    kept.push_back(std::make_unique<TlsClient>());
+    ASSERT_NO_FATAL_FAILURE(s.fail(*kept.back(), i));
+    most = std::max(most, s.open());
   }
+  EXPECT_GE(most, 4u);
+  EXPECT_LE(most, 17u);
+  EXPECT_EQ(refused_by_a_cap(s.f.s), 0u);
+}
+
+// So is their number.
+TEST(ServerTlsFailure, TellingIsBoundedInNumber) {
+  Fixture f;
+  f.make();
+  const size_t more = 10;
+  GNIO_Loop none;
+  std::memset(&none, 0, sizeof none);
+  none.gone = true; // nothing is posted to it
+  std::vector<GNIO_Lingering> all(GNIO_LINGER_MOST + more);
+  for (GNIO_Lingering & p : all) {
+    std::memset(&p, 0, sizeof p);
+    p.loop = &none;
+    gnio_counter_add(&f.s->counts.connections, 1);
+    gnio_server_linger_begin(f.s, &p);
+  }
+  EXPECT_EQ(stats_of(f.s).connections, uint64_t{GNIO_LINGER_MOST});
+  EXPECT_FALSE(all[more - 1].listed) << "the oldest goes first";
+  EXPECT_TRUE(all[more].listed);
+  for (GNIO_Lingering & p : all) {
+    EXPECT_TRUE(gnio_server_linger_end(f.s, &p));
+  }
+  EXPECT_EQ(stats_of(f.s).connections, 0u);
+}
+
+// It gives way when memory runs short without it.
+TEST(ServerTlsFailure, TellingGivesWayToAPressedBudget) {
+  TlsFailure s;
+  s.start();
+  TlsClient t;
+  ASSERT_NO_FATAL_FAILURE(s.fail(t, 0));
+  EXPECT_EQ(s.open(), 1u) << "closed at once";
+  GNIO_Limits less = s.cfg.limits;
+  less.budget_bytes = 1;
+  ASSERT_EQ(gnio_server_set_limits(s.f.s, &less), GNIO_OK);
+  EXPECT_LT(s.until_open(0, 0), 1500ms);
 }
 
 TEST(ServerTlsFailure, AStopCutsTellingShort) {

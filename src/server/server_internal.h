@@ -139,6 +139,28 @@ struct GNIO_Listener {
   bool closing;
 };
 
+/** The most sockets a server keeps after their connections. */
+#define GNIO_LINGER_MOST 256
+
+/**
+ * A socket that goes on after its connection, to tell the peer why TLS failed:
+ * its place in the limits, which it has until it is freed or until a new
+ * connection needs it, whichever comes first (server.c, "Sockets that
+ * linger"). Part of its link.
+ */
+typedef struct GNIO_Lingering {
+  // (lock)
+  struct GNIO_Lingering * prev; ///< The older.
+  struct GNIO_Lingering * next;
+  bool listed;           ///< It still has its place.
+  bool told;             ///< `op` is on its way to the loop.
+  GNIO_CapTable * table; ///< Where its client is counted, or NULL.
+  GNIO_ClientKey key;
+  GNIO_Loop * loop;
+  size_t bytes;          ///< What freeing it gives back.
+  GCU_Loop_Op op;        ///< Has the loop close it.
+} GNIO_Lingering;
+
 struct GNIO_Server {
   GNIO_ServerConfig config;
   const GNIO_Allocator * base;
@@ -163,6 +185,9 @@ struct GNIO_Server {
   size_t next_index;
   GNIO_Listener * listeners;
   size_t listener_count;
+  GNIO_Lingering * linger_oldest;
+  GNIO_Lingering * linger_newest;
+  size_t lingering;
   bool stopping;
   uint64_t drain_until;  // monotonic ms
   size_t loops_running;  // attached and not drained
@@ -242,13 +267,24 @@ GNIO_INTERNAL_API GNIO_Link * gnio_link_next(const GNIO_Link * link);
 GNIO_INTERNAL_API void gnio_server_settings_unref(GNIO_Server * server,
     GNIO_Settings * settings);
 
-/** Whether the server has room to keep a socket whose connection has ended:
- *  its budget is not pressed and it holds fewer connections than it may.
- *  @p out_refusals is what it has refused for want of either, or of memory or
- *  descriptors, in all: more than before says it has run short since. Any
- *  thread. */
-GNIO_INTERNAL_API bool gnio_server_has_room(GNIO_Server * server,
-    uint64_t * out_refusals);
+/** A socket is to linger, with the place its connection had: `table`, `key`,
+ *  `loop`, `bytes` and `op` are set. The oldest makes room when there are as
+ *  many as there may be. On the socket's loop. */
+GNIO_INTERNAL_API void gnio_server_linger_begin(
+    GNIO_Server * server, GNIO_Lingering * lingering);
+
+/** Close the oldest, whose memory another is to have. Any thread. */
+GNIO_INTERNAL_API void gnio_server_linger_shed(GNIO_Server * server);
+
+/** It is closed: give back the place, unless a new connection has taken it.
+ *  False while its `op` is on its way, whose completion, after
+ *  gnio_server_linger_told(), is to come back here. On its loop. */
+GNIO_INTERNAL_API bool gnio_server_linger_end(
+    GNIO_Server * server, GNIO_Lingering * lingering);
+
+/** Its `op` has completed. */
+GNIO_INTERNAL_API void gnio_server_linger_told(
+    GNIO_Server * server, GNIO_Lingering * lingering);
 
 /** Close a socket at once with a reset (`SO_LINGER` 0). */
 GNIO_INTERNAL_API void gnio_server_reset_socket(GCU_Socket * sock);
@@ -258,10 +294,11 @@ GNIO_INTERNAL_API void gnio_server_reset_socket(GCU_Socket * sock);
 GNIO_INTERNAL_API void gnio_server_shed_close(GNIO_Server * server,
     intptr_t handle);
 
-/** A link is gone: return its counts and its cap. Any thread. */
+/** A link is gone: return its counts and its cap. @p counted is false for one
+ *  that lingered, whose place gnio_server_linger_end() saw to. Any thread. */
 GNIO_INTERNAL_API void gnio_server_link_gone(GNIO_Server * server,
     GNIO_Loop * loop, GNIO_CapTable * table, const GNIO_ClientKey * key,
-    bool taken);
+    bool taken, bool counted);
 
 /** Take one of @p listener's references for a connection it accepted. */
 GNIO_INTERNAL_API void gnio_server_listener_hold(GNIO_Listener * listener);

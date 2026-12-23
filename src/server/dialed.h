@@ -61,7 +61,7 @@ GNIO_INTERNAL_API bool gnio_link_dialed(const GNIO_Allocator * allocator,
  */
 GNIO_INTERNAL_API GNIO_Result gnio_link_attach(const GNIO_Transport * transport,
     GNIO_Conn * conn, const GNIO_Limits * limits, uint64_t handshake_ms,
-    const GNIO_Clock * clock, const GNIO_Budget * budget);
+    const GNIO_Clock * clock, GNIO_Budget * budget);
 
 #ifdef __cplusplus
 }

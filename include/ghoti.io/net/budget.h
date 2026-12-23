@@ -189,6 +189,10 @@ GNIO_API uint64_t gnio_budget_pressure(const GNIO_Budget * budget);
  *        (gnio_budget_in_use()) are at least the pressure share of its
  *        limit, rounded up to a whole byte.
  *
+ * What a socket holds that goes on after its connection, to tell the peer why
+ * TLS failed, is not counted here, though it is in gnio_budget_in_use(): it is
+ * bounded by itself, and never a reason to refuse anybody.
+ *
  * A budget whose limit is 0 is always pressed. The answer reads two counts
  * that other threads may be changing, so it is a snapshot: right for the
  * moment it was read, and a guide, not a promise, for the next allocation.

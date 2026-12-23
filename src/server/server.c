@@ -51,6 +51,7 @@
 #include <ghoti.io/net/server.h>
 
 #include "../conn/conn_internal.h"
+#include "../memory/budget_internal.h"
 #include "../tls/tls_internal.h"
 #include "server_internal.h"
 
@@ -781,12 +782,15 @@ void gnio_server_link_taken(GNIO_Loop * loop) {
 }
 
 void gnio_server_link_gone(GNIO_Server * s, GNIO_Loop * loop,
-    GNIO_CapTable * table, const GNIO_ClientKey * key, bool taken) {
+    GNIO_CapTable * table, const GNIO_ClientKey * key, bool taken,
+    bool counted) {
   lock(s);
   if (table) {
     gnio_cap_table_give(table, key);
   }
-  UNCOUNT_FIELD(s, connections);
+  if (counted) {
+    UNCOUNT_FIELD(s, connections);
+  }
   if (taken) {
     loop->links--;
   } else {
@@ -797,25 +801,134 @@ void gnio_server_link_gone(GNIO_Server * s, GNIO_Loop * loop,
   unlock(s);
 }
 
-bool gnio_server_has_room(GNIO_Server * s, uint64_t * out_refusals) {
+/* ---- Sockets that linger --------------------------------------------------- */
+
+/*
+ * A socket that outlives its connection by a moment has its place in the
+ * limits, so that sockets never number more than they allow. But it does
+ * nobody any good who is still to be served, so it is never why a connection
+ * is refused: one that would be past a cap takes the place of the oldest such
+ * socket, here, under the lock and at once, and that socket's loop is told to
+ * close it. For the few microseconds until it does there is one descriptor
+ * more.
+ *
+ * All with the lock held.
+ */
+
+static void linger_unlist(GNIO_Server * s, GNIO_Lingering * p) {
+  *(p->prev ? &p->prev->next : &s->linger_oldest) = p->next;
+  *(p->next ? &p->next->prev : &s->linger_newest) = p->prev;
+  p->listed = false;
+  s->lingering--;
+  if (p->table) {
+    gnio_cap_table_give(p->table, &p->key);
+  }
+  UNCOUNT_FIELD(s, connections);
+}
+
+/* Take the place of @p p, and have its loop close it. A loop that takes no
+ * more is being destroyed, and closes it by itself. */
+static void linger_evict(GNIO_Server * s, GNIO_Lingering * p) {
+  linger_unlist(s, p);
+  p->told = !p->loop->gone
+      && gcu_loop_post(p->loop->gcu, &p->op) == GCU_LOOP_OK;
+}
+
+static void linger_evict_all(GNIO_Server * s) {
+  while (s->linger_oldest) {
+    linger_evict(s, s->linger_oldest);
+  }
+}
+
+/* Whether the server is full of connections that have not ended. */
+static bool full(GNIO_Server * s) {
+  uint64_t open = READ_FIELD(s, connections);
+  return open - s->lingering >= s->limits.max_connections;
+}
+
+/* Count one more of @p key's, in the place of its oldest if need be. */
+static GNIO_Result take_place(GNIO_Server * s, GNIO_CapTable * table,
+    const GNIO_ClientKey * key, uint64_t limit) {
+  uint64_t have = gnio_cap_table_count(table, key);
+  if (have >= limit) {
+    uint64_t lingering = 0;
+    for (GNIO_Lingering * p = s->linger_oldest; p; p = p->next) {
+      lingering += p->table == table && memcmp(&p->key, key, sizeof *key) == 0;
+    }
+    if (have - lingering >= limit) {
+      return GNIO_ERR_LIMIT;
+    }
+    for (GNIO_Lingering *p = s->linger_oldest, *next; have >= limit; p = next) {
+      next = p->next;
+      if (p->table == table && memcmp(&p->key, key, sizeof *key) == 0) {
+        linger_evict(s, p);
+        have--;
+      }
+    }
+  }
+  return gnio_cap_table_take(table, key, limit);
+}
+
+/* Make the room that a connection about to be counted needs, which full() and
+ * gnio_budget_pressed() have said there is. */
+static void make_room(GNIO_Server * s) {
+  while (s->linger_oldest
+      && READ_FIELD(s, connections) >= s->limits.max_connections) {
+    linger_evict(s, s->linger_oldest);
+  }
+  size_t excess = s->linger_oldest ? gnio_budget_excess(s->budget) : 0;
+  while (excess > 0 && s->linger_oldest) {
+    size_t bytes = s->linger_oldest->bytes;
+    linger_evict(s, s->linger_oldest);
+    excess = excess > bytes ? excess - bytes : 0;
+  }
+}
+
+void gnio_server_linger_begin(GNIO_Server * s, GNIO_Lingering * p) {
   lock(s);
-  *out_refusals = READ_FIELD(s, refused_total)
-      + READ_FIELD(s, refused_pressure) + READ_FIELD(s, refused_memory)
-      + READ_FIELD(s, backoffs);
-  bool room = READ_FIELD(s, connections) < s->limits.max_connections
-      && !gnio_budget_pressed(s->budget);
+  if (s->lingering >= GNIO_LINGER_MOST) {
+    linger_evict(s, s->linger_oldest);
+  }
+  p->prev = s->linger_newest;
+  p->next = NULL;
+  *(p->prev ? &p->prev->next : &s->linger_oldest) = p;
+  s->linger_newest = p;
+  p->listed = true;
+  s->lingering++;
   unlock(s);
-  return room;
+}
+
+void gnio_server_linger_shed(GNIO_Server * s) {
+  lock(s);
+  if (s->linger_oldest) {
+    linger_evict(s, s->linger_oldest);
+  }
+  unlock(s);
+}
+
+bool gnio_server_linger_end(GNIO_Server * s, GNIO_Lingering * p) {
+  lock(s);
+  if (p->listed) {
+    linger_unlist(s, p);
+  }
+  bool done = !p->told;
+  unlock(s);
+  return done;
+}
+
+void gnio_server_linger_told(GNIO_Server * s, GNIO_Lingering * p) {
+  lock(s);
+  p->told = false;
+  unlock(s);
 }
 
 GNIO_Result gnio_server_take_client(GNIO_Server * s, const GNIO_ClientKey * key,
     bool by_proxy) {
   lock(s);
   GNIO_Result r = by_proxy
-      ? gnio_cap_table_take(&s->by_proxy, key,
-            s->limits.max_connections_per_proxy)
-      : gnio_cap_table_take(&s->by_address, key,
-            s->limits.max_connections_per_address);
+      ? take_place(s, &s->by_proxy, key, s->limits.max_connections_per_proxy)
+      : take_place(
+            s, &s->by_address, key, s->limits.max_connections_per_address);
   if (r == GNIO_ERR_LIMIT) {
     if (by_proxy) {
       COUNT_FIELD(s, refused_proxy);
@@ -1340,6 +1453,8 @@ static void backoff(GNIO_Listener * l, int os_error, bool shed) {
                                             : l->backoff_ms * 2;
   lock(s);
   COUNT_FIELD(s, backoffs);
+  // Descriptors or memory are short: these have some of each.
+  linger_evict_all(s);
   unlock(s);
   event(s, GNIO_SERVER_EVENT_ACCEPT_BACKOFF, l, os_error, l->backoff_ms);
   GCU_Loop_Result r =
@@ -1638,7 +1753,7 @@ static bool accept_one(GNIO_Listener * l, GCU_Socket * sock,
     // What memory is left goes to the connections already admitted:
     // finishing them is what frees it.
     COUNT_FIELD(s, refused_pressure);
-  } else if (READ_FIELD(s, connections) >= s->limits.max_connections) {
+  } else if (full(s)) {
     COUNT_FIELD(s, refused_total);
   } else {
     refused = false;
@@ -1650,7 +1765,7 @@ static bool accept_one(GNIO_Listener * l, GCU_Socket * sock,
       uint64_t limit = forwarder ? s->limits.max_connections_per_proxy
                                  : s->limits.max_connections_per_address;
       gnio_client_key(peer, &st.key);
-      GNIO_Result r = gnio_cap_table_take(st.table, &st.key, limit);
+      GNIO_Result r = take_place(s, st.table, &st.key, limit);
       if (r == GNIO_ERR_LIMIT) {
         refused = true;
         if (forwarder) {
@@ -1669,6 +1784,7 @@ static bool accept_one(GNIO_Listener * l, GCU_Socket * sock,
     gnio_server_reset_socket(sock);
     return false;
   }
+  make_room(s);
   st.hold_bytes = (size_t)s->limits.hold_bytes;
   st.max_output_bytes = (size_t)s->limits.max_output_bytes;
   st.max_unsent_bytes = s->limits.max_unsent_bytes;

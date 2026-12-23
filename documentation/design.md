@@ -1485,11 +1485,31 @@ still sends. It closes when the peer does, and is bounded otherwise:
 
 Neither is a setting: no protocol has a say in what follows its connection's
 end. To the limits it is a connection still: it counts in `connections`, in its
-address's cap and in its loop's load until the socket closes. It gives way to
-connections that have not failed: it does not begin, and an ongoing one ends
-within 100 ms, when the server is at `max_connections`, when its budget is
-pressed (for a dialed one, the dialer's budget), or when a connection has since
-been refused for either reason or an accept has failed. A stop ends it at once,
+address's cap and in its loop's load until the socket closes.
+
+But it is never why anybody is refused. Many clients can share an address, and
+one of them that fails ten times a second would keep twenty places taken, so a
+cap of eight would shut all the others out. A connection that would be past a cap
+takes the place of the oldest such socket (of its own address, for the
+per-address and per-proxy caps) in the step that accepts it, and that socket's
+loop closes it at once. When an accept fails for want of descriptors or memory
+they are all closed. What they hold is in the budget and does not press it:
+`gnio_budget_pressed` leaves it out, so neither a listener nor a protocol that
+asks refuses for it. When the budget is pressed without them they end within 100
+ms, and none begins. For the memory to be there when a connection needs it they
+are bounded by themselves:
+
+- at most half of what the budget has above its pressure share, and 4 MiB
+  (`GNIO_BUDGET_LINGER_MOST`), which is some 120 sockets with the default
+  buffers. A failure that finds no room is not told of, and the oldest socket
+  goes to make some;
+- at most 256 of a server's (`GNIO_LINGER_MOST`), the oldest making place.
+
+A client that fails without end can so cost other failed clients their alert,
+and nothing else. A dialed connection's is bounded in the same way by the
+dialer's budget, and in a dialer without one by the caller's dials.
+
+A stop ends it at once,
 and so does its loop's destroy; none begins while the server stops. Nor does one
 where the peer failed TLS itself and said so with an alert of its own, since
 there is nothing to tell it; nor for want of memory, below, since it would hold
@@ -2475,7 +2495,13 @@ rules out:
 | `tls-failure-rest-dropped` | an alert that waits for a write in flight is dropped | `ServerTlsFailure.APeerWithOctetsInFlightReadsWhy` |
 | `tls-failure-told-for-good` | a peer that does not close after a TLS failure keeps its socket | `ServerTlsFailure.TellingIsBoundedInTime` |
 | `tls-failure-reads-on` | what is discarded after a TLS failure has no bound but the time | `ServerTlsFailure.TellingIsBoundedInOctets` |
-| `tls-failure-keeps-a-full-server` | a socket that tells of a TLS failure holds on in a full or pressed server | `ServerTlsFailure.TellingGivesWayToAServerThatRunsShort` |
+| `tls-failure-keeps-pressed-memory` | a socket that tells of a TLS failure holds on under a pressed budget | `ServerTlsFailure.TellingGivesWayToAPressedBudget` |
+| `tls-failure-keeps-its-address-out` | such sockets fill their address's cap | `ServerTlsFailure.ABrokenClientKeepsNoOtherOfItsAddressOut` |
+| `tls-failure-fills-the-server` | such sockets fill the server | `ServerTlsFailure.ABrokenClientDoesNotFillTheServer` |
+| `tls-failure-presses-the-budget` | what such sockets hold presses the budget | `Budget.WhatLingersDoesNotPressIt` |
+| `tls-failure-evicted-not-closed` | one whose place was taken keeps its socket | `ServerTlsFailure.ANewConnectionTakesItsPlace` |
+| `tls-failure-memory-unbounded` | what they hold together has no bound | `ServerTlsFailure.TellingIsBoundedInMemory` |
+| `tls-failure-number-unbounded` | their number has no bound | `ServerTlsFailure.TellingIsBoundedInNumber` |
 | `tls-failure-outlasts-a-stop` | a stop waits for a socket that tells of a TLS failure | `ServerTlsFailure.AStopCutsTellingShort` |
 | `tls-failure-told-while-stopping` | a TLS failure while the server stops holds the stop up | `ServerTlsFailure.AStoppingServerTellsNoOne` |
 | `tls-failure-dialed-unbudgeted` | a dialed socket that tells of a TLS failure holds on under a pressed budget | `DialedTlsFailure.TellingGivesWayToAPressedBudget` |

@@ -6,6 +6,8 @@
  * Copyright 2026 by Corey Pennycuff
  */
 
+#include "../../src/memory/budget_internal.h"
+
 #include <gtest/gtest.h>
 
 #include <ghoti.io/net/net.h>
@@ -318,6 +320,36 @@ TEST(Budget, PressureDefaultsToSevenEighths) {
       static_cast<uint64_t>(GNIO_BUDGET_PRESSURE_DEFAULT));
   EXPECT_EQ(gnio_budget_pressure(nullptr), 0u);
   EXPECT_FALSE(gnio_budget_pressed(nullptr));
+}
+
+// What a socket holds after its connection counts against the limit and presses
+// nobody, and is at most half of what the share leaves.
+TEST(Budget, WhatLingersDoesNotPressIt) {
+  GNIO_Budget * b = nullptr;
+  ASSERT_EQ(gnio_budget_create(nullptr, 100000, &b), GNIO_OK);
+  ASSERT_EQ(gnio_budget_set_pressure(b, 800), GNIO_OK);
+  const GNIO_Allocator * a = gnio_budget_allocator(b);
+  void * p = a->malloc_fn(a->ctx, 75000);
+  void * q = a->malloc_fn(a->ctx, 8000);
+  ASSERT_NE(p, nullptr);
+  ASSERT_NE(q, nullptr);
+  EXPECT_TRUE(gnio_budget_pressed(b));
+  EXPECT_GE(gnio_budget_excess(b), 3000u);
+  EXPECT_TRUE(gnio_budget_linger_begin(b, 8000));
+  EXPECT_FALSE(gnio_budget_pressed(b)) << "by what lingers";
+  EXPECT_FALSE(gnio_budget_linger_begin(b, 2001));
+  EXPECT_TRUE(gnio_budget_linger_begin(b, 2000));
+  gnio_budget_linger_end(b, 2000);
+  a->free_fn(a->ctx, q);
+  gnio_budget_linger_end(b, 8000);
+  EXPECT_EQ(gnio_budget_excess(b), 0u);
+  a->free_fn(a->ctx, p);
+  EXPECT_EQ(gnio_budget_destroy(b), GNIO_OK);
+
+  ASSERT_EQ(gnio_budget_create(nullptr, uint64_t{1} << 30, &b), GNIO_OK);
+  EXPECT_FALSE(gnio_budget_linger_begin(b, GNIO_BUDGET_LINGER_MOST + 1));
+  EXPECT_TRUE(gnio_budget_linger_begin(nullptr, 1));
+  EXPECT_EQ(gnio_budget_destroy(b), GNIO_OK);
 }
 
 // Pressed once the bytes held reach the share of the limit, not a byte

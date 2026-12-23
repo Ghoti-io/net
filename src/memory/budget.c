@@ -26,6 +26,8 @@
 
 #include <ghoti.io/net/macros.h>
 
+#include "budget_internal.h"
+
 #include <ghoti.io/cutil/atomic.h>
 #include <ghoti.io/net/budget.h>
 #include <stdalign.h>
@@ -56,6 +58,8 @@ struct GNIO_Budget {
   GCU_Atomic_Size peak;
   GCU_Atomic_Size refused;
   GCU_Atomic_Size pressure; // thousandths of the limit; 1 to 1000
+  // Of the bytes held, those of sockets whose connections have ended.
+  GCU_Atomic_Size lingering;
 };
 
 static void refuse(GNIO_Budget * budget) {
@@ -236,6 +240,7 @@ GNIO_Result gnio_budget_create(const GNIO_Allocator * base,
   gcu_atomic_size_init(&budget->peak, 0);
   gcu_atomic_size_init(&budget->refused, 0);
   gcu_atomic_size_init(&budget->pressure, GNIO_BUDGET_PRESSURE_DEFAULT);
+  gcu_atomic_size_init(&budget->lingering, 0);
   *out_budget = budget;
   return GNIO_OK;
 }
@@ -313,7 +318,45 @@ bool gnio_budget_pressed(const GNIO_Budget * budget) {
   }
   size_t limit = gcu_atomic_size_load(&budget->limit);
   size_t permille = gcu_atomic_size_load(&budget->pressure);
-  return gcu_atomic_size_load(&budget->held) >= pressure_bytes(limit, permille);
+  // Read first: what lingers is freed before it is counted off.
+  size_t lingering = gcu_atomic_size_load(&budget->lingering);
+  size_t held = gcu_atomic_size_load(&budget->held);
+  held = held > lingering ? held - lingering : 0;
+  return held >= pressure_bytes(limit, permille);
+}
+
+bool gnio_budget_linger_begin(GNIO_Budget * budget, size_t bytes) {
+  if (!budget) {
+    return true;
+  }
+  size_t limit = gcu_atomic_size_load(&budget->limit);
+  size_t share =
+      pressure_bytes(limit, gcu_atomic_size_load(&budget->pressure));
+  size_t most = limit > share ? (limit - share) / 2 : 0;
+  if (most > GNIO_BUDGET_LINGER_MOST) {
+    most = GNIO_BUDGET_LINGER_MOST;
+  }
+  size_t now = gcu_atomic_size_load(&budget->lingering);
+  do {
+    if (bytes > most || now > most - bytes) {
+      return false;
+    }
+  } while (!gcu_atomic_size_compare_exchange(
+      &budget->lingering, &now, now + bytes));
+  return true;
+}
+
+void gnio_budget_linger_end(GNIO_Budget * budget, size_t bytes) {
+  if (budget) {
+    gcu_atomic_size_fetch_sub(&budget->lingering, bytes);
+  }
+}
+
+size_t gnio_budget_excess(const GNIO_Budget * budget) {
+  size_t share = pressure_bytes(gcu_atomic_size_load(&budget->limit),
+      gcu_atomic_size_load(&budget->pressure));
+  size_t held = gcu_atomic_size_load(&budget->held);
+  return held >= share ? held - share + 1 : 0;
 }
 
 size_t gnio_budget_overhead(void) {

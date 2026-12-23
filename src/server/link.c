@@ -57,6 +57,7 @@
 #include <ghoti.io/net/server.h>
 
 #include "../conn/conn_internal.h"
+#include "../memory/budget_internal.h"
 #include "../tls/tls_internal.h"
 #include "dialed.h"
 #include "server_internal.h"
@@ -76,7 +77,7 @@
 #define RX_MIN 128 // a whole version 1 PROXY header (107) fits
 
 // How long a link goes on after TLS failed, and how often it looks whether its
-// server or its budget has run short meanwhile. The reasons are in
+// budget has run short meanwhile. The reasons are in
 // documentation/design.md, "Failure".
 #define TELL_MS 2000
 #define TELL_LOOK_MS 100
@@ -137,7 +138,7 @@ struct GNIO_Link {
   GNIO_IoStatus tx_status;
   uint64_t timer_at; // when the timer in flight fires, or GNIO_NEVER
   // Telling the peer that TLS failed.
-  const GNIO_Budget * budget; // a dialed link's, or NULL
+  GNIO_Budget * budget; // what counts its memory, or NULL
   bool tell;                  // the transport's close begins it
   bool fin;                   // the sending side is shut
   uint8_t * rest;             // what tls had still to send
@@ -146,7 +147,9 @@ struct GNIO_Link {
   uint64_t tell_until;     // monotonic ms
   uint64_t tell_most;      // octets to discard
   uint64_t discarded;
-  uint64_t refusals;       // the server's, as it began
+  size_t linger_bytes;     // told to the budget as lingering
+  bool lingers;            // an accepted link: `place` has its counts
+  GNIO_Lingering place;
   GCU_Loop_Op post_op;
   GCU_Loop_Op read_op;
   GCU_Loop_Op write_op;
@@ -160,6 +163,7 @@ static void timer_done(GCU_Loop_Op * op, void * ud);
 static void deferred_done(GCU_Loop_Op * op, void * ud);
 static void link_close(GNIO_Link * link, bool abortive);
 static void link_free(GNIO_Link * link);
+static void evicted_done(GCU_Loop_Op * op, void * ud);
 static bool tell_failure(void * ctx, const uint8_t * rest, size_t len);
 static void tell_begin(GNIO_Link * link);
 static void tell_step(GNIO_Link * link);
@@ -301,6 +305,7 @@ GNIO_Link * gnio_link_create(GNIO_Server * s, const GNIO_LinkStart * st) {
     gnio_tls_endpoint_hold(link->tls);
   }
   link->sock = st->sock;
+  link->budget = s->budget;
   link->table = st->table;
   link->key = st->key;
   link->hold_bytes = st->hold_bytes;
@@ -652,26 +657,17 @@ static void link_close(GNIO_Link * link, bool abortive) {
  * left and the FIN, and discards what comes, until the peer closes, or for
  * TELL_MS, or up to `max_unread_bytes` octets, whichever is first.
  *
- * The connection still counts against every limit it was accepted under. A
- * peer that failed TLS is not to keep out one that has not, so this gives way
- * at once to a stop (gnio_link_stop()), and at its next look to a server that
- * is full or has refused a connection for want of room, or to a pressed
- * budget; and it does not begin in any of those.
+ * The connection still counts against every limit it was accepted under, until
+ * a new one needs its place: then that one has it, and this is closed
+ * (evicted_done()). It gives way at once to a stop too (gnio_link_stop()), and
+ * at its next look to a budget that is pressed without it.
  */
-
-static bool may_tell(GNIO_Link * link, uint64_t * refusals) {
-  if (link->dialed) {
-    *refusals = 0;
-    return !link->budget || !gnio_budget_pressed(link->budget);
-  }
-  return gnio_server_has_room(link->server, refusals);
-}
 
 static bool tell_failure(void * ctx, const uint8_t * rest, size_t len) {
   GNIO_Link * link = ctx;
   if (link->phase != PHASE_RUNNING || link->tx_status != GNIO_IO_OK
       || (link->server && link->loop->stopping)
-      || !may_tell(link, &link->refusals)) {
+      || gnio_budget_pressed(link->budget)) {
     return false;
   }
   if (len > 0) {
@@ -681,6 +677,25 @@ static bool tell_failure(void * ctx, const uint8_t * rest, size_t len) {
     }
     memcpy(link->rest, rest, len);
     link->rest_len = len;
+  }
+  size_t bytes = sizeof *link + link->rx_cap + link->tx_cap + len;
+  if (!gnio_budget_linger_begin(link->budget, bytes)) {
+    // Enough others are being told. The next finds the oldest gone.
+    if (!link->dialed) {
+      gnio_server_linger_shed(link->server);
+    }
+    return false;
+  }
+  link->linger_bytes = bytes;
+  if (!link->dialed) {
+    link->lingers = true;
+    link->place.table = link->table;
+    link->table = NULL;
+    link->place.key = link->key;
+    link->place.loop = link->loop;
+    link->place.bytes = bytes;
+    gcu_loop_op_init(&link->place.op, evicted_done, link);
+    gnio_server_linger_begin(link->server, &link->place);
   }
   link->tell = true;
   return true;
@@ -725,13 +740,11 @@ static void tell_step(GNIO_Link * link) {
     }
   }
   uint64_t now = now_ms();
-  uint64_t refusals = 0;
   if (link->discarded > link->tell_most) {
     link_close(link, true);
     return;
   }
-  if (now >= link->tell_until || !may_tell(link, &refusals)
-      || refusals != link->refusals) {
+  if (now >= link->tell_until || gnio_budget_pressed(link->budget)) {
     link_close(link, !link->fin);
     return;
   }
@@ -772,6 +785,16 @@ static void unlist(GNIO_Link * link) {
   link->next = NULL;
 }
 
+/* The server has given this link's place to a new connection. */
+static void evicted_done(GCU_Loop_Op * op, void * ud) {
+  (void)op; // cancelled by the loop's destroy, which closes it too
+  GNIO_Link * link = ud;
+  link_enter(link);
+  gnio_server_linger_told(link->server, &link->place);
+  link_close(link, !link->fin); // or it is closing already
+  link_exit(link);
+}
+
 static void link_free(GNIO_Link * link) {
   if (link->dialed) {
     link->phase = PHASE_FREEING;
@@ -779,8 +802,12 @@ static void link_free(GNIO_Link * link) {
     l_free(link->alloc, link->rest);
     l_free(link->alloc, link->rx);
     l_free(link->alloc, link->tx);
-    l_free_link(link);
+    gnio_budget_linger_end(link->budget, link->linger_bytes);
+    l_free_link(link); // last: its budget may be destroyed from here on
     return;
+  }
+  if (link->lingers && !gnio_server_linger_end(link->server, &link->place)) {
+    return; // evicted_done() is on its way, and comes here
   }
   GNIO_Server * s = link->server;
   GNIO_Loop * loop = link->loop;
@@ -793,10 +820,12 @@ static void link_free(GNIO_Link * link) {
   }
   (void)gcu_socket_close(link->sock);
   unlist(link);
-  gnio_server_link_gone(s, loop, link->table, &link->key, true);
+  gnio_server_link_gone(
+      s, loop, link->table, &link->key, true, !link->lingers);
   l_free(link->alloc, link->rest);
   l_free(link->alloc, link->rx);
   l_free(link->alloc, link->tx);
+  gnio_budget_linger_end(link->budget, link->linger_bytes);
   l_free_link(link);
   gnio_loop_check_drained(loop);
 }
@@ -879,7 +908,7 @@ bool gnio_link_dialed(const GNIO_Allocator * allocator, GCU_Loop * loop,
 
 GNIO_Result gnio_link_attach(const GNIO_Transport * transport,
     GNIO_Conn * conn, const GNIO_Limits * limits, uint64_t handshake_ms,
-    const GNIO_Clock * clock, const GNIO_Budget * budget) {
+    const GNIO_Clock * clock, GNIO_Budget * budget) {
   if (transport->close != t_close) {
     return GNIO_OK;
   }
@@ -1103,7 +1132,7 @@ static void post_done(GCU_Loop_Op * op, void * ud) {
     // back what it was counted for.
     GNIO_Loop * loop = link->loop;
     gnio_server_reset_socket(link->sock);
-    gnio_server_link_gone(s, loop, link->table, &link->key, false);
+    gnio_server_link_gone(s, loop, link->table, &link->key, false, true);
     l_free_link(link);
     gnio_loop_check_drained(loop);
     return;
