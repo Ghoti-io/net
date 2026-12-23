@@ -1,266 +1,347 @@
 # Ghoti.io Net
 
-The connection layer of the Ghoti.io network libraries (`GNIO`). It joins the
-operating-system primitives in [cutil](https://github.com/Ghoti-io/cutil) -
-sockets, the event loop, the system resolver - to the protocol libraries above
-it, so that every protocol runtime gets dialing, listening, byte streams,
-deadlines, memory accounting and TLS without writing them again. It holds
-nothing specific to one protocol. It is part of the [Ghoti.io
-suite](https://github.com/Ghoti-io/suite).
+Write a network server or client without writing the hard parts. You give the
+library a few functions to call: a connection opened, some bytes arrived, it
+ended. The library opens and accepts the connections, encrypts them with TLS if
+you want, and enforces time limits and memory limits.
 
-## Status
+It knows nothing about any particular protocol, so it suits one you design
+yourself. It is written in C17, works from C++, and is part of the
+[Ghoti.io suite](https://github.com/Ghoti-io/suite).
 
-**In progress.** Implemented: the limits, the memory budget, the clocks,
-connections with their streams, the scripted transport a protocol is tested on,
-listening, dialing by name or address, TLS in both roles, and fibers.
-Connection pooling and dialing through a proxy are not implemented. No
-interface is stable until the suite's first release.
+> If you want a web server, use
+> [Ghoti.io HTTP Server](https://github.com/Ghoti-io/http-server), which is built
+> on this library.
 
-## Scope
+**Net is not finished.** It cannot yet reuse client connections from a pool,
+connect through a proxy, or use UDP. The rest of this page works today.
 
-What the library does:
+**Contents:** [A first look](#a-first-look) · [Get it](#get-it) · [What's in the box](#whats-in-the-box) · [A client](#a-client) · [TLS](#tls) · [Good to know](#good-to-know) · [Learn more](#learn-more) · [Platforms](#platforms-and-status) · [Working on Net](#working-on-net)
 
-- **Listening.** Listeners and accept, with each connection handed to the
-  least-loaded event loop; caps on connections in total and per address, and on
-  handshakes in progress; adopting a listening socket inherited from a parent
-  process; the PROXY protocol, versions 1 and 2, from listed sources only;
-  backoff on accept errors.
-- **Streams.** A connection is a byte stream with backpressure in both
-  directions and a half-close. While the protocol has paused reading, one
-  bounded read stays posted, so that a peer's close or reset is still seen.
-- **Deadlines.** One deadline per connection on the event loop's monotonic
-  clock, and progress rates for reads and writes.
-- **Memory.** A counting wrapper around the caller's allocator, and a budget
-  shared by everything a server holds.
-- **TLS wrapping**, through [tls](https://github.com/Ghoti-io/tls): from the
-  first byte, or mid-stream (STARTTLS). A mid-stream upgrade is refused when
-  plaintext past the upgrade point has already been read (RFC 3207, section
-  4.2). The negotiated ALPN protocol is reported to the protocol above, and a
-  handshake suspended while the TLS library waits for revocation evidence, and
-  a replacement of the TLS configuration, are carried through to it. TLS 1.3
-  early data, when the configuration accepts it, reaches a protocol apart from
-  ordinary data and ahead of it, because it may have been replayed; a protocol
-  that does not ask for it apart gets it only once the handshake is done.
-- **Dialing**, through a resolver interface: asynchronous, cancelable, and
-  delivering answers per address family as they arrive. The default resolver is
-  cutil's system resolver; [dns-client](https://github.com/Ghoti-io/dns-client)
-  can take its place without a change here. Connection attempts follow Happy
-  Eyeballs (RFC 8305). A dial-by-address entry never calls a resolver, so a
-  resolver can use these sockets without recursing.
-- **A test seam for protocols.** A scripted transport and a virtual clock (a
-  monotonic millisecond and a Unix second), so that a protocol library can test
-  against a scripted peer without a network.
-- **Fibers.** Parking a fiber until a connection is readable or writable or a
-  deadline passes, under a scheduler the caller supplies.
+## A first look
 
-What a protocol decides stays with the protocol: dispatch on the negotiated
-ALPN protocol, message formats and status codes, per-protocol timeout values,
-and early-data policy. SOCKS5 and HTTP CONNECT proxies, connection pooling and
-datagram endpoints are not implemented; each waits for a library that needs it.
-
-## Where it sits
-
-The Ghoti.io network libraries are built in four layers:
-
-1. **Operating-system primitives** in `cutil`: sockets, the event loop, and the
-   system resolver.
-2. **Codecs**, one library per protocol family, with no I/O: bytes in and bytes
-   out, testable and fuzzable without a network.
-   [http](https://github.com/Ghoti-io/http), `tls` and
-   [dns](https://github.com/Ghoti-io/dns) are codecs.
-3. **The connection layer**, `net`: dialing, listening, byte streams,
-   deadlines, memory accounting and TLS wrapping. It holds nothing specific to
-   one protocol.
-4. **Runtimes**, one per protocol and role, each a codec joined to `net`:
-   [http-server](https://github.com/Ghoti-io/http-server),
-   [http-client](https://github.com/Ghoti-io/http-client) and `dns-client`.
-
-A codec takes the bare protocol name, its runtimes take `<protocol>-server` and
-`<protocol>-client`, and the connection layer has the one neutral name.
-
-This library is layer 3. Every runtime depends on it; it depends on no runtime
-and no codec except `tls`, whose connections it wraps around a socket.
-
-## Dependencies
-
-It depends on [cutil](https://github.com/Ghoti-io/cutil), for the allocator,
-the event loop, sockets and threads; [tls](https://github.com/Ghoti-io/tls),
-for TLS wrapping; and [security](https://github.com/Ghoti-io/security), for
-wiping ticket keys. A library is declared as a dependency only once code here
-calls into it. `certificate` is not among them: nothing here calls one of its
-functions, and its types (keys, trust stores) reach a caller through `tls`'s
-interface.
-
-pkg-config is the only way the library finds another; a dependency it cannot
-find is a hard error naming the fix.
-
-## Example
+This program, `lines.c`, is a server. It greets each client, then sends back
+whatever the client sends.
 
 ```c
 #include <ghoti.io/net/net.h>
-
 #include <stdio.h>
+#include <string.h>
+
+static void opened(GNIO_Conn * conn, void * ctx) {
+  (void)ctx;
+  gnio_conn_write(conn, (const uint8_t *)"Hello!\n", 7);
+}
+
+// Send back whatever arrives. If the client is not reading its answers, hang up.
+static void data(GNIO_Conn * conn, void * ctx, const uint8_t * bytes, size_t length) {
+  (void)ctx;
+  if (gnio_conn_write(conn, bytes, length) != GNIO_OK) {
+    gnio_conn_close(conn, GNIO_END_LIMIT);
+  }
+}
+
+// The client has finished sending. Finish too, once everything has been sent.
+static void finished(GNIO_Conn * conn, void * ctx) {
+  (void)ctx;
+  gnio_conn_shutdown_write(conn);
+}
+
+static void ended(GNIO_Conn * conn, void * ctx, GNIO_EndReason reason) {
+  (void)ctx;
+  printf("%llu bytes in, %llu out, %s\n",
+      (unsigned long long)gnio_conn_bytes_in(conn),
+      (unsigned long long)gnio_conn_bytes_out(conn),
+      gnio_end_reason_string(reason));
+}
+
+// Called for each new connection: choose the functions that will handle it.
+static GNIO_Result accepted(void * ctx, const GNIO_ConnInfo * info,
+    GNIO_ConnHandler * handler, void ** conn_ctx) {
+  (void)ctx;
+  (void)info;
+  *handler = (GNIO_ConnHandler){
+      .on_open = opened, .on_data = data, .on_read_eof = finished, .on_end = ended};
+  *conn_ctx = NULL; // Passed to those functions as ctx.
+  return GNIO_OK;
+}
 
 int main(void) {
-  printf("Ghoti.io Net %s (0x%06x)\n", gnio_version_string(),
-      gnio_version_number());
-  return 0;
+  GNIO_ServerConfig config;
+  gnio_server_config_default(&config);
+  GNIO_ListenerConfig listener = {.on_accept = accepted};
+
+  GCU_Socket_Address address;
+  gcu_socket_address_loopback(&address, GCU_SOCKET_IPV4, 7000);
+
+  GNIO_Server * server = NULL;
+  GNIO_Result r = gnio_server_create(&config, &server);
+  if (r == GNIO_OK) {
+    r = gnio_server_run_threads(server, 1);
+  }
+  if (r == GNIO_OK) {
+    r = gnio_server_listen(server, &address, &listener, NULL);
+  }
+  if (r == GNIO_OK) {
+    printf("Listening on 127.0.0.1:7000 - press Enter to stop\n");
+    getchar();
+  }
+  else {
+    fprintf(stderr, "failed: %s\n", gnio_result_string(r));
+  }
+
+  if (server) {
+    gnio_server_stop(server, 5000); // Give connections up to 5 seconds to finish.
+    gnio_server_join(server);
+    gnio_server_destroy(server, NULL);
+  }
+  return r == GNIO_OK ? 0 : 1;
 }
 ```
 
-`examples/version.c` is this program; `make examples` builds it.
-`examples/toyline.c` is a fuller one: a line protocol served by a listener over
-TLS, from the first byte or upgraded by an SMTP-shaped STARTTLS, which `openssl
-s_client -starttls smtp` and `gnutls-cli --starttls-proto=smtp` can drive.
-`examples/dial.c` is a client: it dials a host by name, with TLS when given a
-certificate file to trust, sends a line and prints the answer.
+Run it, and from another terminal type something to it with `nc 127.0.0.1 7000`,
+or run the [client below](#a-client). For that client, the server prints:
 
-## The API
-
-- `core.h`: `GNIO_Result`, the result vocabulary every Ghoti.io library shares
-  plus the optional pair `GNIO_ERR_REFUSED` and `GNIO_ERR_CANCELLED`, and
-  `gnio_result_string`; `GNIO_Limits` and `GNIO_Timeouts` with their
-  `_default()` initializers; the version of the linked library
-  (`gnio_version_string`, `gnio_version_number`) beside the `GNIO_VERSION_*`
-  macros of the headers.
-- `allocator.h`: `GNIO_Allocator`, which is cutil's `GCU_Allocator`, and
-  `gnio_allocator_default`.
-- `budget.h`: `GNIO_Budget`, a memory budget whose counting allocator wraps
-  the caller's, refuses an allocation that would pass its limit, and reports
-  the bytes held and the peak; safe to allocate through from any thread.
-- `clock.h`: `GNIO_Clock`, the monotonic millisecond and the Unix second a
-  connection reads; `gnio_clock_system`, the operating system's, whose
-  millisecond is the one cutil's event loop times by; and `GNIO_VirtualClock`,
-  a clock a test moves by hand.
-- `conn.h`: `GNIO_Conn`, a connection between a protocol's callbacks and a
-  `GNIO_Transport`: bytes in order, pause and resume, a bounded holding read
-  that still sees the peer's close while paused, output refused whole past its
-  bound, the half-close in both directions, the staged (lingering) close with
-  its time and byte bounds from the protocol, the truncated close, and one
-  `on_end` with the reason; a deadline and read and write progress rules
-  (`GNIO_Progress`) on the monotonic clock, with `gnio_conn_next_wakeup` and
-  `gnio_conn_tick` for the driver; and the bytes moved and the connection's
-  age.
-- `tls.h`: TLS under a connection, in the server or the client role.
-  `GNIO_TlsSettings` (the `tls` configuration, the protocol's ALPN list, strict
-  server names - on by default whenever an identity has a name - and whether a
-  client that names nothing is served); `GNIO_TlsEndpoint`, whose context is
-  swapped for new connections while old ones finish on theirs, with ticket-key
-  rotation; `GNIO_TlsRef`, a borrowed object released once at its last use;
-  `GNIO_TlsFetcher`, the interface a handshake suspended for revocation
-  evidence is answered through; and `gnio_tls_nist_preset`, NIST SP 800-52 Rev.
-  2's suites and groups. In `conn.h`, `gnio_conn_start_tls` starts TLS from the
-  first byte or as an upgrade, refusing plaintext read past the upgrade command
-  (RFC 3207, section 4.2); a stream that ends without `close_notify` is
-  reported as truncated, never as a clean end; the handshake has its own
-  deadline and per-loop count; early data comes to its own callback;
-  `gnio_conn_tls_request_client_auth` asks a client for its certificate after
-  the handshake; a peer's request to renegotiate is refused and reported; and
-  the `gnio_conn_tls_*` accessors report what was negotiated.
-- `script.h`: `GNIO_Script`, the scripted transport: a peer that sends bytes in
-  chosen cuts, reads output, lets virtual time pass, closes and resets, so that
-  a protocol is tested without sockets or real time; and a scripted revocation
-  fetcher, resolver and connector.
-- `proxy.h`: `gnio_proxy_parse`, the PROXY protocol header, versions 1 and
-  2, read from the first bytes of a connection: bounded, checked field by
-  field (the checksum included), and never guessed at.
-- `server.h`: `GNIO_Server`, listening. Event loops attached by the caller or
-  run on threads of the server's own; listeners bound here or adopted from a
-  parent process (on Windows, `gnio_server_adopt_shared_listener`), and one
-  closed by itself while the rest go on (`gnio_listener_close`); each connection
-  handed to the least-loaded loop; caps in
-  total, per client (an IPv4-mapped address counted as its IPv4 address, IPv6
-  per /64) and per forwarding proxy; a pause on accept errors that mean a
-  resource ran out, 10 ms doubling to 1 s; PROXY listeners that take the header
-  from listed sources only and report the client it names; listeners that serve
-  TLS from the first byte; limits and timeouts changed while it runs
-  (`gnio_server_reconfigure`); work posted to one of its loops
-  (`gnio_server_post`); the address-prefix rule its lists use
-  (`gnio_prefix_match`) and the reader of a prefix's text
-  (`gnio_prefix_parse`); and a stop that always finishes, with a drain time.
-- `observe.h`: the end hook, called once as each connection ends with why, what
-  TLS said, how many bytes moved and how long it lasted, and never a byte of
-  what moved, for a server's connections and a dialer's; `gnio_server_stats`
-  answers the counts beside it.
-- `dial.h` and `resolve.h`: `GNIO_Dialer`, connecting by name or address
-  with Happy Eyeballs (RFC 8305) and RFC 6724's ordering, over a resolver and
-  a connector: by default the system's resolver (`gnio_resolver_system`) and
-  sockets on the event loop, or the scripted ones of `script.h`; with TLS from
-  the first byte on request. `examples/dial.c` shows it.
-- `fiber.h`: `GNIO_FiberConn`, a connection used from a fiber that parks
-  until it is readable or writable or a deadline passes, under the caller's
-  scheduler or the one over a cutil loop.
-- `inherit.h`: `gnio_inherited_from_environment`, the listening sockets a
-  service manager passed (`LISTEN_FDS`, `LISTEN_FDNAMES`), taken only when
-  `LISTEN_PID` (and, on Linux, `LISTEN_PIDFDID`) names this process.
-- `net.h` includes everything.
-
-The design, and the conventions the code follows, are in
-[documentation/design.md](documentation/design.md).
-
-## Building
-
-```bash
-export PKG_CONFIG_PATH="<prefix>/share/pkgconfig"
-make test PREFIX=<prefix>
+```
+Listening on 127.0.0.1:7000 - press Enter to stop
+13 bytes in, 20 out, closed
 ```
 
-`<prefix>` holds the dependencies, installed by the suite's `install.sh` or by
-each library's `make install PREFIX=<prefix>`. Pass `PREFIX` on every make: it
-is also what gives the built programs their run path. Once installed, a program
-links with `pkg-config --cflags --libs ghoti.io-net-0`.
+## Get it
 
-`make test` runs the unit tests and these gates:
+Net comes with the Ghoti.io suite. Follow the
+[suite's instructions](https://github.com/Ghoti-io/suite) to build and install
+the libraries, then compile your program with:
 
-- `check-symbols`: every exported symbol carries the version namespace;
-- `check-aliasing`: strict-aliasing warnings are armed;
-- `check-stamps`: every compile rule records its flags;
-- `check-harden`: no hardening flag was lost on the way to the objects, and the shared library binds its calls at load (Linux);
-- `check-counters`: a count is changed and read only atomically;
-- `check-edges`: the library includes and links nothing but its declared
-  dependencies;
-- `examples`: the examples build;
-- `check-sanitizer-build`: the ASan+UBSan and ThreadSanitizer test programs
-  build;
-- `fuzz-replay`: each fuzz harness replays its corpus;
-- `check-gate-tools`: what the heavier gates below are made of tells a fault
-  from none, and each fault planted for them has its place;
-- `check-fuzz-ub`: undefined behavior ends a fuzzing campaign (skipped, with a
-  message, where there is no clang);
-- `check-interop-anchors`: each defect planted for the interoperability check
-  still applies to the source (no container is run);
-- `check-defects`: each planted defect turns the tests red
-  (`GHOTI_PLANT_WORKERS` sets how many run at once);
-- `check-defects-selftest`: the script behind `check-defects` fails when one
-  does not.
+```bash
+cc -o lines lines.c $(pkg-config --cflags --libs ghoti.io-net-0)
+```
 
-These run the same tests under an instrument, or look for what no test asks.
-They take longer, so `make test` leaves them out:
+The suite's "Use a library in your program" section covers the setup this
+command needs.
 
-| Target | What it does |
+## What's in the box
+
+`#include <ghoti.io/net/net.h>` brings in everything. You can also include only
+the header you need.
+
+| I want to... | Header | Start with |
+| --- | --- | --- |
+| Accept connections | [`server.h`](include/ghoti.io/net/server.h) | `gnio_server_create()`, `gnio_server_listen()` |
+| Connect by name or address | [`dial.h`](include/ghoti.io/net/dial.h) | `gnio_dial_name()`, `gnio_dial_address()` |
+| Send, pause, or close a connection | [`conn.h`](include/ghoti.io/net/conn.h) | `gnio_conn_write()`, `gnio_conn_pause_read()`, `gnio_conn_close_staged()` |
+| Give up on a slow or silent peer | [`conn.h`](include/ghoti.io/net/conn.h) | `gnio_conn_set_deadline()`, `gnio_conn_set_read_progress()` |
+| Use TLS, from the start or later | [`tls.h`](include/ghoti.io/net/tls.h), [`conn.h`](include/ghoti.io/net/conn.h) | `gnio_tls_endpoint_create()`, `gnio_conn_start_tls()` |
+| Write straight-line code instead of callbacks | [`fiber.h`](include/ghoti.io/net/fiber.h) | `gnio_fiber_conn_read()`, `gnio_fiber_park()` |
+| Change the limits and timeouts | [`core.h`](include/ghoti.io/net/core.h) | `gnio_limits_default()`, `gnio_timeouts_default()` |
+| Change them while the server runs | [`server.h`](include/ghoti.io/net/server.h) | `gnio_server_reconfigure()` |
+| Stop listening on one address and keep the rest | [`server.h`](include/ghoti.io/net/server.h) | `gnio_listener_close()` |
+| Learn the real client's address behind a load balancer | [`server.h`](include/ghoti.io/net/server.h), [`proxy.h`](include/ghoti.io/net/proxy.h) | `proxy_protocol` in `GNIO_ListenerConfig` |
+| Take over sockets from systemd | [`inherit.h`](include/ghoti.io/net/inherit.h) | `gnio_inherited_from_environment()` |
+| Count and log connections | [`server.h`](include/ghoti.io/net/server.h), [`observe.h`](include/ghoti.io/net/observe.h) | `gnio_server_stats()`, `GNIO_EndHook` |
+| Look names up my own way | [`resolve.h`](include/ghoti.io/net/resolve.h) | `GNIO_Resolver` |
+| Test my protocol with no network and no waiting | [`script.h`](include/ghoti.io/net/script.h), [`clock.h`](include/ghoti.io/net/clock.h) | `GNIO_Script`, `GNIO_VirtualClock` |
+
+## A client
+
+This program, `dial.c`, connects to the server above. It uses the same kind of
+functions as the server. A client also needs an event loop, which comes from
+[CUtil](https://github.com/Ghoti-io/cutil).
+
+```c
+#include <ghoti.io/cutil/loop.h>
+#include <ghoti.io/net/net.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct Client {
+  GNIO_Conn * conn;
+  bool done;
+} Client;
+
+static void opened(GNIO_Conn * conn, void * ctx) {
+  (void)ctx;
+  gnio_conn_write(conn, (const uint8_t *)"How are you?\n", 13);
+  gnio_conn_shutdown_write(conn); // That is all this program has to say.
+}
+
+static void data(GNIO_Conn * conn, void * ctx, const uint8_t * bytes, size_t length) {
+  (void)conn;
+  (void)ctx;
+  fwrite(bytes, 1, length, stdout);
+}
+
+static void ended(GNIO_Conn * conn, void * ctx, GNIO_EndReason reason) {
+  (void)conn;
+  Client * client = ctx;
+  printf("%s\n", gnio_end_reason_string(reason));
+  client->done = true;
+}
+
+// Called once, when the connection is made or could not be.
+static void dialed(void * user, GNIO_Dial * dial, GNIO_Result result, GNIO_Conn * conn,
+    const GNIO_DialReport * report) {
+  (void)dial;
+  Client * client = user;
+  client->conn = conn;
+  if (result != GNIO_OK) {
+    fprintf(stderr, "cannot connect: %s\n", gnio_dial_failure_string(report->failure));
+    client->done = true;
+  }
+}
+
+int main(void) {
+  Client client = {0};
+  GCU_Loop * loop = NULL;
+  if (gcu_loop_create(&loop, NULL) != GCU_LOOP_OK) {
+    return 1;
+  }
+  GNIO_DialerConfig config;
+  gnio_dialer_config_default(&config);
+  GNIO_Dialer * dialer = NULL;
+  GNIO_Result r = gnio_dialer_create(&config, &dialer);
+
+  GNIO_DialOptions options = {
+      .handler = {.on_open = opened, .on_data = data, .on_end = ended},
+      .ctx = &client,
+      .on_dialed = dialed,
+      .user = &client};
+  if (r == GNIO_OK) {
+    r = gnio_dial_name(dialer, loop, "localhost", strlen("localhost"), 7000,
+        &options, NULL);
+  }
+  while (r == GNIO_OK && !client.done && gcu_loop_run_once(loop, -1) == GCU_LOOP_OK) {
+  }
+
+  gnio_conn_destroy(client.conn);
+  // Let the loop finish what the dial left behind, then clean up.
+  while (gnio_dialer_outstanding(dialer)
+      && gcu_loop_run_once(loop, -1) == GCU_LOOP_OK) {
+  }
+  gnio_dialer_destroy(dialer, NULL);
+  gcu_loop_destroy(loop);
+  return r == GNIO_OK && client.conn ? 0 : 1;
+}
+```
+
+It prints:
+
+```
+Hello!
+How are you?
+closed
+```
+
+If a name has several addresses, the dialer tries them for you. When one is slow
+to answer it starts on the next, and it uses the first that connects.
+
+## TLS
+
+The functions that handle a connection stay the same with TLS. They still see
+plain text.
+
+- **A server:** make an endpoint with `gnio_tls_endpoint_create()` and put it in
+  the `tls` field of the `GNIO_ListenerConfig`.
+- **A client:** make an endpoint with the client role and put it in the `tls`
+  field of the `GNIO_DialOptions`.
+- **An upgrade in mid-conversation**, such as STARTTLS: call
+  `gnio_conn_start_tls()`.
+
+Two example programs show the whole of it, including loading certificates:
+[`toyline.c`](examples/toyline.c) is a server and [`dial.c`](examples/dial.c) is
+a client. `make examples` builds both.
+
+## Good to know
+
+- **Do not block in a callback.** Many connections share one thread, and all of
+  them wait while your function runs. A connection stays on one thread, so its
+  callbacks never run at the same time as each other.
+- **`gnio_conn_write()` takes all of the data or none of it.** A connection holds
+  at most 64 KiB that the peer has not taken. A write that would pass that returns
+  `GNIO_ERR_LIMIT`. To send a lot, write what `gnio_conn_output_room()` allows,
+  and continue from the `on_drain` callback.
+- **Data arrives in pieces of any size.** One message from the peer may come in
+  several calls, or several messages in one. Copy what you need: the bytes are
+  only valid during the call.
+- **`gnio_conn_close()` throws away what has not been sent.** To finish politely,
+  use `gnio_conn_shutdown_write()` or `gnio_conn_close_staged()`.
+- **`on_end` is called once for each connection**, whatever ended it. A
+  connection that fails its TLS handshake gets `on_end` without `on_open`. It is the place to free your own data. On a server, the connection itself is
+  freed for you. On a client, call `gnio_conn_destroy()`.
+- **A server never waits forever to stop.** `gnio_server_stop()` gives
+  connections the time you choose, then ends those that remain. Call
+  `gnio_server_join()` next, and `gnio_server_destroy()` last.
+- **Every limit has a default.** A server allows 10,000 connections, 256 from one
+  client address, and 512 MiB of memory for everything it holds. A TLS handshake
+  has 10 seconds, and connecting has 30.
+- **There is no idle timeout by default**, because only your protocol knows what
+  is too long. Set one with `gnio_conn_set_deadline()`.
+- **The operating system holds data too.** On Linux, `max_unread_bytes` bounds
+  what it stores for you while you are not reading (2 MiB for each connection),
+  and `max_unsent_bytes` bounds what it holds that has not been sent (128 KiB).
+  On other systems these two settings do nothing.
+- **A peer that fails the TLS handshake is told why** before the connection
+  closes. This can keep the socket open for up to two more seconds.
+
+## Learn more
+
+- [Design](documentation/design.md): how each part behaves, every default and the
+  reason for it, and the rules TLS follows.
+
+For the full reference, run `make docs` and open `docs/html/index.html`.
+
+## Platforms and status
+
+Net has not had its first release, so its API can still change. Its TLS is tested
+against OpenSSL and GnuTLS, as a server and as a client.
+
+Not included:
+
+- A pool of client connections.
+- Connecting through a SOCKS5 or HTTP proxy.
+- UDP.
+
+| Platform | State |
 | --- | --- |
-| `test-asan` | the tests under AddressSanitizer and UndefinedBehaviorSanitizer |
-| `test-valgrind` | the tests under Valgrind |
-| `test-tsan` | the tests under ThreadSanitizer; every Ghoti.io library in the prefix has to be built with it too, and the target names one that is not |
-| `check-alloc-sweep` | each fuzz corpus file once for every allocation made during it, with that one refused, and again with every later one refused too (glibc only) |
-| `fuzz` | each fuzz harness as a campaign of `FUZZ_TIME` seconds (it needs clang) |
-| `coverage` | the lines the tests run, and a list of those they do not |
-| `check-gate-plants` | for each gate above but `coverage`, planted faults it has to report (`GATE` names one gate) |
+| Linux | The main platform, tested with every change |
+| Windows | Cross-built and tested under Wine; not tested on a real Windows machine |
+| macOS | Does not work yet: CUtil's event loop does not support it |
 
-Each runs every program to its end and names what failed; `TEST_ONLY` (or
-`SWEEP_ONLY`) then runs only that again, and `TEST_FILTER` is a googletest
-filter.
+## Working on Net
 
-`make check-interop` runs `examples/toyline`
-against `openssl s_client` and `gnutls-cli`, and `examples/dial` against
-`openssl s_server` and `gnutls-serv`, in containers (it needs podman, or the
-engine `$GHOTI_CONTAINER_ENGINE` names, and the pinned images), and `make
-interop-plants` shows that it catches the defects planted for it. `make help`
-lists the main targets.
+Net needs [CUtil](https://github.com/Ghoti-io/cutil) (sockets and the event loop),
+[TLS](https://github.com/Ghoti-io/tls) and
+[Security](https://github.com/Ghoti-io/security) (wiping keys from memory). The
+suite installs them for you. The tests also need
+[GoogleTest](https://github.com/google/googletest) and Python 3.
+
+From the directory that holds `suite/` and `libs/`, after a local install:
+
+```bash
+export PKG_CONFIG_PATH="$PWD/.local/share/pkgconfig"
+make -C libs/net test PREFIX="$PWD/.local"
+```
+
+| Command | What it does |
+| --- | --- |
+| `make test` | Runs the tests, builds the examples, and checks that the tests catch planted bugs |
+| `make test-asan` | Runs the tests with memory and undefined-behavior checks |
+| `make test-valgrind` | Runs the tests under Valgrind |
+| `make test-tsan` | Looks for data races. Every Ghoti.io library in the prefix must be built the same way |
+| `make check-alloc-sweep` | Checks what happens when each memory allocation fails |
+| `make check-interop` | Runs the examples against OpenSSL and GnuTLS (needs Podman or Docker) |
+| `make coverage` | Reports how much of the code the tests reach |
+| `make fuzz` | Builds and runs the fuzzers (needs Clang) |
+| `make help` | Lists everything else |
+
+The [design page](documentation/design.md) describes these checks.
 
 ## License
 
-LGPL-3.0-only. `COPYING` holds the GPL-3.0 and `COPYING.LESSER` the LGPL-3.0
-that is written as additional permissions on top of it. Contributions are not
-being accepted at this time; `CONTRIBUTING.md` says why. `SECURITY.md` says how
-to report a vulnerability.
+LGPL-3.0-only. See [COPYING.LESSER](COPYING.LESSER) for the license, and
+[COPYING](COPYING) for the GPL text it is written as additional permissions
+on top of.
+
+Contributions are not being accepted at this time; see
+[CONTRIBUTING.md](CONTRIBUTING.md) for what is useful instead.
