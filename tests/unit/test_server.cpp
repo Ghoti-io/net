@@ -5741,13 +5741,19 @@ TEST(ListenerClose, FromInsideOnClosedAndAfterAFailure) {
 #endif
   // The first is given back from inside its on_closed, the second later.
   std::atomic<int> closed_in{0};
+  std::atomic<bool> listened{false};
   f.on_closed_hook = [&](GNIO_Listener * l) {
     if (closed_in == 0) {
+      // Not while f.listen() still asks the listener for its address.
+      while (!listened) {
+        std::this_thread::sleep_for(1ms);
+      }
       closed_in = gnio_listener_close(l) == GNIO_OK ? 1 : -1;
     }
   };
   g_accept_fail = 1;
   (void)f.listen();
+  listened = true;
   EXPECT_TRUE(eventually([&] { return closed_in.load() == 1; }));
   EXPECT_TRUE(eventually([&] { return listeners_of(f.s) == 0; }));
   EXPECT_EQ(events_of(f, GNIO_SERVER_EVENT_LISTENER_FAILED), 1u);
@@ -5832,6 +5838,40 @@ TEST(ListenerClose, ItsLoopIsDestroyedFirst) {
   EXPECT_EQ(events_of(f, GNIO_SERVER_EVENT_LISTENER_CLOSED), 1u);
   EXPECT_EQ(f.closed_calls.load(), 1);
   EXPECT_EQ(listeners_of(f.s), 0u);
+}
+
+// Against the contract, and refused while the listener is there to say so: its
+// close is on its way already.
+TEST(ListenerClose, ASecondCallIsRefused) {
+  Fixture f;
+  f.make();
+  TestLoop * idle = f.add_loop(false); // never run
+  GNIO_Listener * l = nullptr;
+  (void)f.listen(nullptr, "127.0.0.1", &l);
+  ASSERT_EQ(gnio_listener_close(l), GNIO_OK);
+  EXPECT_EQ(gnio_listener_close(l), GNIO_ERR_REFUSED);
+  idle->finish();
+  EXPECT_EQ(events_of(f, GNIO_SERVER_EVENT_LISTENER_CLOSED), 1u);
+  EXPECT_EQ(f.closed_calls.load(), 1);
+  EXPECT_EQ(listeners_of(f.s), 0u);
+}
+
+// The system will not wake the loop: the caller is told, and has the listener.
+TEST(ListenerClose, OneThatCannotBeAskedForIsReported) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GNIO_Listener * l = nullptr;
+  GCU_Socket_Address a = f.listen(nullptr, "127.0.0.1", &l);
+  f.s->close_post = [](GCU_Loop *, GCU_Loop_Op *) { return GCU_LOOP_ERR_OS; };
+  EXPECT_EQ(gnio_listener_close(l), GNIO_ERR_IO);
+  Client c;
+  ASSERT_TRUE(c.connect_to(a));
+  expect_echo(c, "still open");
+  EXPECT_EQ(events_of(f, GNIO_SERVER_EVENT_LISTENER_CLOSED), 0u);
+  f.s->close_post = gcu_loop_post;
+  EXPECT_EQ(gnio_listener_close(l), GNIO_OK);
+  EXPECT_TRUE(told_closed(f));
 }
 
 TEST(ListenerClose, ItsEndpointCanGoWhileTheServerRuns) {

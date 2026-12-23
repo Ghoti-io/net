@@ -149,8 +149,8 @@ typedef struct {
    * by the listener and the dialer). It is exceeded by at most one segment as
    * the system builds them, up to 64 KiB. What was sent and not yet
    * acknowledged is not counted: the peer's receive window and the congestion
-   * window bound that. 0 selects the default, so a zeroed field (a struct from
-   * before this field existed) is bounded; a value past `INT32_MAX` sets
+   * window bound that. 0 selects the default, so a field left
+   * at zero is bounded; a value past `INT32_MAX` sets
    * nothing and leaves the system's own limits. Linux; elsewhere it sets
    * nothing. 128 KiB.
    */
@@ -175,8 +175,8 @@ typedef struct {
    * own, before it sends a smaller one. A segment is up to 64 KiB on loopback:
    * there 48 KiB gave 131 KB/s, and 64 KiB full speed. With segments of 1,460
    * octets, an Ethernet's, 48 KiB is enough and 4 to 16 KiB is slow. Any value
-   * is legal. 0 selects the default, so a zeroed
-   * field (a struct from before this field existed) is bounded; a value past
+   * is legal. 0 selects the default, so a field
+   * left at zero is bounded; a value past
    * `INT32_MAX` sets nothing and leaves the system's own limits. Linux;
    * elsewhere it sets nothing. 2 MiB.
    */
@@ -187,8 +187,7 @@ typedef struct {
   /**
    * The share of `budget_bytes`, in thousandths, at which the budget is
    * pressed and listeners refuse new connections (gnio_budget_pressed();
-   * read by the listener). 1 to 1000; 0 selects the default, 875, so a
-   * zeroed field (a struct from before this field existed) keeps working.
+   * read by the listener). 1 to 1000; 0 selects the default, 875.
    */
   uint64_t budget_pressure_permille;
   /** Name lookups in flight at once on one dialer (read by the dialer); a

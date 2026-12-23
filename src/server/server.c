@@ -349,6 +349,7 @@ GNIO_Result gnio_server_create(const GNIO_ServerConfig * config,
   gnio_cap_table_init(&s->by_address, &s->own);
   gnio_cap_table_init(&s->by_proxy, &s->own);
   s->timer_start = gcu_loop_timer_start;
+  s->close_post = gcu_loop_post;
   s->accept_start = gcu_loop_accept;
   s->shed_close = gnio_server_shed_close;
   GCU_MUTEX_CREATE(s->lock);
@@ -1412,13 +1413,23 @@ GNIO_Result gnio_listener_close(GNIO_Listener * l) {
   }
   GNIO_Server * s = l->server;
   lock(s);
+  if (l->given_back) {
+    unlock(s); // a second call, which would post the record again
+    return GNIO_ERR_REFUSED;
+  }
   if (!l->closed) {
     // The accepting loop is still attached: it cannot be detached while it has
     // an open listener. One being destroyed refuses the post, and closes the
     // listener as it cancels what the listener has in flight.
+    const GCU_Loop_Result r = l->loop->gone
+        ? GCU_LOOP_ERR_STATE
+        : s->close_post(l->loop->gcu, &l->close_op);
+    if (r == GCU_LOOP_ERR_OS) {
+      unlock(s); // not posted, and nothing else would close it
+      return GNIO_ERR_IO;
+    }
     l->given_back = true;
-    l->close_posted = !l->loop->gone
-        && gcu_loop_post(l->loop->gcu, &l->close_op) == GCU_LOOP_OK;
+    l->close_posted = r == GCU_LOOP_OK;
     unlock(s);
     return GNIO_OK;
   }

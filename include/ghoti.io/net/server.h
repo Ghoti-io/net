@@ -604,7 +604,11 @@ GNIO_API GNIO_Result gnio_listener_address(const GNIO_Listener * listener,
  * closes listeners as it runs gives each back, a failed one too.
  *
  * @param listener The listener.
- * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL; ::GNIO_ERR_IO when the system
+ *         would not wake the loop: nothing has changed then, the listener is
+ *         open and the caller's still, and the call can be made again.
+ *         ::GNIO_ERR_REFUSED for a listener given back already that has not
+ *         been freed yet, which no caller is to rely on.
  */
 GNIO_API GNIO_Result gnio_listener_close(GNIO_Listener * listener);
 

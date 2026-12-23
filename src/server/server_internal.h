@@ -205,6 +205,9 @@ struct GNIO_Server {
   // gcu_loop_timer_start(); a test replaces it to make a timer fail.
   GCU_Loop_Result (*timer_start)(GCU_Loop * loop, GCU_Loop_Op * op,
       uint64_t delay_ms);
+  // How a listener's close reaches its loop: gcu_loop_post(); a test replaces
+  // it to make the post fail.
+  GCU_Loop_Result (*close_post)(GCU_Loop * loop, GCU_Loop_Op * op);
   // How a listener starts an accept: gcu_loop_accept(); a test replaces it
   // to make the start fail.
   GCU_Loop_Result (*accept_start)(GCU_Loop * loop, GCU_Loop_Op * op,

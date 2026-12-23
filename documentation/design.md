@@ -307,9 +307,7 @@ counted.
 - **Pressure.** A budget is pressed (`gnio_budget_pressed()`) once the bytes
   it holds reach a share of its limit, in thousandths
   (`gnio_budget_set_pressure()`, 875 unless set; a server sets it from
-  `budget_pressure_permille`, where 0 selects 875, so that a limits struct
-  zeroed before the field existed keeps working, as zero selects the default
-  elsewhere in the limits). The share is rounded up to a whole byte and
+  `budget_pressure_permille`, where 0 selects 875). The share is rounded up to a whole byte and
   computed without the product of the limit and the share, which would wrap
   for a large limit. A server's listeners refuse new connections while it is
   pressed (counted as `refused_pressure`, apart from `refused_memory`, which
@@ -2469,6 +2467,8 @@ rules out:
 | `prefix-mapped-not-ipv4` | a prefix of mapped addresses is not the IPv4 prefix it spells | `PrefixMatch.APrefixOfMappedAddressesIsTheIPv4Prefix` |
 | `unread-foreign-lock-cleared` | keeping the receive buffer's size lets go of the send buffer's | `ServerUnread.TheSendBuffersOwnSizeIsNotLetGo` |
 | `unread-own-size-taken` | an adopted listener's own receive buffer size is let go | `ServerUnread.AnAdoptedListenersOwnSizesAreKept` |
+| `listener-closed-twice` | a second close of a listener is taken | `ListenerClose.ASecondCallIsRefused` |
+| `listener-close-lost` | a close that did not reach the loop is taken for one that did | `ListenerClose.OneThatCannotBeAskedForIsReported` |
 | `listener-fails-open` | a listener closed inside the pause's event fails with its socket open | `ListenerClose.ClosedInsideTheEventOfAPauseThatFails` |
 | `listener-close-told-early` | the close asked for is told ahead of the failure it met | `ListenerClose.ClosedInsideTheEventOfAPauseThatFails` |
 | `listener-close-told-open` | the close is told of before the socket closes | `ListenerClose.ItsAddressIsFreeAtTheEvent` |

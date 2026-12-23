@@ -4174,6 +4174,22 @@ plant listener-fails-open src/server/server.c testServer \
   '  if (l->sock && !l->close_posted) {
     (void)gcu_socket_close(l->sock);'
 
+# A second close of a listener is taken, and its record posted twice.
+plant listener-closed-twice src/server/server.c testServer \
+  'ListenerClose.ASecondCallIsRefused' \
+  'assert: tests/unit/test_server.cpp: ghotiio_net_0_gnio_listener_close(l) == GNIO_ERR_REFUSED' \
+  '  if (l->given_back) {
+    unlock(s); // a second' \
+  '  if (false) {
+    unlock(s); // a second'
+
+# A close that did not reach the loop is taken for one that did.
+plant listener-close-lost src/server/server.c testServer \
+  'ListenerClose.OneThatCannotBeAskedForIsReported' \
+  'assert: tests/unit/test_server.cpp: ghotiio_net_0_gnio_listener_close(l) == GNIO_ERR_IO' \
+  '    if (r == GCU_LOOP_ERR_OS) {' \
+  '    if (false) {'
+
 # A listener that closes is told of though its close is still on its way.
 plant listener-close-told-early src/server/server.c testServer \
   'ListenerClose.ClosedInsideTheEventOfAPauseThatFails' \
@@ -4373,9 +4389,8 @@ plant unread-change-ignored src/server/server.c testServer \
 plant listener-close-not-posted src/server/server.c testServer \
   'ListenerClose.ItsConnectionsGoOnAndSoDoTheOtherListeners' \
   'assert: tests/unit/test_server.cpp: Value of: told_closed(f)' \
-  '    l->close_posted = !l->loop->gone
-        && gcu_loop_post(l->loop->gcu, &l->close_op) == GCU_LOOP_OK;' \
-  '    l->close_posted = false;'
+  '        : s->close_post(l->loop->gcu, &l->close_op);' \
+  '        : GCU_LOOP_ERR_STATE;'
 
 # A connection accepted as its listener closes is reset.
 plant listener-close-resets-an-accept src/server/server.c testServer \
@@ -4469,6 +4484,11 @@ if [ "$total" -ne "$expected" ]; then
     "$expected" "$0" "$total" >&2
   fail=1
 fi
+if [ "$skipped" -eq "$total" ]; then
+  printf 'check-defects: GHOTI_PLANT_ONLY=%s matches no plant: nothing was run\n' \
+    "${GHOTI_PLANT_ONLY:-}" >&2
+  fail=1
+fi
 if [ $((caught + skipped + failed_plants)) -ne "$total" ]; then
   printf 'check-defects: %s plants run, %s caught, %s skipped, %s failed: the counts do not add up\n' \
     "$total" "$caught" "$skipped" "$failed_plants" >&2
@@ -4485,11 +4505,6 @@ if [ $skipped -gt 0 ]; then
   printf 'check-defects: a partial run: %d plants did not match GHOTI_PLANT_ONLY\n' \
     "$skipped"
   exit 0
-if [ "$skipped" -eq "$total" ]; then
-  printf 'check-defects: GHOTI_PLANT_ONLY=%s matches no plant: nothing was run\n' \
-    "${GHOTI_PLANT_ONLY:-}" >&2
-  fail=1
-fi
 fi
 printf '\033[0;32mEvery planted defect turns the tests red.\033[0m\n'
 exit 0
