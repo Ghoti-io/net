@@ -239,17 +239,22 @@ bool gnio_prefix_match(const GNIO_AddressPrefix * list, size_t count,
   if (!list || !a) {
     return false;
   }
+  // A mapped address is an IPv4 one on either side: whom a list trusts does not
+  // depend on which listener a client came to.
+  uint8_t v4[4];
+  const bool is_v4 = v4_bytes(a, v4);
   for (size_t i = 0; i < count; i++) {
     const GNIO_AddressPrefix * p = &list[i];
-    if (p->bits > prefix_width(p)) {
+    const unsigned width = prefix_width(p);
+    if (p->bits > width) {
       continue;
     }
-    if (p->address.family == GCU_SOCKET_IPV4) {
-      uint8_t v4[4];
-      if (v4_bytes(a, v4) && bits_equal(v4, p->address.bytes, p->bits)) {
+    uint8_t net[4];
+    if (p->bits + 32 >= width && v4_bytes(&p->address, net)) {
+      if (is_v4 && bits_equal(v4, net, p->bits + 32 - width)) {
         return true;
       }
-    } else if (p->address.family == GCU_SOCKET_IPV6
+    } else if (!is_v4 && p->address.family == GCU_SOCKET_IPV6
         && a->family == GCU_SOCKET_IPV6
         && bits_equal(a->bytes, p->address.bytes, p->bits)) {
       return true;

@@ -84,8 +84,10 @@ typedef struct GNIO_Listener GNIO_Listener;
  * @brief Whether an address lies in one of a list of prefixes: the rule a
  *        server applies to `proxy_sources` and `forwarders`.
  *
- * An IPv4 prefix matches an IPv4 address and its IPv4-mapped IPv6 form. An
- * IPv6 prefix matches only an address of the IPv6 family. Neither the port
+ * An IPv4-mapped IPv6 address is its IPv4 address, in the prefix as in the
+ * address: an IPv4 prefix matches an IPv4 client however it arrived, and an
+ * IPv6 prefix matches none, `::/0` included. A prefix of 96 bits or more
+ * inside `::ffff:0:0/96` is the IPv4 prefix of 96 bits fewer. Neither the port
  * nor the zone is compared. A prefix that cannot be one (no family, or more
  * bits than the family's addresses have) matches nothing.
  *
@@ -113,12 +115,13 @@ GNIO_API bool gnio_prefix_match(const GNIO_AddressPrefix * list, size_t count,
  *   to its four digits;
  * - a zone (`fe80::%eth0/64`): gnio_prefix_match() does not compare zones, so
  *   the prefix would match on every link;
- * - a prefix of IPv4-mapped addresses alone (`::ffff:10.0.0.0/104`): it would
- *   match a client that reached a dual-stack listener and not the same client
- *   on an IPv4 one. The IPv4 prefix (`10.0.0.0/8`) matches both.
+ * - a prefix of IPv4-mapped addresses alone (`::ffff:10.0.0.0/104`): it may be
+ *   meant for the clients of a dual-stack listener only, or for IPv4 clients.
+ *   The IPv4 prefix (`10.0.0.0/8`) says the second, which is all that can be
+ *   matched.
  *
  * An IPv6 prefix may end in a dotted quad (`64:ff9b::192.0.2.0/120`). `::/0`
- * is every address of the IPv6 family and no IPv4 one.
+ * is every IPv6 address and no IPv4 one, mapped or not.
  *
  * @param text The text. It need not end with a zero octet.
  * @param length How many octets of it to read; all of them are the prefix.

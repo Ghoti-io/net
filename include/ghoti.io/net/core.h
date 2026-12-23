@@ -38,8 +38,13 @@ extern "C" {
 
 /**
  * @brief An address prefix: `bits` leading bits of `address` (its port is
- *        ignored). An IPv4 prefix also matches the IPv4-mapped IPv6 form of
- *        its addresses.
+ *        ignored).
+ *
+ * An IPv4-mapped IPv6 address (`::ffff:192.0.2.1`), which is how a dual-stack
+ * listener sees an IPv4 client, is its IPv4 address here. An IPv4 prefix
+ * matches it, and an IPv6 one never does, `::/0` included. A prefix of mapped
+ * addresses alone (`::ffff:192.0.2.0` with 120 bits) is likewise the IPv4
+ * prefix (`192.0.2.0` with 24) and matches what that does.
  */
 typedef struct GNIO_AddressPrefix {
   GCU_Socket_Address address; ///< The family and the leading bits.

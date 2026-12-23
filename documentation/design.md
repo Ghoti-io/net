@@ -1109,9 +1109,8 @@ not guessed at: an address with no length (one host, or a network whose length
 was lost?), bits set beyond the length (`10.0.0.1/8`: that host, or its
 network?), and a leading zero in a decimal number, which some readers take for
 octal. A zone is refused because `gnio_prefix_match` compares none, and a prefix
-of IPv4-mapped addresses alone (`::ffff:10.0.0.0/104`) because it would match
-the clients of a dual-stack listener and not the same clients on an IPv4 one,
-where the IPv4 prefix matches both. The text is read by the reader the PROXY
+of IPv4-mapped addresses alone (`::ffff:10.0.0.0/104`) because it can be read as
+the clients of a dual-stack listener only, which nothing here can match. The text is read by the reader the PROXY
 header's addresses are read with, not by the system's, which differs from one
 system to the next in what it takes.
 
@@ -1168,8 +1167,11 @@ On every other platform it is `GNIO_ERR_UNSUPPORTED`, since there a descriptor
 is passed as itself.
 
 **PROXY listeners.** A listener with `proxy_protocol` takes a connection only
-from a source on its list (prefixes; an IPv4 prefix also matches the
-IPv4-mapped form). The rule is public as `gnio_prefix_match`, so that a
+from a source on its list of prefixes. An IPv4-mapped IPv6 address is its IPv4
+address, as it is for the caps: an IPv4 prefix matches it and an IPv6 one does
+not, `::/0` included, so that a list of IPv6 proxies trusts no IPv4 client that
+came to a dual-stack listener. A prefix of mapped addresses alone, which a
+program can still build, is the IPv4 prefix it spells. The rule is public as `gnio_prefix_match`, so that a
 protocol which decides for itself whether a peer is a trusted proxy applies the
 one the caps and the PROXY sources do. The header is required: the first bytes
 are read, under `proxy_header_ms`, into a buffer that grows to a version 2
@@ -2463,6 +2465,8 @@ rules out:
 | `shed-counted-after-reset` | a shed connection is counted after its reset | the same |
 | `shed-inheritable` | a shed descriptor is accepted without close-on-exec | the same |
 | `proxy-from-unlisted-source` | a source list's prefix is compared only to its last whole byte, so a source one bit outside a /9 is taken | `ServerProxy.ASourceOneBitOutsideItsPrefixIsRefused` |
+| `prefix-ipv6-takes-mapped` | an IPv6 prefix matches an IPv4 client of a dual-stack listener | `PrefixMatch.AnIPv6PrefixDoesNotMatchAnIPv4Address` |
+| `prefix-mapped-not-ipv4` | a prefix of mapped addresses is not the IPv4 prefix it spells | `PrefixMatch.APrefixOfMappedAddressesIsTheIPv4Prefix` |
 | `unread-foreign-lock-cleared` | keeping the receive buffer's size lets go of the send buffer's | `ServerUnread.TheSendBuffersOwnSizeIsNotLetGo` |
 | `unread-own-size-taken` | an adopted listener's own receive buffer size is let go | `ServerUnread.AnAdoptedListenersOwnSizesAreKept` |
 | `prefix-mapped-not-matched` | an IPv4 prefix no longer matches the IPv4-mapped form of its addresses | `PrefixMatch.AnIPv4PrefixMatchesItsAddressesAndTheirMappedForm` |

@@ -1460,6 +1460,31 @@ TEST(ServerCaps, AMappedClientCountsAsItsIPv4Address) {
   EXPECT_EQ(stats_of(f.s).refused_address, 1u);
 }
 
+// Whom a list trusts does not depend on which listener a client came to: one
+// of every IPv6 source has no IPv4 client on it.
+TEST(ServerProxy, AListOfIPv6SourcesTrustsNoIPv4Client) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GNIO_AddressPrefix all6 = {};
+  all6.address = addr("::");
+  GNIO_ListenerConfig lc = f.listener_config();
+  lc.dual_stack = true;
+  lc.proxy_protocol = true;
+  lc.proxy_sources = &all6;
+  lc.proxy_source_count = 1;
+  GCU_Socket_Address any6 = addr("::");
+  GNIO_Listener * l6 = nullptr;
+  if (gnio_server_listen(f.s, &any6, &lc, &l6) != GNIO_OK) {
+    GTEST_SKIP() << "no IPv6 here";
+  }
+  GCU_Socket_Address bound6;
+  ASSERT_EQ(gnio_listener_address(l6, &bound6), GNIO_OK);
+  Client c;
+  EXPECT_EQ(refused(c, addr("127.0.0.1", bound6.port)), Got::RESET);
+  EXPECT_EQ(stats_of(f.s).refused_source, 1u);
+}
+
 // A forwarding proxy's connections count against the proxy cap, under the
 // proxy's address, not against the per-address cap.
 TEST(ServerCaps, AForwardingProxyHasItsOwnCap) {

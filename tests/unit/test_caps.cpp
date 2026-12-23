@@ -254,9 +254,27 @@ TEST(PrefixMatch, TheLengthIsComparedToTheBit) {
 
 TEST(PrefixMatch, AnIPv6PrefixDoesNotMatchAnIPv4Address) {
   EXPECT_FALSE(in(prefix("::", 0), "192.0.2.1"));
-  EXPECT_TRUE(in(prefix("::", 0), "::ffff:192.0.2.1"));
+  // Nor when it came to a dual-stack listener: whom it trusts is the same.
+  for (unsigned bits : {0u, 1u, 64u, 80u}) {
+    EXPECT_FALSE(in(prefix("::", bits), "::ffff:192.0.2.1")) << bits;
+  }
+  EXPECT_FALSE(in(prefix("::ffff:0.0.0.0", 95), "::ffff:192.0.2.1"));
+  EXPECT_TRUE(in(prefix("::ffff:0.0.0.0", 95), "::fffe:192.0.2.1"));
+  EXPECT_TRUE(in(prefix("::", 0), "2001:db8::1"));
+  EXPECT_TRUE(in(prefix("::", 64), "::192.0.2.1"));
   EXPECT_TRUE(in(prefix("0.0.0.0", 0), "192.0.2.1"));
   EXPECT_FALSE(in(prefix("0.0.0.0", 0), "2001:db8::1"));
+}
+
+// Built by a program, since gnio_prefix_parse() does not read one.
+TEST(PrefixMatch, APrefixOfMappedAddressesIsTheIPv4Prefix) {
+  GNIO_AddressPrefix p = prefix("::ffff:192.0.2.0", 120);
+  EXPECT_TRUE(in(p, "::ffff:192.0.2.200"));
+  EXPECT_TRUE(in(p, "192.0.2.200"));
+  EXPECT_FALSE(in(p, "192.0.3.1"));
+  EXPECT_FALSE(in(p, "::ffff:192.0.3.1"));
+  EXPECT_TRUE(in(prefix("::ffff:0.0.0.0", 96), "192.0.2.1"));
+  EXPECT_FALSE(in(prefix("::ffff:0.0.0.0", 96), "2001:db8::1"));
 }
 
 TEST(PrefixMatch, AnyOfTheListMatches) {

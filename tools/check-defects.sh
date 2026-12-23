@@ -1008,11 +1008,25 @@ plant prefix-mapped-not-matched src/server/server.c testCaps \
   '  if (a->family == GCU_SOCKET_IPV6 && memcmp(a->bytes, mapped, 12) == 0) {' \
   '  if (false && memcmp(a->bytes, mapped, 12) == 0) {'
 
+# An IPv6 prefix takes an IPv4 client that came to a dual-stack listener.
+plant prefix-ipv6-takes-mapped src/server/server.c testCaps \
+  'PrefixMatch.AnIPv6PrefixDoesNotMatchAnIPv4Address' \
+  'assert: tests/unit/test_caps.cpp: Value of: in(prefix("::", bits), "::ffff:192.0.2.1")' \
+  '    } else if (!is_v4 && p->address.family == GCU_SOCKET_IPV6' \
+  '    } else if (p->address.family == GCU_SOCKET_IPV6'
+
+# A prefix of mapped addresses matches those alone, as an IPv6 one.
+plant prefix-mapped-not-ipv4 src/server/server.c testCaps \
+  'PrefixMatch.APrefixOfMappedAddressesIsTheIPv4Prefix' \
+  'assert: tests/unit/test_caps.cpp: Value of: in(p, "192.0.2.200")' \
+  '    if (p->bits + 32 >= width && v4_bytes(&p->address, net)) {' \
+  '    if (width == 32 && v4_bytes(&p->address, net)) {'
+
 # A caller's prefix longer than an address compares bytes past it.
 plant prefix-length-unchecked src/server/server.c testCaps \
   'PrefixMatch.WhatCannotBeAPrefixMatchesNothing' \
   'assert: tests/unit/test_caps.cpp: Value of: ghotiio_net_0_gnio_prefix_match(&too_long, 1, &a)' \
-  '    if (p->bits > prefix_width(p)) {' \
+  '    if (p->bits > width) {' \
   '    if (p->bits > 4096) {'
 
 # A header naming no client (UNKNOWN, LOCAL, a Unix-socket address) is
