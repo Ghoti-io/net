@@ -139,6 +139,7 @@ the header you need.
 | Learn the real client's address behind a load balancer | [`server.h`](include/ghoti.io/net/server.h), [`proxy.h`](include/ghoti.io/net/proxy.h) | `proxy_protocol` in `GNIO_ListenerConfig` |
 | Take over sockets from systemd | [`inherit.h`](include/ghoti.io/net/inherit.h) | `gnio_inherited_from_environment()` |
 | Count and log connections | [`server.h`](include/ghoti.io/net/server.h), [`observe.h`](include/ghoti.io/net/observe.h) | `gnio_server_stats()`, `GNIO_EndHook` |
+| Choose which addresses a dial may reach | [`address.h`](include/ghoti.io/net/address.h), [`resolve.h`](include/ghoti.io/net/resolve.h) | `gnio_address_allowed()`, `gnio_resolver_judged()` |
 | Look names up my own way | [`resolve.h`](include/ghoti.io/net/resolve.h) | `GNIO_Resolver` |
 | Test my protocol with no network and no waiting | [`script.h`](include/ghoti.io/net/script.h), [`clock.h`](include/ghoti.io/net/clock.h) | `GNIO_Script`, `GNIO_VirtualClock` |
 
