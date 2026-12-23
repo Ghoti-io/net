@@ -215,6 +215,7 @@ links with `pkg-config --cflags --libs ghoti.io-net-0`.
 - `check-symbols`: every exported symbol carries the version namespace;
 - `check-aliasing`: strict-aliasing warnings are armed;
 - `check-stamps`: every compile rule records its flags;
+- `check-harden`: no hardening flag was lost on the way to the objects, and the shared library binds its calls at load (Linux);
 - `check-counters`: a count is changed and read only atomically;
 - `check-edges`: the library includes and links nothing but its declared
   dependencies;

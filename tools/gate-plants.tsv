@@ -10,3 +10,9 @@ fuzz-stream-leak	fuzz-run-net-stream	FUZZ_ARGS=-runs=0	src/conn/conn.c	  conn_fr
 fuzz-proxy-guessed	fuzz-run-net-proxy	FUZZ_ARGS=-runs=0	src/proxy/proxy.c	    // Not a header, and never taken for a connection without one.\n    r = GNIO_ERR_FORMAT;	    r = NEED_MORE;	invariant: guessed
 fuzz-tls-end-twice	fuzz-run-net-tls	FUZZ_ARGS=-runs=0	src/conn/conn.c	    c->h.on_end(c, c->ctx, c->reason);\n  }	    c->h.on_end(c, c->ctx, c->reason);\n    if (c->tls_on) {\n      c->h.on_end(c, c->ctx, c->reason);\n    }\n  }	invariant: end once
 sweep-hold-leak	check-alloc-sweep	SWEEP_ONLY=net_tls	src/conn/conn.c	      if (r == GTLS_ERR_OOM) {\n        end_conn(c, GNIO_END_OOM);	      if (r == GTLS_ERR_OOM) {\n        c->hold = NULL;\n        end_conn(c, GNIO_END_OOM);	the budget still holds memory
+calls-bound-late	check-harden		Makefile	LDFLAGS += -Wl,-z,relro,-z,now	LDFLAGS += -Wl,-z,relro,-z,lazy	binds its calls late
+relocations-writable	check-harden		Makefile	LDFLAGS += -Wl,-z,relro,-z,now	LDFLAGS += -Wl,-z,norelro,-z,now	no read-only relocations
+stack-protector-lost	check-harden		Makefile	$(call gnio_flag_ok,-fstack-protector-strong)		no stack protector
+stack-clash-lost	check-harden		Makefile	$(call gnio_flag_ok,-fstack-clash-protection)		no stack clash protection
+cf-protection-lost	check-harden		Makefile	$(call gnio_flag_ok,-fcf-protection=full)		no control-flow protection
+fortify-lost	check-harden		Makefile	$(call gnio_flag_ok,-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3)		no fortified calls
