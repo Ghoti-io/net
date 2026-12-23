@@ -72,6 +72,7 @@
 #                         whose names match it are run (the control always
 #                         is), and the run says that it was partial. For
 #                         working on a few plants; the gate runs them all.
+#                         One that matches no plant is an error.
 
 set -u
 
@@ -4478,11 +4479,17 @@ if [ $fail -ne 0 ]; then
     "$total" "$caught" "$failed_plants" >&2
   exit 1
 fi
-printf 'check-defects: %s plants run, %s caught by their named test\n' "$total" "$caught"
+printf 'check-defects: %s plants run, %s caught by their named test\n' \
+  "$((total - skipped))" "$caught"
 if [ $skipped -gt 0 ]; then
   printf 'check-defects: a partial run: %d plants did not match GHOTI_PLANT_ONLY\n' \
     "$skipped"
   exit 0
+if [ "$skipped" -eq "$total" ]; then
+  printf 'check-defects: GHOTI_PLANT_ONLY=%s matches no plant: nothing was run\n' \
+    "${GHOTI_PLANT_ONLY:-}" >&2
+  fail=1
+fi
 fi
 printf '\033[0;32mEvery planted defect turns the tests red.\033[0m\n'
 exit 0

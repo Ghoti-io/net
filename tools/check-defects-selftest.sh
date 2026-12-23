@@ -124,6 +124,7 @@ S=tools/check-defects.sh
 
 run caught "$S" fail 0 "$last: caught by"
 run passed "$S" pass 1 "PASSED with the defect planted"
+run unmatched "$S" fail 1 "matches no plant" "^no-such-plant\$"
 run elsewhere "$S" elsewhere 1 "$last: the run failed, but not in"
 GHOTI_PLANT_TIMEOUT=1 run hang "$S" hang 1 "did not finish in 1s"
 run assertion "$S" assertion 1 "failed, but not at its recorded assertion"
