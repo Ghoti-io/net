@@ -926,6 +926,10 @@ TEST(ServerUnsent, ABoundPastTheOptionsLeavesTheSystemsOwn) {
 
 #ifdef __linux__
 namespace {
+ClientSocket native_listener(int family, bool listening); // below
+} // namespace
+
+namespace {
 
 const uint64_t MiB = 1024 * 1024;
 
@@ -1150,6 +1154,73 @@ TEST(ServerUnread, TheSizeIsKeptWhileNothingReads) {
   }
 }
 
+namespace {
+
+// A listener made elsewhere with buffer sizes of its own, 0 for none, and a
+// connection of it, paused and resumed.
+void paused_on_own_sizes(int receive, int send, int want_locks) {
+  Fixture f;
+  f.make();
+  TestLoop * t = f.add_loop();
+  ClientSocket fd = native_listener(AF_INET, false);
+  ASSERT_NE(fd, CLIENT_INVALID);
+  if (receive) {
+    ASSERT_EQ(
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &receive, sizeof receive), 0);
+  }
+  if (send) {
+    ASSERT_EQ(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &send, sizeof send), 0);
+  }
+  ASSERT_EQ(::listen(fd, 16), 0);
+  GNIO_ListenerConfig lc = f.listener_config();
+  GNIO_Listener * l = nullptr;
+  ASSERT_EQ(gnio_server_adopt_listener(f.s, static_cast<GCU_Socket_Native>(fd),
+                GCU_SOCKET_IPV4, &lc, &l),
+      GNIO_OK);
+  GCU_Socket_Address a;
+  ASSERT_EQ(gnio_listener_address(l, &a), GNIO_OK);
+  Upload one;
+  ASSERT_NO_FATAL_FAILURE(one.connect(f, t, a));
+  const auto option = [&](int which) {
+    int n = 0;
+    t->on_thread([&] {
+      socklen_t len = sizeof n;
+      EXPECT_EQ(getsockopt(one.end, SOL_SOCKET, which, &n, &len), 0);
+    });
+    return n;
+  };
+  ASSERT_EQ(option(SO_BUF_LOCK), want_locks);
+  const int receives = option(SO_RCVBUF);
+  const int sends = option(SO_SNDBUF);
+  GNIO_Conn * conn = f.peer(0)->conn;
+  t->on_thread([&] { EXPECT_EQ(gnio_conn_pause_read(conn), GNIO_OK); });
+  one.burst();
+  EXPECT_TRUE(eventually([&] { return one.settled(); }));
+  t->on_thread([&] { EXPECT_EQ(gnio_conn_resume_read(conn), GNIO_OK); });
+  EXPECT_EQ(option(SO_BUF_LOCK), want_locks);
+  (void)one.upload([] { return false; }, 300ms);
+  if (receive) {
+    EXPECT_EQ(option(SO_RCVBUF), receives);
+  }
+  if (send) {
+    EXPECT_EQ(option(SO_SNDBUF), sends);
+  }
+}
+
+} // namespace
+
+// Sizes that were set on a listener before it was adopted are its owner's.
+TEST(ServerUnread, AnAdoptedListenersOwnSizesAreKept) {
+  NEEDS_SIZE_LOCK(true);
+  paused_on_own_sizes(
+      64 * 1024, 64 * 1024, SOCK_RCVBUF_LOCK | SOCK_SNDBUF_LOCK);
+}
+
+TEST(ServerUnread, TheSendBuffersOwnSizeIsNotLetGo) {
+  NEEDS_SIZE_LOCK(true);
+  paused_on_own_sizes(0, 64 * 1024, SOCK_SNDBUF_LOCK);
+}
+
 TEST(ServerUnread, AChangedBoundIsANewConnections) {
   Fixture f;
   GNIO_ServerConfig cfg;
@@ -1195,6 +1266,12 @@ TEST(ServerUnread, TheSizeIsKeptWhileNothingReads) {
   GTEST_SKIP() << "a receive buffer's size is told and kept on Linux alone";
 }
 TEST(ServerUnread, ASizeNearTheBoundIsKept) {
+  GTEST_SKIP() << "a receive buffer's size is told and kept on Linux alone";
+}
+TEST(ServerUnread, AnAdoptedListenersOwnSizesAreKept) {
+  GTEST_SKIP() << "a receive buffer's size is told and kept on Linux alone";
+}
+TEST(ServerUnread, TheSendBuffersOwnSizeIsNotLetGo) {
   GTEST_SKIP() << "a receive buffer's size is told and kept on Linux alone";
 }
 TEST(ServerUnread, AChangedBoundIsANewConnections) {

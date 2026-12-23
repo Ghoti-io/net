@@ -4136,6 +4136,20 @@ plant unread-unbounded src/server/link.c testServer \
     link->rx_len' \
   '    link->rx_len'
 
+# Keeping the receive buffer's size lets go of the send buffer's.
+plant unread-foreign-lock-cleared src/server/link.c testServer \
+  'ServerUnread.TheSendBuffersOwnSizeIsNotLetGo' \
+  'assert: tests/unit/test_server.cpp: option(72) == want_locks' \
+  '  which = keep ? which | SOCK_RCVBUF_LOCK : which & ~SOCK_RCVBUF_LOCK;' \
+  '  which = keep ? SOCK_RCVBUF_LOCK : 0;'
+
+# An adopted listener's own size is let go once a connection was paused.
+plant unread-own-size-taken src/server/link.c testServer \
+  'ServerUnread.AnAdoptedListenersOwnSizesAreKept' \
+  'assert: tests/unit/test_server.cpp: option(72) == want_locks' \
+  '  if (receive_buffer_kept((int)gcu_socket_native(link->sock))) {' \
+  '  if (receive_buffer_kept((int)gcu_socket_native(link->sock)) && !link) {'
+
 # A size near the bound is taken for settled and the system goes on.
 plant unread-size-not-kept src/server/link.c testServer \
   'ServerUnread.ASizeNearTheBoundIsKept' \
@@ -4170,10 +4184,10 @@ plant unread-zero-is-none src/server/link.c testServer \
 plant unread-start-unbounded src/server/link.c testServer \
   'ServerUnread.ASmallBoundHoldsFromTheStart' \
   'assert: tests/unit/test_server.cpp: one.size() == 48 * 1024u' \
-  '    link->tell_most = defaults.max_unread_bytes;
+  '    link->max_unread_bytes = 0;
   }
   bound_unread(link);' \
-  '    link->tell_most = defaults.max_unread_bytes;
+  '    link->max_unread_bytes = 0;
   }'
 
 # A dialed connection is given no bound.

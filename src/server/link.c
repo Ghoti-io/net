@@ -213,10 +213,16 @@ static void l_free_link(GNIO_Link * link) {
 
 #ifdef __linux__
 /* Keep the receive buffer at the size it has, or let the system size it again.
- * Linux 5.14. */
+ * The send buffer's size may be kept too, by whoever made the listener, and is
+ * not this library's to let go. Linux 5.14. */
 static bool keep_receive_buffer(int fd, bool keep) {
 #ifdef SO_BUF_LOCK
-  int which = keep ? SOCK_RCVBUF_LOCK : 0;
+  int which = 0;
+  socklen_t len = sizeof which;
+  if (getsockopt(fd, SOL_SOCKET, SO_BUF_LOCK, &which, &len) != 0) {
+    return false;
+  }
+  which = keep ? which | SOCK_RCVBUF_LOCK : which & ~SOCK_RCVBUF_LOCK;
   return setsockopt(fd, SOL_SOCKET, SO_BUF_LOCK, &which, sizeof which) == 0;
 #else
   (void)fd;
@@ -265,8 +271,23 @@ static void bound_unread(GNIO_Link * link) {
 #endif
 }
 
+/* Whether the receive buffer has a size already that the system keeps: one an
+ * adopted listener was given with SO_RCVBUF, which its connections inherit. */
+static bool receive_buffer_kept(int fd) {
+#if defined(__linux__) && defined(SO_BUF_LOCK)
+  int which = 0;
+  socklen_t len = sizeof which;
+  return getsockopt(fd, SOL_SOCKET, SO_BUF_LOCK, &which, &len) == 0
+      && (which & SOCK_RCVBUF_LOCK) != 0;
+#else
+  (void)fd;
+  return false;
+#endif
+}
+
 /* The same as the connection begins: a bound under the size a buffer starts
- * with holds from there. */
+ * with holds from there. A size that is kept already is somebody's choice, and
+ * does not grow: it is left as it is. */
 static void bound_unread_start(GNIO_Link * link) {
   GNIO_Limits defaults;
   gnio_limits_default(&defaults);
@@ -277,6 +298,9 @@ static void bound_unread_start(GNIO_Link * link) {
   if (link->max_unread_bytes > INT32_MAX) {
     link->max_unread_bytes = 0;
     link->tell_most = defaults.max_unread_bytes;
+  }
+  if (receive_buffer_kept((int)gcu_socket_native(link->sock))) {
+    link->max_unread_bytes = 0;
   }
   bound_unread(link);
 }

@@ -241,7 +241,7 @@ of a connection (see *Deadlines and progress*).
 | `hold_bytes` | 16 KiB | connections | The holding read (see *Streams*): 2^14 bytes is the largest TLS record's plaintext (RFC 8446, section 5.1), so a paused protocol never holds less than a whole record, and 10,000 paused connections hold about 156 MiB |
 | `max_output_bytes` | 64 KiB | connections | The output a connection holds for a peer that has not taken it: a hard bound, since a write past it is refused whole. The protocols above write in units far smaller than a flow-control window: a TLS 1.3 record is at most 2^14 + 256 bytes after its 5-byte header (RFC 8446, section 5.2), and an HTTP/2 frame at most 16,384 bytes of payload by default (RFC 9113, section 4.2, `SETTINGS_MAX_FRAME_SIZE`) after its 9-byte header; an HTTP/2 sender writes its window as a series of frames, never at once. The bound must take one whole unit after a drain, about 16.3 KiB; 64 KiB takes three whole TLS records (3 x 16,645 bytes) with room to spare, so a protocol can queue the next record while the last is still being taken, without waiting on `on_drain` for each. Beyond that a larger buffer adds no throughput (the operating system's send buffer is behind it, as large as `max_unsent_bytes` lets it be) and only lets a peer that does not read pin more memory. `gnio_conn_output_room` tells a protocol how much the next write may hold |
 | `max_unsent_bytes` | 128 KiB | listeners, the dialer | What the operating system may hold of a connection's output that it has not sent (see *What the system holds unsent* under *Streams*). Two of the largest segments Linux builds (64 KiB), so that one is ready while the next is on its way. It took no throughput from a client that reads, at any round trip measured; a client that does not read holds about 190 KiB of the system's memory with it and 2.5 MiB without |
-| `max_unread_bytes` | 2 MiB | listeners, the dialer | The receive buffer the operating system may give a connection, and so the input it can hold that nobody has read (see *What the system holds unread* under *Streams*). The octets are about two thirds of it, 1.4 MiB, and a connection takes at most that in a round trip: 100 Mbit/s over 100 ms, a gigabit over 10 ms. The system starts at 128 KiB and gives more only to a connection that reads fast, so this is what one costs that did and then stopped; unbounded it was up to 32 MiB |
+| `max_unread_bytes` | 2 MiB | listeners, the dialer | The receive buffer the operating system may give a connection, and so the input it can hold that nobody has read (see *What the system holds unread* under *Streams*). The octets are about two thirds of it, 1.4 MiB, and a connection takes at most that in a round trip: 100 Mbit/s over 100 ms, a gigabit over 10 ms. The system starts at 128 KiB and gives more only to a connection that reads fast, so this is what one costs that did and then stopped; unbounded it was up to 32 MiB. Below 64 KiB uploads can crawl |
 | `budget_bytes` | 512 MiB | the budget | Bounds everything a server holds (see *Memory*): room for the holding buffers of 10,000 paused connections (about 156 MiB) beside the read and write buffers their socket transports keep (`hold_bytes` each at the defaults, about 312 MiB together). Together that is past the pressed share (448 MiB), and TLS state and queued output come on top, so with every connection paused on a full buffer the budget and not `max_connections` is what stops new ones. It stays well inside a small host's memory |
 | `budget_pressure_permille` | 875 | listeners | The share of the budget at which the server is pressed and refuses new connections (see *Memory*): seven-eighths leaves 64 MiB of the default budget for the connections already admitted to finish their work, which is what frees memory. A share rather than a fixed reserve, so that it scales with any budget: a fixed 64 MiB reserve would leave a budget of 64 MiB or less pressed from the start. 1 to 1000, 0 selecting 875; 1000 is pressed only when full |
 | `max_dial_lookups` | 256 | the dialer | Lookups in flight at once on one dialer. A lookup of the system resolver is two of cutil's, so the resolver the dialer makes has its `max_queued` raised to twice this, and every one can wait; it is where a resolver that dials by name from its own completions ends (see *Dialing*) |
@@ -444,6 +444,18 @@ byte.
   size is also kept from when a read ends with no other begun until the
   connection reads again, which held the two to 137 and 365 KiB. A system
   without `SO_BUF_LOCK` does not have this part.
+
+  An adopted listener may come with buffer sizes of its own, set with
+  `SO_RCVBUF` and `SO_SNDBUF`, which its connections inherit and which the
+  system then does not change. Those stay: only the receive buffer's mark is
+  ever set or cleared here, and a connection whose receive buffer has one from
+  the start is left alone, above the bound too.
+
+  A bound below 64 KiB is legal and can make uploads crawl. The window offered
+  is then less than one of the peer's largest segments, and its system holds
+  such a segment back until a timer lets it send a part. On loopback, whose
+  segments are up to 64 KiB, a bound of 48 KiB gave 131 KB/s and one of 64 KiB
+  full speed; with segments of 1,460 octets 48 KiB is fine, and 4 to 16 KiB slow.
 
   The other ways were measured with one upload on Linux 7 through a device that
   delays each packet (9,000 octets, none lost), in megabytes a second, the median
@@ -2451,6 +2463,8 @@ rules out:
 | `shed-counted-after-reset` | a shed connection is counted after its reset | the same |
 | `shed-inheritable` | a shed descriptor is accepted without close-on-exec | the same |
 | `proxy-from-unlisted-source` | a source list's prefix is compared only to its last whole byte, so a source one bit outside a /9 is taken | `ServerProxy.ASourceOneBitOutsideItsPrefixIsRefused` |
+| `unread-foreign-lock-cleared` | keeping the receive buffer's size lets go of the send buffer's | `ServerUnread.TheSendBuffersOwnSizeIsNotLetGo` |
+| `unread-own-size-taken` | an adopted listener's own receive buffer size is let go | `ServerUnread.AnAdoptedListenersOwnSizesAreKept` |
 | `prefix-mapped-not-matched` | an IPv4 prefix no longer matches the IPv4-mapped form of its addresses | `PrefixMatch.AnIPv4PrefixMatchesItsAddressesAndTheirMappedForm` |
 | `prefix-length-unchecked` | a prefix longer than its family's addresses compares the bytes past them | `PrefixMatch.WhatCannotBeAPrefixMatchesNothing` |
 | `conn-local-certificate-not-passed` | the certificate served is answered empty rather than read from the connection | `TlsWrap.TheCertificateServedIsReadFromTheConnection` |

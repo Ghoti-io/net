@@ -161,7 +161,16 @@ typedef struct {
    * thirds of the bound in each round trip. A buffer that grew past the bound
    * between two reads is set back, and then `net.core.rmem_max` can make it
    * smaller than the bound: a host that takes large uploads over long paths
-   * sets that to half the bound or more. 0 selects the default, so a zeroed
+   * sets that to half the bound or more. A connection of an adopted listener
+   * whose own receive buffer was given a size (`SO_RCVBUF`) keeps that size,
+   * above the bound too, since the system does not enlarge it.
+   *
+   * **Below 64 KiB uploads can crawl.** The window a peer is offered is then
+   * less than the largest segment it may send, and it waits, by a timer of its
+   * own, before it sends a smaller one. A segment is up to 64 KiB on loopback:
+   * there 48 KiB gave 131 KB/s, and 64 KiB full speed. With segments of 1,460
+   * octets, an Ethernet's, 48 KiB is enough and 4 to 16 KiB is slow. Any value
+   * is legal. 0 selects the default, so a zeroed
    * field (a struct from before this field existed) is bounded; a value past
    * `INT32_MAX` sets nothing and leaves the system's own limits. Linux;
    * elsewhere it sets nothing. 2 MiB.
