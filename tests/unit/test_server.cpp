@@ -4849,6 +4849,8 @@ TEST(ServerTlsFailure, AStoppingServerTellsNoOne) {
   TlsClient t;
   ASSERT_TRUE(t.sock.connect_to(s.a));
   ASSERT_TRUE(t.handshake());
+  // The client is done before the server is, and a stop ends a handshake.
+  ASSERT_TRUE(eventually([&] { return stats_of(s.f.s).handshakes == 0; }));
   ASSERT_EQ(gnio_server_stop(s.f.s, 60000), GNIO_OK);
   ASSERT_TRUE(eventually([&] { return s.f.peer(0)->told_stop.load(); }));
   ASSERT_TRUE(t.sock.send_text(bad_record(0)));
