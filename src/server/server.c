@@ -358,7 +358,8 @@ GNIO_Result gnio_server_create(const GNIO_ServerConfig * config,
 static _Thread_local unsigned in_on_closed;
 
 static bool listener_open(const GNIO_Listener * l) {
-  return !l->closed;
+  // Closed and yet to be told of is the loop's work still.
+  return !l->closed || l->close_posted;
 }
 
 /* Whether @p l holds a destroy off by itself: open, or closed with nothing of
@@ -1344,20 +1345,24 @@ GNIO_Result gnio_listener_address(const GNIO_Listener * l,
 static void listener_maybe_close(GNIO_Listener * l) {
   if (!l->closing || gcu_loop_op_is_pending(&l->accept_op)
       || gcu_loop_op_is_pending(&l->backoff_op)
-      || gcu_loop_op_is_pending(&l->start_op) || !l->sock) {
+      || gcu_loop_op_is_pending(&l->start_op) || l->ended) {
     return;
   }
   GNIO_Server * s = l->server;
   lock(s);
+  // Closed and known to be closed as one step, for a gnio_listener_close() on
+  // another thread. Now, whatever is still to come: a caller of
+  // listener_close() may be about to say that nothing listens here.
+  if (l->sock) {
+    (void)gcu_socket_close(l->sock);
+    l->sock = NULL;
+    l->closed = true;
+  }
   if (l->close_posted) {
     unlock(s); // close_done() is on its way, and comes here
     return;
   }
-  // Closed and known to be closed as one step, for a gnio_listener_close() on
-  // another thread.
-  (void)gcu_socket_close(l->sock);
-  l->sock = NULL;
-  l->closed = true;
+  l->ended = true;
   bool told = l->given_back;
   unlock(s);
   if (l->tls) {

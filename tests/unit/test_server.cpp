@@ -5628,6 +5628,65 @@ TEST(ListenerClose, APausedListenerClosesAtOnce) {
   g_accept_fail = 0;
 }
 
+// The application waits for the event to listen there again, so by then it can.
+TEST(ListenerClose, ItsAddressIsFreeAtTheEvent) {
+  Fixture f;
+  f.make();
+  f.add_loop();
+  GNIO_Listener * l = nullptr;
+  GCU_Socket_Address a = f.listen(nullptr, "127.0.0.1", &l);
+  std::atomic<int> connected{-1};
+  std::atomic<int> again{-1};
+  f.on_event_hook = [&](const GNIO_ServerEvent & e) {
+    if (e.kind != GNIO_SERVER_EVENT_LISTENER_CLOSED) {
+      return;
+    }
+    Client late;
+    connected = late.connect_to(a);
+    GNIO_ListenerConfig lc = f.listener_config();
+    GNIO_Listener * next = nullptr;
+    again = gnio_server_listen(f.s, &a, &lc, &next);
+  };
+  ASSERT_EQ(gnio_listener_close(l), GNIO_OK);
+  ASSERT_TRUE(eventually([&] { return again.load() != -1; }));
+  EXPECT_EQ(connected.load(), 0) << "it still accepts at the event";
+  EXPECT_EQ(again.load(), GNIO_OK) << "its address is not free at the event";
+}
+
+// The pause's event closes the listener, and then the pause cannot be timed: it
+// fails, with the close still on its way to the loop. Nothing listens there
+// when it says so, and the close is told of after it.
+TEST(ListenerClose, ClosedInsideTheEventOfAPauseThatFails) {
+  Fixture f;
+  f.make();
+  f.s->accept_start = failing_accept;
+  f.s->timer_start = failing_timer;
+  TestLoop * t = f.add_loop(true, true);
+  g_accept_errno = 0;
+  g_accept_fail = 1;
+  GNIO_Listener * l = nullptr;
+  GCU_Socket_Address a = f.listen(nullptr, "127.0.0.1", &l);
+  std::atomic<int> connected{-1};
+  std::atomic<int> closes{0};
+  f.on_event_hook = [&](const GNIO_ServerEvent & e) {
+    if (e.kind == GNIO_SERVER_EVENT_ACCEPT_BACKOFF) {
+      EXPECT_EQ(gnio_listener_close(l), GNIO_OK);
+    } else if (e.kind == GNIO_SERVER_EVENT_LISTENER_CLOSED) {
+      closes++;
+    } else if (e.kind == GNIO_SERVER_EVENT_LISTENER_FAILED) {
+      EXPECT_EQ(closes.load(), 0) << "told of before the failure";
+      Client late;
+      connected = late.connect_to(a);
+    }
+  };
+  t->open_gate();
+  ASSERT_TRUE(eventually([&] { return connected.load() != -1; }));
+  EXPECT_EQ(connected.load(), 0) << "it still accepts as it fails";
+  EXPECT_TRUE(eventually([&] { return closes.load() == 1; }));
+  EXPECT_TRUE(eventually([&] { return listeners_of(f.s) == 0; }));
+  EXPECT_EQ(f.closed_calls.load(), 1);
+}
+
 // Closed before its loop has run the start.
 TEST(ListenerClose, ClosesOneThatHasNotStarted) {
   Fixture f;

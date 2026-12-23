@@ -4150,6 +4150,38 @@ plant unread-own-size-taken src/server/link.c testServer \
   '  if (receive_buffer_kept((int)gcu_socket_native(link->sock))) {' \
   '  if (receive_buffer_kept((int)gcu_socket_native(link->sock)) && !link) {'
 
+# The socket stays open while a close is on its way, as the failure is told.
+plant listener-fails-open src/server/server.c testServer \
+  'ListenerClose.ClosedInsideTheEventOfAPauseThatFails' \
+  'assert: tests/unit/test_server.cpp: connected.load() == 0' \
+  '  if (l->sock) {
+    (void)gcu_socket_close(l->sock);' \
+  '  if (l->sock && !l->close_posted) {
+    (void)gcu_socket_close(l->sock);'
+
+# A listener that closes is told of though its close is still on its way.
+plant listener-close-told-early src/server/server.c testServer \
+  'ListenerClose.ClosedInsideTheEventOfAPauseThatFails' \
+  'assert: tests/unit/test_server.cpp: closes.load() == 0' \
+  '  if (l->close_posted) {
+    unlock(s); // close_done() is on its way, and comes here' \
+  '  if (false) {
+    unlock(s);'
+
+# The close is told of before the socket closes.
+plant listener-close-told-open src/server/server.c testServer \
+  'ListenerClose.ItsAddressIsFreeAtTheEvent' \
+  'assert: tests/unit/test_server.cpp: connected.load() == 0' \
+  '  GNIO_Listener * l = ud;
+  lock(l->server);
+  l->close_posted = false;' \
+  '  GNIO_Listener * l = ud;
+  event(l->server, GNIO_SERVER_EVENT_LISTENER_CLOSED, l, 0, 0);
+  lock(l->server);
+  l->close_posted = false;' \
+  '  bool told = l->given_back;' \
+  '  bool told = false;'
+
 # A size near the bound is taken for settled and the system goes on.
 plant unread-size-not-kept src/server/link.c testServer \
   'ServerUnread.ASizeNearTheBoundIsKept' \

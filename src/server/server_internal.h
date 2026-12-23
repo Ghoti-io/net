@@ -137,6 +137,7 @@ struct GNIO_Listener {
   GCU_Loop_Op close_op;  // posted from any thread, under the lock
   uint64_t backoff_ms;   // the last pause; 0 after a success
   bool closing;
+  bool ended;            // closed, and nothing of it is on its way
 };
 
 /** The most sockets a server keeps after their connections. */
