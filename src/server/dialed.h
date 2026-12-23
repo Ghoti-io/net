@@ -26,7 +26,8 @@
  *
  * It owns the socket. The connection over it is the caller's, as a dialed
  * connection is: once the transport is closed the link lets go of the
- * connection and frees itself on a later turn of the loop.
+ * connection and frees itself on a later turn of the loop, or, after a TLS
+ * failure, once it has told the peer (link.c).
  */
 
 #ifndef GHOTI_IO_GNIO_SRC_SERVER_DIALED_H
@@ -36,6 +37,7 @@
 
 #include <ghoti.io/cutil/loop.h>
 #include <ghoti.io/cutil/socket.h>
+#include <ghoti.io/net/budget.h>
 #include <ghoti.io/net/conn.h>
 #include <ghoti.io/net/core.h>
 
@@ -53,12 +55,13 @@ GNIO_INTERNAL_API bool gnio_link_dialed(const GNIO_Allocator * allocator,
 
 /**
  * Give a dialed socket transport its connection, before the start: its
- * buffers, its timer and its handshake deadline. A transport that is not one
- * of these is left alone, and is ::GNIO_OK.
+ * buffers, its timer and its handshake deadline. @p budget is what its memory
+ * is counted in, or NULL. A transport that is not one of these is left alone,
+ * and is ::GNIO_OK.
  */
 GNIO_INTERNAL_API GNIO_Result gnio_link_attach(const GNIO_Transport * transport,
     GNIO_Conn * conn, const GNIO_Limits * limits, uint64_t handshake_ms,
-    const GNIO_Clock * clock);
+    const GNIO_Clock * clock, const GNIO_Budget * budget);
 
 #ifdef __cplusplus
 }

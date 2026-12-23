@@ -786,9 +786,11 @@ static GTLS_ClientAuthStatus pha_notify(GNIO_Conn * c) {
 }
 
 /*
- * tls failed the connection. The alert it queued goes out if the transport
- * takes it now, followed by a FIN; nothing waits on a peer that does not
- * read. Plaintext not yet sealed is dropped: the alert tells the peer the
+ * tls failed the connection. It ends here and now for the protocol; a driver
+ * with a socket goes on without it, to send the alert and the FIN and to
+ * discard what the peer still sends, so that no reset destroys them on their
+ * way. Any other transport is given the alert if it takes it now, and then
+ * the FIN. Plaintext not yet sealed is dropped: the alert tells the peer the
  * stream did not end cleanly.
  */
 static void tls_fail(GNIO_Conn * c, GTLS_Result r) {
@@ -832,7 +834,17 @@ static void tls_fail(GNIO_Conn * c, GTLS_Result r) {
   if (gtls_conn_stream_output(c->tls, &p, &len) != GTLS_OK) {
     len = 0;
   }
-  if (sent && len == 0 && !c->write_shut
+  // Only where there is an alert: a peer that failed TLS itself, and said so
+  // with its own, is told nothing. Not for want of memory, which going on
+  // would hold, nor with plaintext from before an upgrade unsent, which the
+  // alert cannot follow.
+  const size_t rest = c->write_shut ? 0 : len; // nothing follows a FIN
+  if (gtls_conn_alert(c->tls) != GTLS_ALERT_NONE && c->raw_len == 0
+      && r != GTLS_ERR_OOM && c->driven && c->driver.tell_failure
+      && c->driver.tell_failure(c->driver.ctx, p, rest)) {
+    c->bytes_out += rest;
+    COUNT(c, bytes_out, rest);
+  } else if (sent && len == 0 && !c->write_shut
       && c->transport.shutdown_write(c->transport.ctx) == GNIO_IO_OK) {
     c->write_shut = true;
     c->out_len = 0;

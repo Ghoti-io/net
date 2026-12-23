@@ -60,6 +60,13 @@ typedef struct GNIO_ConnDriver {
   /** The connection is its caller's, not the driver's: destroying it frees
    *  it. A dialed connection's socket transport. */
   bool caller_owns;
+  /** TLS failed, and the transport's close comes next: whether the driver
+   *  will then tell the peer why before the socket closes, sending the
+   *  @p len bytes at @p rest (what `tls` still has to send, the alert last;
+   *  copied) after those the transport took, then the FIN, and reading and
+   *  discarding within bounds of its own. When it will not, the close is an
+   *  ordinary one. NULL for a driver that never does. */
+  bool (*tell_failure)(void * ctx, const uint8_t * rest, size_t len);
 } GNIO_ConnDriver;
 
 /** Who is told about a connection, and what its end report says of it: a

@@ -850,7 +850,7 @@ static void succeed(GNIO_Dial * d, GNIO_Attempt * a) {
   (void)gcu_atomic_fetch_add_u32(&dialer->shared->refs, 1);
   gnio_conn_set_observer(conn, &o);
   r = gnio_link_attach(&a->transport, conn, &dialer->limits,
-      dialer->timeouts.handshake_ms, dialer->clock);
+      dialer->timeouts.handshake_ms, dialer->clock, dialer->budget);
   a->transport.close = NULL; // the connection's now
   if (r != GNIO_OK) {
     gnio_conn_destroy(conn);

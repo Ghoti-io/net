@@ -41,6 +41,9 @@
  * complete, on a loop that starts nothing more, is freed at once (its
  * connection is then freed when the call into it returns, which reports
  * ::GNIO_ERR_CANCELLED).
+ *
+ * A connection that TLS failed ends at once like any other, and its link goes
+ * on alone for a moment to tell the peer why (PHASE_TELLING, below).
  */
 
 #ifdef __linux__
@@ -72,10 +75,17 @@
 
 #define RX_MIN 128 // a whole version 1 PROXY header (107) fits
 
+// How long a link goes on after TLS failed, and how often it looks whether its
+// server or its budget has run short meanwhile. The reasons are in
+// documentation/design.md, "Failure".
+#define TELL_MS 2000
+#define TELL_LOOK_MS 100
+
 typedef enum {
   PHASE_POSTED = 0, // on its way to the loop
   PHASE_PROXY,      // reading the PROXY header
   PHASE_RUNNING,    // a connection runs over it
+  PHASE_TELLING,    // the connection has ended; the peer is being told why
   PHASE_CLOSING,    // released; waiting for its operations to complete
   PHASE_FREEING,    // being freed
 } Phase;
@@ -126,6 +136,17 @@ struct GNIO_Link {
   size_t tx_len;
   GNIO_IoStatus tx_status;
   uint64_t timer_at; // when the timer in flight fires, or GNIO_NEVER
+  // Telling the peer that TLS failed.
+  const GNIO_Budget * budget; // a dialed link's, or NULL
+  bool tell;                  // the transport's close begins it
+  bool fin;                   // the sending side is shut
+  uint8_t * rest;             // what tls had still to send
+  size_t rest_len;
+  size_t rest_pos;
+  uint64_t tell_until;     // monotonic ms
+  uint64_t tell_most;      // octets to discard
+  uint64_t discarded;
+  uint64_t refusals;       // the server's, as it began
   GCU_Loop_Op post_op;
   GCU_Loop_Op read_op;
   GCU_Loop_Op write_op;
@@ -139,6 +160,9 @@ static void timer_done(GCU_Loop_Op * op, void * ud);
 static void deferred_done(GCU_Loop_Op * op, void * ud);
 static void link_close(GNIO_Link * link, bool abortive);
 static void link_free(GNIO_Link * link);
+static bool tell_failure(void * ctx, const uint8_t * rest, size_t len);
+static void tell_begin(GNIO_Link * link);
+static void tell_step(GNIO_Link * link);
 
 static uint64_t now_ms(void) {
   int64_t t = gcu_clock_monotonic_ms();
@@ -240,12 +264,15 @@ static void bound_unread(GNIO_Link * link) {
 /* The same as the connection begins: a bound under the size a buffer starts
  * with holds from there. */
 static void bound_unread_start(GNIO_Link * link) {
+  GNIO_Limits defaults;
+  gnio_limits_default(&defaults);
   if (link->max_unread_bytes == 0) {
-    GNIO_Limits defaults;
-    gnio_limits_default(&defaults);
     link->max_unread_bytes = defaults.max_unread_bytes;
-  } else if (link->max_unread_bytes > INT32_MAX) {
+  }
+  link->tell_most = link->max_unread_bytes;
+  if (link->max_unread_bytes > INT32_MAX) {
     link->max_unread_bytes = 0;
+    link->tell_most = defaults.max_unread_bytes;
   }
   bound_unread(link);
 }
@@ -525,6 +552,7 @@ static GNIO_IoStatus t_write(void * ctx, const uint8_t * data, size_t len,
 
 static GNIO_IoStatus t_shutdown_write(void * ctx) {
   GNIO_Link * link = ctx;
+  link->fin = true;
   return gcu_socket_shutdown(link->sock, GCU_SOCKET_SHUTDOWN_WRITE)
           == GCU_SOCKET_OK
       ? GNIO_IO_OK
@@ -554,7 +582,12 @@ static size_t t_unacked(void * ctx) {
 #endif
 
 static void t_close(void * ctx, bool abortive) {
-  link_close(ctx, abortive);
+  GNIO_Link * link = ctx;
+  if (link->tell && link->phase == PHASE_RUNNING) {
+    tell_begin(link);
+    return;
+  }
+  link_close(link, abortive);
 }
 
 /* ---- Closing and freeing -------------------------------------------------- */
@@ -589,7 +622,9 @@ static void link_close(GNIO_Link * link, bool abortive) {
     return; // the outermost callback, or a completion, frees it
   }
   if (link->dialed && !attached) {
-    link_free(link); // never given to a connection: nothing calls into it
+    // Never given to a connection, or its connection has ended and let go of
+    // it: nothing calls into it.
+    link_free(link);
     return;
   }
   // Nothing of the link will complete to free it, and this is inside a call
@@ -602,6 +637,126 @@ static void link_close(GNIO_Link * link, bool abortive) {
   // The loop is being destroyed and starts nothing more: free it now. Its
   // connection, inside a call, is freed when that call returns.
   link_free(link);
+}
+
+/* ---- Telling the peer that TLS failed ------------------------------------ */
+
+/*
+ * TLS failed the connection, which has ended: its protocol has been told, and
+ * hears no more. The peer has not: the alert that says why is in the socket or
+ * still to go there, and closing now, with octets from the peer unread or on
+ * their way, resets the connection. The reset discards what the socket has not
+ * sent, or not had acknowledged, and a peer that has the alert may discard it
+ * too (RFC 9293, sections 3.6.1 and 3.10.7.4). So the link stays for a moment
+ * without its connection, as a staged close does with one: it sends what is
+ * left and the FIN, and discards what comes, until the peer closes, or for
+ * TELL_MS, or up to `max_unread_bytes` octets, whichever is first.
+ *
+ * The connection still counts against every limit it was accepted under. A
+ * peer that failed TLS is not to keep out one that has not, so this gives way
+ * at once to a stop (gnio_link_stop()), and at its next look to a server that
+ * is full or has refused a connection for want of room, or to a pressed
+ * budget; and it does not begin in any of those.
+ */
+
+static bool may_tell(GNIO_Link * link, uint64_t * refusals) {
+  if (link->dialed) {
+    *refusals = 0;
+    return !link->budget || !gnio_budget_pressed(link->budget);
+  }
+  return gnio_server_has_room(link->server, refusals);
+}
+
+static bool tell_failure(void * ctx, const uint8_t * rest, size_t len) {
+  GNIO_Link * link = ctx;
+  if (link->phase != PHASE_RUNNING || link->tx_status != GNIO_IO_OK
+      || (link->server && link->loop->stopping)
+      || !may_tell(link, &link->refusals)) {
+    return false;
+  }
+  if (len > 0) {
+    link->rest = l_alloc(link, len);
+    if (!link->rest) {
+      return false;
+    }
+    memcpy(link->rest, rest, len);
+    link->rest_len = len;
+  }
+  link->tell = true;
+  return true;
+}
+
+static void tell_begin(GNIO_Link * link) {
+  link->phase = PHASE_TELLING;
+  if (link->dialed && link->conn) {
+    // The connection is the caller's, as in link_close().
+    gnio_conn_clear_driver(link->conn);
+    link->conn = NULL;
+  }
+  link->tell_until = now_ms() + TELL_MS;
+  if (gcu_loop_op_is_pending(&link->timer_op)) {
+    // It is the connection's; its completion sets this phase's own.
+    (void)gcu_loop_timer_cancel(link->gcu, &link->timer_op);
+  }
+  tell_step(link);
+}
+
+/* Go on, after whatever has completed: send, read, and keep the timer in
+ * flight, which is also how the loop's destroy reaches the link. */
+static void tell_step(GNIO_Link * link) {
+  if (!gcu_loop_op_is_pending(&link->write_op)) {
+    if (link->tx_status == GNIO_IO_OK && link->rest_pos < link->rest_len) {
+      size_t n = link->rest_len - link->rest_pos;
+      if (n > link->tx_cap) {
+        n = link->tx_cap;
+      }
+      memcpy(link->tx, link->rest + link->rest_pos, n);
+      link->rest_pos += n;
+      if (gcu_loop_write(link->gcu, &link->write_op, link->sock, link->tx, n)
+          != GCU_LOOP_OK) {
+        link->tx_status = GNIO_IO_ERROR;
+      }
+    } else if (link->tx_status == GNIO_IO_OK && !link->fin) {
+      link->tx_status = t_shutdown_write(link);
+    }
+    if (link->tx_status != GNIO_IO_OK) {
+      link_close(link, true); // the peer can be told nothing more
+      return;
+    }
+  }
+  uint64_t now = now_ms();
+  uint64_t refusals = 0;
+  if (link->discarded > link->tell_most) {
+    link_close(link, true);
+    return;
+  }
+  if (now >= link->tell_until || !may_tell(link, &refusals)
+      || refusals != link->refusals) {
+    link_close(link, !link->fin);
+    return;
+  }
+  if (link->rx_status != GNIO_IO_OK) {
+    if (link->fin || link->rx_status != GNIO_IO_EOF) {
+      link_close(link, link->rx_status != GNIO_IO_EOF);
+      return;
+    }
+    // The peer sends no more, and is still to be sent the rest.
+  } else if (!gcu_loop_op_is_pending(&link->read_op)) {
+    link->rx_pos = 0;
+    link->rx_len = 0;
+    if (!start_read(link)) {
+      link_close(link, true);
+      return;
+    }
+  }
+  if (!gcu_loop_op_is_pending(&link->timer_op)) {
+    uint64_t wait = link->tell_until - now;
+    if (gcu_loop_timer_start(link->gcu, &link->timer_op,
+            wait < TELL_LOOK_MS ? wait : TELL_LOOK_MS)
+        != GCU_LOOP_OK) {
+      link_close(link, !link->fin);
+    }
+  }
 }
 
 static void unlist(GNIO_Link * link) {
@@ -621,6 +776,7 @@ static void link_free(GNIO_Link * link) {
   if (link->dialed) {
     link->phase = PHASE_FREEING;
     (void)gcu_socket_close(link->sock);
+    l_free(link->alloc, link->rest);
     l_free(link->alloc, link->rx);
     l_free(link->alloc, link->tx);
     l_free_link(link);
@@ -638,6 +794,7 @@ static void link_free(GNIO_Link * link) {
   (void)gcu_socket_close(link->sock);
   unlist(link);
   gnio_server_link_gone(s, loop, link->table, &link->key, true);
+  l_free(link->alloc, link->rest);
   l_free(link->alloc, link->rx);
   l_free(link->alloc, link->tx);
   l_free_link(link);
@@ -722,7 +879,7 @@ bool gnio_link_dialed(const GNIO_Allocator * allocator, GCU_Loop * loop,
 
 GNIO_Result gnio_link_attach(const GNIO_Transport * transport,
     GNIO_Conn * conn, const GNIO_Limits * limits, uint64_t handshake_ms,
-    const GNIO_Clock * clock) {
+    const GNIO_Clock * clock, const GNIO_Budget * budget) {
   if (transport->close != t_close) {
     return GNIO_OK;
   }
@@ -743,6 +900,7 @@ GNIO_Result gnio_link_attach(const GNIO_Transport * transport,
   link->max_unread_bytes = limits->max_unread_bytes;
   bound_unread_start(link);
   link->clock = clock;
+  link->budget = budget;
   link->conn = conn;
   GNIO_ConnDriver d;
   memset(&d, 0, sizeof d);
@@ -750,6 +908,7 @@ GNIO_Result gnio_link_attach(const GNIO_Transport * transport,
   d.ctx = link;
   d.handshake_ms = handshake_ms;
   d.caller_owns = true;
+  d.tell_failure = tell_failure;
   gnio_conn_set_driver(conn, &d);
   return GNIO_OK;
 }
@@ -800,6 +959,7 @@ static void begin_protocol(GNIO_Link * link) {
   d.info = &link->info;
   d.handshakes = &link->loop->counter;
   d.handshake_ms = link->handshake_ms;
+  d.tell_failure = tell_failure;
   GNIO_ConnObserver o;
   memset(&o, 0, sizeof o);
   o.counters = &s->counts.conns;
@@ -1017,6 +1177,13 @@ static void read_done(GCU_Loop_Op * op, void * ud) {
         && !gcu_loop_op_is_pending(&link->read_op)) {
       unread_stopped(link);
     }
+  } else if (link->phase == PHASE_TELLING) {
+    if (st == GCU_LOOP_OK) {
+      link->discarded += op->result.bytes;
+    } else if (st == GCU_LOOP_CANCELLED) {
+      link->rx_status = GNIO_IO_ERROR; // by the loop's destroy
+    }
+    tell_step(link);
   }
   link_exit(link);
 }
@@ -1031,6 +1198,8 @@ static void write_done(GCU_Loop_Op * op, void * ud) {
   }
   if (link->phase == PHASE_RUNNING) {
     (void)gnio_conn_writable(link->conn);
+  } else if (link->phase == PHASE_TELLING) {
+    tell_step(link);
   }
   link_exit(link);
 }
@@ -1045,6 +1214,9 @@ static void timer_done(GCU_Loop_Op * op, void * ud) {
     } else if (link->phase == PHASE_RUNNING) {
       (void)gnio_conn_tick(link->conn);
     }
+  }
+  if (link->phase == PHASE_TELLING) {
+    tell_step(link);
   }
   link_exit(link);
 }
@@ -1067,6 +1239,8 @@ void gnio_link_stop(GNIO_Link * link) {
         && gnio_conn_end_reason(link->conn) == GNIO_END_OPEN) {
       link->handler.on_stop(link->conn, link->conn_ctx);
     }
+  } else if (link->phase == PHASE_TELLING) {
+    link_close(link, !link->fin);
   }
   link_exit(link);
 }

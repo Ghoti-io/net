@@ -4170,10 +4170,10 @@ plant unread-zero-is-none src/server/link.c testServer \
 plant unread-start-unbounded src/server/link.c testServer \
   'ServerUnread.ASmallBoundHoldsFromTheStart' \
   'assert: tests/unit/test_server.cpp: one.size() == 48 * 1024u' \
-  '    link->max_unread_bytes = 0;
+  '    link->tell_most = defaults.max_unread_bytes;
   }
   bound_unread(link);' \
-  '    link->max_unread_bytes = 0;
+  '    link->tell_most = defaults.max_unread_bytes;
   }'
 
 # A dialed connection is given no bound.
@@ -4182,6 +4182,89 @@ plant unread-unbounded-dialed src/server/link.c testDial_loop \
   'assert: tests/unit/test_dial_loop.cpp: sockets_at(port, true).most_unread == 48 * 1024' \
   '  link->max_unread_bytes = limits->max_unread_bytes;' \
   ''
+
+# A TLS failure closes the socket at once, as every other end does.
+plant tls-failure-closes-at-once src/server/link.c testServer \
+  'ServerTlsFailure.APeerWithOctetsInFlightReadsWhy' \
+  'assert: tests/unit/test_server.cpp: g == Got::DATA' \
+  '  link->tell = true;
+  return true;' \
+  '  return false;'
+
+# What tls had not yet handed over is forgotten, the alert with it.
+plant tls-failure-rest-dropped src/server/link.c testServer \
+  'ServerTlsFailure.APeerWithOctetsInFlightReadsWhy' \
+  'assert: tests/unit/test_server.cpp: g == Got::DATA' \
+  '    link->rest_len = len;
+' \
+  ''
+
+# A peer that does not close is waited for without end.
+plant tls-failure-told-for-good src/server/link.c testServer \
+  'ServerTlsFailure.TellingIsBoundedInTime' \
+  'assert: tests/unit/test_server.cpp: Value of: eventually([&] { return open() == n; }, 10000ms)' \
+  '  if (now >= link->tell_until || !may_tell' \
+  '  if (!may_tell'
+
+# One that goes on sending is read for the whole time.
+plant tls-failure-reads-on src/server/link.c testServer \
+  'ServerTlsFailure.TellingIsBoundedInOctets' \
+  'assert: tests/unit/test_server.cpp: Expected: (s.until_open(0, 0)) < (1500ms)' \
+  '  if (link->discarded > link->tell_most) {' \
+  '  if (false) {'
+
+# It keeps its place in a server that has run short.
+plant tls-failure-keeps-a-full-server src/server/link.c testServer \
+  'ServerTlsFailure.TellingGivesWayToAServerThatRunsShort' \
+  'assert: tests/unit/test_server.cpp: Expected: (s.until_open(1, 0)) < (1500ms)' \
+  '|| !may_tell(link, &refusals)
+      || refusals != link->refusals) {' \
+  '|| (refusals != 0 && link->refusals != 0)) {'
+
+# A stop waits for it.
+plant tls-failure-outlasts-a-stop src/server/link.c testServer \
+  'ServerTlsFailure.AStopCutsTellingShort' \
+  'assert: tests/unit/test_server.cpp: Expected: (s.until_open(0, 0)) < (1500ms)' \
+  '  } else if (link->phase == PHASE_TELLING) {
+    link_close(link, !link->fin);
+  }
+' \
+  '  }
+'
+
+# One begins while the server stops.
+plant tls-failure-told-while-stopping src/server/link.c testServer \
+  'ServerTlsFailure.AStoppingServerTellsNoOne' \
+  'assert: tests/unit/test_server.cpp: Expected: (s.until_open(0, 0)) < (1500ms)' \
+  '      || (link->server && link->loop->stopping)
+' \
+  ''
+
+# A dialed one does not see that its budget is pressed.
+plant tls-failure-dialed-unbudgeted src/server/link.c testServer \
+  'DialedTlsFailure.TellingGivesWayToAPressedBudget' \
+  'assert: tests/unit/test_server.cpp: Value of: eventually([&] { return ghotiio_net_0_gnio_budget_in_use(d.budget) == 0; }, 1200ms)' \
+  '  link->budget = budget;
+' \
+  '  (void)budget;
+'
+
+# A peer that sent the alert itself is told as well.
+plant tls-failure-told-to-who-said-it src/conn/conn.c testServer \
+  'ServerTlsFailure.APeerThatFailedTlsItselfIsToldNothing' \
+  'assert: tests/unit/test_server.cpp: Expected: (s.until_open(0, 0)) < (1500ms)' \
+  '  if (gtls_conn_alert(c->tls) != GTLS_ALERT_NONE && c->raw_len == 0' \
+  '  if (c->raw_len == 0'
+
+# Only an accepted connection's peer is told.
+plant tls-failure-dialed-not-told src/server/link.c testServer \
+  'DialedTlsFailure.APeerWithOctetsInFlightReadsWhy' \
+  'assert: tests/unit/test_server.cpp: read_until_failed(d.conn, d.peer, &d.plain) == Got::DATA' \
+  '  d.caller_owns = true;
+  d.tell_failure = tell_failure;
+' \
+  '  d.caller_owns = true;
+'
 
 # A changed bound is not a new connection's.
 plant unread-change-ignored src/server/server.c testServer \

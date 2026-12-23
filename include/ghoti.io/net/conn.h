@@ -170,8 +170,11 @@ typedef enum {
   /**
    * TLS failed: the peer's records or handshake were refused, or it sent a
    * fatal alert. gnio_conn_tls_failure() and gnio_conn_tls_alert() say how;
-   * neither ever carries a secret. The alert queued for the peer was sent if
-   * the transport took it at once.
+   * neither ever carries a secret. Over a socket of this library's (a
+   * listener's connection or a dialed one) the alert that tells the peer why
+   * is still sent after the connection has ended, and the socket closes a
+   * moment later, as `documentation/design.md` says under *Failure*. Another
+   * transport was given the alert if it took it at once.
    */
   GNIO_END_TLS_FAILED,
   /**

@@ -797,6 +797,17 @@ void gnio_server_link_gone(GNIO_Server * s, GNIO_Loop * loop,
   unlock(s);
 }
 
+bool gnio_server_has_room(GNIO_Server * s, uint64_t * out_refusals) {
+  lock(s);
+  *out_refusals = READ_FIELD(s, refused_total)
+      + READ_FIELD(s, refused_pressure) + READ_FIELD(s, refused_memory)
+      + READ_FIELD(s, backoffs);
+  bool room = READ_FIELD(s, connections) < s->limits.max_connections
+      && !gnio_budget_pressed(s->budget);
+  unlock(s);
+  return room;
+}
+
 GNIO_Result gnio_server_take_client(GNIO_Server * s, const GNIO_ClientKey * key,
     bool by_proxy) {
   lock(s);

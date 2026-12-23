@@ -39,6 +39,11 @@
  * it, such a connection keeps a timer in flight on its loop until it ends,
  * deadline or none, which gcu_loop_pending() counts.
  *
+ * The socket of a connection that has ended, and the memory that goes with
+ * it, are released on a later turn of its loop, or as the loop is destroyed.
+ * After a TLS failure (::GNIO_END_TLS_FAILED) that is up to two seconds
+ * later, or when the peer closes: the peer is still being told why.
+ *
  * A dialer given a connector of the caller's own (script.h, for tests) may
  * dial with no loop: the caller then drives time through
  * gnio_dialer_next_wakeup() and gnio_dialer_tick().

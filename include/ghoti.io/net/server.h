@@ -323,7 +323,9 @@ typedef struct GNIO_ServerConfig {
 
 /** @brief Counts kept by a server; see gnio_server_stats(). */
 typedef struct GNIO_ServerStats {
-  uint64_t connections;          ///< Open now: handed off or running.
+  /** Open now: handed off or running, or ended by a TLS failure of which
+   *  the peer is still being told. */
+  uint64_t connections;
   uint64_t handoffs;             ///< Handed to a loop that has not taken them.
   uint64_t accepted;             ///< Accepted and counted, in all.
   uint64_t refused_total;        ///< Closed past `max_connections`.

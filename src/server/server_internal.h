@@ -242,6 +242,14 @@ GNIO_INTERNAL_API GNIO_Link * gnio_link_next(const GNIO_Link * link);
 GNIO_INTERNAL_API void gnio_server_settings_unref(GNIO_Server * server,
     GNIO_Settings * settings);
 
+/** Whether the server has room to keep a socket whose connection has ended:
+ *  its budget is not pressed and it holds fewer connections than it may.
+ *  @p out_refusals is what it has refused for want of either, or of memory or
+ *  descriptors, in all: more than before says it has run short since. Any
+ *  thread. */
+GNIO_INTERNAL_API bool gnio_server_has_room(GNIO_Server * server,
+    uint64_t * out_refusals);
+
 /** Close a socket at once with a reset (`SO_LINGER` 0). */
 GNIO_INTERNAL_API void gnio_server_reset_socket(GCU_Socket * sock);
 

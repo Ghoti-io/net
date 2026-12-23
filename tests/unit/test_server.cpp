@@ -4614,6 +4614,423 @@ TEST(ServerTls, AStoppedServersEndpointCanGoFirst) {
   e.ep = nullptr;
 }
 
+/* ---- After TLS has failed: the peer is told why ------------------------- */
+
+namespace {
+
+// Octets a client has sent that the server will not have read: more than it
+// takes at a time.
+const size_t IN_FLIGHT = 40000;
+
+// Shrinks what the system keeps for @p fd's reader, so that what the reader has
+// not read waits in the sender's system.
+void small_receive_buffer(ClientSocket fd) {
+  int size = 4096;
+  EXPECT_EQ(setsockopt(fd, SOL_SOCKET, SO_RCVBUF,
+                reinterpret_cast<const char *>(&size), sizeof size),
+      0);
+}
+
+// A record that no key opens, and @p after octets more.
+std::string bad_record(size_t after) {
+  return std::string("\x17\x03\x03\x00\x20", 5) + std::string(32 + after, 'z');
+}
+
+// Reads until @p conn fails or the stream ends some other way; the plaintext
+// goes to @p plain.
+Got read_until_failed(GTLS_Conn * conn, Client & sock, std::string * plain) {
+  for (;;) {
+    std::string got;
+    const Got g = sock.read(got);
+    if (g != Got::DATA) {
+      return g;
+    }
+    for (size_t off = 0; off < got.size();) {
+      size_t n = 0;
+      const GTLS_Result r = gtls_conn_stream_feed(conn, got.data() + off,
+          got.size() - off, static_cast<int64_t>(time(nullptr)), &n);
+      off += n;
+      char buf[4096];
+      size_t k = 0;
+      while (gtls_conn_read(conn, buf, sizeof buf, &k) == GTLS_OK && k > 0) {
+        plain->append(buf, k);
+      }
+      if (r != GTLS_OK) {
+        return Got::DATA;
+      }
+    }
+  }
+}
+
+// A server for TLS, whose connections count how often they are told of an end.
+struct TlsFailure {
+  tlsfx::Endpoint e;
+  Fixture f;
+  GNIO_ServerConfig cfg;
+  GCU_Socket_Address a;
+  std::atomic<int> ends{0};
+
+  TlsFailure() {
+    gnio_server_config_default(&cfg);
+    f.on_end_hook = [this] { ends++; };
+  }
+  void start() {
+    f.make(&cfg);
+    f.add_loop();
+    GNIO_ListenerConfig c = f.listener_config();
+    c.tls = e.ep;
+    a = f.listen(&c);
+  }
+  // Connects the @p i-th connection and fails it, @p after octets behind.
+  void fail(TlsClient & t, size_t i, size_t after = 0) {
+    ASSERT_TRUE(t.sock.connect_to(a));
+    ASSERT_TRUE(t.handshake());
+    ASSERT_TRUE(t.sock.send_text(bad_record(after)));
+    ASSERT_TRUE(f.wait_ended(i));
+    EXPECT_EQ(f.peer(i)->end, GNIO_END_TLS_FAILED);
+  }
+  uint64_t open() {
+    return stats_of(f.s).connections;
+  }
+  // How long after the @p i-th connection's end only @p n are open.
+  std::chrono::milliseconds until_open(uint64_t n, size_t i) {
+    EXPECT_TRUE(eventually([&] { return open() == n; }, 10000ms));
+    std::lock_guard<std::mutex> lk(f.m);
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - f.peers[i]->ended_at);
+  }
+};
+
+} // namespace
+
+// The alert waits behind answers the client has not read, and octets of the
+// client's are unread or on their way. Closing at once would reset the
+// connection and take both back. With a small bound on what the system holds
+// unsent, the alert has to wait for the write before it as well.
+TEST(ServerTlsFailure, APeerWithOctetsInFlightReadsWhy) {
+  for (uint64_t unsent : {uint64_t{0}, uint64_t{4096}}) {
+    SCOPED_TRACE(unsent);
+    TlsFailure s;
+    s.cfg.limits.max_unsent_bytes = unsent;
+    s.start();
+    TlsClient t;
+    ASSERT_TRUE(t.sock.open(AF_INET));
+    small_receive_buffer(t.sock.fd);
+    ASSERT_TRUE(t.sock.connect_to(s.a));
+    ASSERT_TRUE(t.handshake());
+    const std::string body(30000, 'q');
+    size_t w = 0;
+    ASSERT_EQ(gtls_conn_write(t.conn, body.data(), body.size(), &w), GTLS_OK);
+    t.flush();
+    // Until the answer moves no more, having filled what there is to fill.
+    uint64_t was = 0;
+    ASSERT_TRUE(eventually([&] {
+      std::this_thread::sleep_for(50ms);
+      const uint64_t now = stats_of(s.f.s).bytes_out;
+      const bool still = now == was && now > 8192;
+      was = now;
+      return still;
+    }));
+    ASSERT_TRUE(t.sock.send_text(bad_record(IN_FLIGHT)));
+    ASSERT_TRUE(s.f.wait_ended(0));
+    EXPECT_EQ(s.f.peer(0)->end, GNIO_END_TLS_FAILED);
+    const Got g = read_until_failed(t.conn, t.sock, &t.plain);
+    EXPECT_EQ(g, Got::DATA) << "the stream ended with no alert";
+    EXPECT_EQ(gtls_conn_failure(t.conn), GTLS_ERR_ALERT);
+    EXPECT_EQ(s.ends.load(), 1);
+  }
+}
+
+// A client that neither closes nor reads is waited for so long and no longer,
+// and the protocol was told before that.
+TEST(ServerTlsFailure, TellingIsBoundedInTime) {
+  TlsFailure s;
+  s.start();
+  TlsClient t;
+  ASSERT_NO_FATAL_FAILURE(s.fail(t, 0));
+  EXPECT_EQ(s.open(), 1u) << "closed at once";
+  const auto took = s.until_open(0, 0);
+  EXPECT_GE(took, 1500ms);
+  EXPECT_LE(took, 5000ms);
+  EXPECT_EQ(s.ends.load(), 1);
+}
+
+// One that goes on sending is read up to the bound on unread input.
+TEST(ServerTlsFailure, TellingIsBoundedInOctets) {
+  TlsFailure s;
+  s.cfg.limits.max_unread_bytes = 64 * 1024;
+  s.start();
+  TlsClient t;
+  ASSERT_NO_FATAL_FAILURE(s.fail(t, 0));
+  const auto over = std::chrono::steady_clock::now() + 1200ms;
+  const std::string more(1000, 'y');
+  size_t sent = 0;
+  while (std::chrono::steady_clock::now() < over && t.sock.send_text(more)) {
+    sent += more.size();
+  }
+  EXPECT_GE(sent, 64 * 1024u);
+  EXPECT_LT(s.until_open(0, 0), 1500ms) << "after " << sent;
+}
+
+// It is a connection still, for the caps.
+TEST(ServerTlsFailure, TellingCountsAgainstTheCaps) {
+  TlsFailure s;
+  s.cfg.limits.max_connections_per_address = 1;
+  s.start();
+  TlsClient t;
+  ASSERT_NO_FATAL_FAILURE(s.fail(t, 0));
+  Client second;
+  EXPECT_EQ(refused(second, s.a), Got::RESET);
+  EXPECT_EQ(stats_of(s.f.s).refused_address, 1u);
+}
+
+// It gives way when the server is full, and when its memory runs short.
+TEST(ServerTlsFailure, TellingGivesWayToAServerThatRunsShort) {
+  {
+    TlsFailure s;
+    s.cfg.limits.max_connections = 2;
+    s.start();
+    TlsClient t;
+    ASSERT_NO_FATAL_FAILURE(s.fail(t, 0));
+    EXPECT_EQ(s.open(), 1u);
+    Client second;
+    ASSERT_TRUE(second.connect_to(s.a));
+    ASSERT_TRUE(s.f.wait_accepted(2));
+    EXPECT_LT(s.until_open(1, 0), 1500ms) << "full";
+    EXPECT_FALSE(s.f.peer(1)->ended);
+  }
+  {
+    TlsFailure s;
+    s.start();
+    TlsClient t;
+    ASSERT_NO_FATAL_FAILURE(s.fail(t, 0));
+    EXPECT_EQ(s.open(), 1u) << "closed at once";
+    GNIO_Limits less = s.cfg.limits;
+    less.budget_bytes = 1;
+    ASSERT_EQ(gnio_server_set_limits(s.f.s, &less), GNIO_OK);
+    EXPECT_LT(s.until_open(0, 0), 1500ms) << "pressed";
+  }
+}
+
+TEST(ServerTlsFailure, AStopCutsTellingShort) {
+  TlsFailure s;
+  s.start();
+  TlsClient t;
+  ASSERT_NO_FATAL_FAILURE(s.fail(t, 0));
+  EXPECT_EQ(s.open(), 1u);
+  ASSERT_EQ(gnio_server_stop(s.f.s, 60000), GNIO_OK);
+  EXPECT_LT(s.until_open(0, 0), 1500ms);
+  EXPECT_TRUE(s.f.wait([&] { return s.f.stopped; }, 1000ms));
+  EXPECT_EQ(s.ends.load(), 1);
+}
+
+// Nothing is owed to a peer whose own alert was the failure.
+TEST(ServerTlsFailure, APeerThatFailedTlsItselfIsToldNothing) {
+  TlsFailure s;
+  s.start();
+  Client c;
+  ASSERT_TRUE(c.connect_to(s.a));
+  // A fatal handshake_failure, before any key.
+  ASSERT_TRUE(c.send_text(std::string("\x15\x03\x03\x00\x02\x02\x28", 7)));
+  ASSERT_TRUE(s.f.wait_ended(0));
+  EXPECT_EQ(s.f.peer(0)->end, GNIO_END_TLS_FAILED);
+  EXPECT_LT(s.until_open(0, 0), 1500ms);
+}
+
+// Nor does telling begin while the server stops.
+TEST(ServerTlsFailure, AStoppingServerTellsNoOne) {
+  TlsFailure s;
+  s.start();
+  TlsClient t;
+  ASSERT_TRUE(t.sock.connect_to(s.a));
+  ASSERT_TRUE(t.handshake());
+  ASSERT_EQ(gnio_server_stop(s.f.s, 60000), GNIO_OK);
+  ASSERT_TRUE(eventually([&] { return s.f.peer(0)->told_stop.load(); }));
+  ASSERT_TRUE(t.sock.send_text(bad_record(0)));
+  ASSERT_TRUE(s.f.wait_ended(0));
+  EXPECT_EQ(s.f.peer(0)->end, GNIO_END_TLS_FAILED);
+  EXPECT_LT(s.until_open(0, 0), 1500ms);
+}
+
+namespace {
+
+// A connection dialed with TLS from a loop's thread to a peer that the test
+// plays, which has a small receive buffer. The connection sends @p much as it
+// opens, and is destroyed as it ends.
+struct DialedFailure {
+  const size_t much = 30000;
+  Fixture f;
+  TestLoop * loop = nullptr;
+  GNIO_Budget * budget = nullptr;
+  GNIO_Dialer * dialer = nullptr;
+  GTLS_ContextConfig cfg;
+  GNIO_TlsSettings settings;
+  GNIO_TlsRef * trust = nullptr;
+  GNIO_TlsEndpoint * ep = nullptr;
+  tlsfx::ServerConfig server;
+  GTLS_Context * ctx = nullptr;
+  GTLS_Conn * conn = nullptr;
+  Client peer;
+  std::string plain;
+  std::atomic<int> ends{0};
+  std::atomic<int> reason{GNIO_END_OPEN};
+
+  // The dial, the handshake, what the connection sends, and a bad record.
+  void run() {
+    f.make();
+    loop = f.add_loop();
+    ASSERT_EQ(gnio_budget_create(nullptr, 64u << 20, &budget), GNIO_OK);
+    ASSERT_EQ(gnio_tls_ref_create(nullptr, tlsfx::pki().trust, nullptr,
+                  nullptr, &trust),
+        GNIO_OK);
+    gtls_context_config_default(&cfg);
+    gnio_tls_settings_default(&settings);
+    settings.config = &cfg;
+    settings.trust = trust;
+    GNIO_TlsEndpointConfig ec;
+    std::memset(&ec, 0, sizeof ec);
+    ec.role = GTLS_ROLE_CLIENT;
+    ec.settings = &settings;
+    ASSERT_EQ(gnio_tls_endpoint_create(&ec, &ep), GNIO_OK);
+
+    raw_sockets_ready();
+    Client listener;
+    ASSERT_TRUE(listener.open(AF_INET));
+    small_receive_buffer(listener.fd);
+    struct sockaddr_in sin;
+    std::memset(&sin, 0, sizeof sin);
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ASSERT_EQ(bind(listener.fd, reinterpret_cast<struct sockaddr *>(&sin),
+                  sizeof sin),
+        0);
+    ASSERT_EQ(::listen(listener.fd, 1), 0);
+    socklen_t len = sizeof sin;
+    ASSERT_EQ(getsockname(listener.fd,
+                  reinterpret_cast<struct sockaddr *>(&sin), &len),
+        0);
+    const GCU_Socket_Address to = addr("127.0.0.1", ntohs(sin.sin_port));
+    loop->on_thread([&] {
+      GNIO_DialerConfig dc;
+      gnio_dialer_config_default(&dc);
+      dc.budget = budget;
+      ASSERT_EQ(gnio_dialer_create(&dc, &dialer), GNIO_OK);
+      GNIO_DialOptions o;
+      std::memset(&o, 0, sizeof o);
+      o.ctx = this;
+      o.handler.on_open = [](GNIO_Conn * c, void * ctx) {
+        const std::vector<uint8_t> body(
+            static_cast<DialedFailure *>(ctx)->much, 'q');
+        EXPECT_EQ(gnio_conn_write(c, body.data(), body.size()), GNIO_OK);
+      };
+      o.handler.on_data = [](GNIO_Conn *, void *, const uint8_t *, size_t) {};
+      o.handler.on_end = [](GNIO_Conn * c, void * ctx, GNIO_EndReason why) {
+        DialedFailure * d = static_cast<DialedFailure *>(ctx);
+        gnio_conn_destroy(c);
+        d->reason = why;
+        d->ends++;
+      };
+      o.on_dialed = [](void *, GNIO_Dial *, GNIO_Result r, GNIO_Conn *,
+                        const GNIO_DialReport *) { EXPECT_EQ(r, GNIO_OK); };
+      o.tls = ep;
+      o.tls_host = "toy.test";
+      o.tls_host_len = 8;
+      GNIO_Dial * dial = nullptr;
+      EXPECT_EQ(gnio_dial_address(dialer, loop->gcu, &to, 1, &o, &dial),
+          GNIO_OK);
+    });
+    struct pollfd p;
+    p.fd = listener.fd;
+    p.events = POLLIN;
+    p.revents = 0;
+    ASSERT_GT(client_poll(&p, 5000), 0);
+    peer.fd = accept(listener.fd, nullptr, nullptr);
+    ASSERT_NE(peer.fd, CLIENT_INVALID);
+
+    ASSERT_EQ(gtls_context_new(nullptr, &server.cfg, &ctx), GTLS_OK);
+    ASSERT_EQ(gtls_conn_new_server(ctx, &conn), GTLS_OK);
+    ASSERT_EQ(gtls_conn_start(conn), GTLS_OK);
+    while (!gtls_conn_is_connected(conn)) {
+      std::string got;
+      ASSERT_EQ(peer.read(got), Got::DATA);
+      for (size_t off = 0; off < got.size();) {
+        size_t n = 0;
+        ASSERT_EQ(gtls_conn_stream_feed(conn, got.data() + off,
+                      got.size() - off, static_cast<int64_t>(time(nullptr)),
+                      &n),
+            GTLS_OK);
+        off += n;
+      }
+      const unsigned char * out = nullptr;
+      size_t n = 0;
+      ASSERT_EQ(gtls_conn_stream_output(conn, &out, &n), GTLS_OK);
+      ASSERT_TRUE(peer.send_text(
+          std::string(reinterpret_cast<const char *>(out), n)));
+      ASSERT_EQ(gtls_conn_stream_consume(conn, n), GTLS_OK);
+    }
+    ASSERT_TRUE(peer.send_text(bad_record(IN_FLIGHT)));
+    ASSERT_TRUE(eventually([&] { return ends.load() == 1; }));
+    EXPECT_EQ(reason.load(), GNIO_END_TLS_FAILED);
+    loop->on_thread([&] {
+      EXPECT_EQ(gnio_dialer_destroy(dialer, nullptr), GNIO_OK);
+      dialer = nullptr;
+    });
+  }
+  ~DialedFailure() {
+    if (loop) {
+      loop->end();
+    }
+    gtls_conn_free(conn);
+    gtls_context_free(ctx);
+    if (ep) {
+      EXPECT_EQ(gnio_tls_endpoint_destroy(ep, nullptr), GNIO_OK);
+    }
+    if (trust) {
+      EXPECT_EQ(gnio_tls_ref_release(trust), GNIO_OK);
+    }
+    if (budget) {
+      EXPECT_EQ(gnio_budget_in_use(budget), 0u);
+      EXPECT_EQ(gnio_budget_destroy(budget), GNIO_OK);
+    }
+  }
+};
+
+} // namespace
+
+// The dialed side's peer is told in the same way, by a connection that its
+// caller has destroyed; and what told it is gone once the peer has closed.
+TEST(DialedTlsFailure, APeerWithOctetsInFlightReadsWhy) {
+  DialedFailure d;
+  ASSERT_NO_FATAL_FAILURE(d.run());
+  EXPECT_EQ(read_until_failed(d.conn, d.peer, &d.plain), Got::DATA)
+      << "the stream ended with no alert";
+  EXPECT_EQ(gtls_conn_failure(d.conn), GTLS_ERR_ALERT);
+  EXPECT_EQ(d.ends.load(), 1);
+  client_close(d.peer.fd);
+  d.peer.fd = CLIENT_INVALID;
+  EXPECT_TRUE(eventually([&] { return gnio_budget_in_use(d.budget) == 0; },
+      1500ms));
+}
+
+// A loop destroyed meanwhile takes it along.
+TEST(DialedTlsFailure, ALoopsDestroyCutsTellingShort) {
+  DialedFailure d;
+  ASSERT_NO_FATAL_FAILURE(d.run());
+  EXPECT_GT(gnio_budget_in_use(d.budget), 0u) << "closed at once";
+  d.loop->end();
+  EXPECT_EQ(gnio_budget_in_use(d.budget), 0u);
+}
+
+// So does a budget that is pressed.
+TEST(DialedTlsFailure, TellingGivesWayToAPressedBudget) {
+  DialedFailure d;
+  ASSERT_NO_FATAL_FAILURE(d.run());
+  EXPECT_GT(gnio_budget_in_use(d.budget), 0u);
+  gnio_budget_set_limit(d.budget, 1);
+  EXPECT_TRUE(eventually([&] { return gnio_budget_in_use(d.budget) == 0; },
+      1200ms));
+}
+
 // The same with one write holding all the output, in flight and the peer
 // taking none of it. Where a loop delivers a canceled timer before a canceled
 // write (Windows), the write's completion has nothing more to try and tells

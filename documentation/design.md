@@ -1460,10 +1460,44 @@ nothing it could take for complete data was cut. A server's stop does the
 same with `GNIO_END_STOPPED`.
 
 **Failure.** A handshake or record failure ends the connection with
-`GNIO_END_TLS_FAILED`, after the alert `tls` queued goes out if the transport
-takes it now (nothing waits on a peer that does not read); plaintext not yet
-sealed is dropped. `gnio_conn_tls_failure` and `gnio_conn_tls_alert` say
-why. `tls` running out of memory is the connection's want of memory, and ends
+`GNIO_END_TLS_FAILED`, told at once; plaintext not yet sealed is dropped.
+`gnio_conn_tls_failure` and `gnio_conn_tls_alert` say why.
+
+The peer is told by the alert, which must outlive the connection. A socket
+closed with octets of the peer's unread, or still to come, resets the
+connection, and the reset discards what has not been sent or acknowledged; a
+peer may also discard what it has received and not read (RFC 9293, sections
+3.6.1 and 3.10.7.4). A client that sends its request behind its last handshake
+message, and is refused for the certificate it did not send, would then see a
+reset and not the reason. So the link, the socket's side of an accepted or a
+dialed connection, goes on without the connection: it sends what `tls` had
+queued, the alert last, then the FIN, and reads and discards what the peer
+still sends. It closes when the peer does, and is bounded otherwise:
+
+- by 2 s from the failure, in all, sending included. The alert is a few octets
+  and the wait is for one round trip and, on a lossy path, a few
+  retransmissions; a peer that has not closed by then may still have the
+  alert, since a close with nothing unread takes nothing back.
+- by `max_unread_bytes` octets discarded (its default, where the limit is one
+  the system is left to choose). What was in flight when TLS failed is no more
+  than the receive buffer had room for, which is what that limit bounds. Past
+  it the socket is reset.
+
+Neither is a setting: no protocol has a say in what follows its connection's
+end. To the limits it is a connection still: it counts in `connections`, in its
+address's cap and in its loop's load until the socket closes. It gives way to
+connections that have not failed: it does not begin, and an ongoing one ends
+within 100 ms, when the server is at `max_connections`, when its budget is
+pressed (for a dialed one, the dialer's budget), or when a connection has since
+been refused for either reason or an accept has failed. A stop ends it at once,
+and so does its loop's destroy; none begins while the server stops. Nor does one
+where the peer failed TLS itself and said so with an alert of its own, since
+there is nothing to tell it; nor for want of memory, below, since it would hold
+some; nor while plaintext queued before an upgrade is unsent, which has to be an
+abort. A transport that is not this library's socket is given the alert if it
+takes it at once, then the FIN, and is closed.
+
+`tls` running out of memory is the connection's want of memory, and ends
 it with `GNIO_END_OOM`, whichever call met it: a feed, a read, a write, a
 close, or taking the output to send, where turning queued handshake
 messages into records allocates. `tls` fails the connection in that call
@@ -1842,8 +1876,10 @@ attempt's socket is closed only once its connect has completed, since the loop
 holds the operation until then. A connected socket is the transport the
 listeners' connections use, but the connection over it is the caller's:
 `gnio_conn_destroy` frees it, and its socket is released on a later turn of the
-loop. A dialer may allocate from a server's budget; that server then cannot be
-destroyed until the dialer is and every dialed connection has been destroyed.
+loop, or once the peer has been told of a TLS failure (*Failure*, above). A
+dialer may allocate from a server's budget; that server then cannot be
+destroyed until the dialer is, every dialed connection has been destroyed and
+its socket released.
 
 **Names.** A name is 1 to 253 bytes after one trailing dot is dropped, with no
 empty label, every byte visible ASCII (the name given to TLS is held to the
@@ -2435,6 +2471,16 @@ rules out:
 | `prefix-host-bits-dropped` | bits beyond a prefix's length are dropped | `Prefix.RefusesBitsBeyondTheLength` |
 | `prefix-leading-zero` | a number with a leading zero is read as decimal | `Prefix.RefusesALeadingZero` |
 | `prefix-mapped-taken` | a prefix of IPv4-mapped addresses is taken, and matches no IPv4 client | `Prefix.RefusesAnIpv4PrefixInAnIpv6Spelling` |
+| `tls-failure-closes-at-once` | the socket closes as TLS fails, over what the peer has in flight | `ServerTlsFailure.APeerWithOctetsInFlightReadsWhy` |
+| `tls-failure-rest-dropped` | an alert that waits for a write in flight is dropped | `ServerTlsFailure.APeerWithOctetsInFlightReadsWhy` |
+| `tls-failure-told-for-good` | a peer that does not close after a TLS failure keeps its socket | `ServerTlsFailure.TellingIsBoundedInTime` |
+| `tls-failure-reads-on` | what is discarded after a TLS failure has no bound but the time | `ServerTlsFailure.TellingIsBoundedInOctets` |
+| `tls-failure-keeps-a-full-server` | a socket that tells of a TLS failure holds on in a full or pressed server | `ServerTlsFailure.TellingGivesWayToAServerThatRunsShort` |
+| `tls-failure-outlasts-a-stop` | a stop waits for a socket that tells of a TLS failure | `ServerTlsFailure.AStopCutsTellingShort` |
+| `tls-failure-told-while-stopping` | a TLS failure while the server stops holds the stop up | `ServerTlsFailure.AStoppingServerTellsNoOne` |
+| `tls-failure-dialed-unbudgeted` | a dialed socket that tells of a TLS failure holds on under a pressed budget | `DialedTlsFailure.TellingGivesWayToAPressedBudget` |
+| `tls-failure-told-to-who-said-it` | a peer whose own alert ended the connection keeps its socket | `ServerTlsFailure.APeerThatFailedTlsItselfIsToldNothing` |
+| `tls-failure-dialed-not-told` | a dialed connection's socket closes as TLS fails | `DialedTlsFailure.APeerWithOctetsInFlightReadsWhy` |
 | `unread-unbounded` | the size of the receive buffer is not looked at after a read | `ServerUnread.WhatTheSystemHoldsForAPausedUploadIsBounded` |
 | `unread-size-not-kept` | a size near the bound is not kept, and the system goes on from it | `ServerUnread.ASizeNearTheBoundIsKept` |
 | `unread-stopped-not-kept` | the buffer of a connection that nobody reads is left for the system to enlarge | `ServerUnread.TheSizeIsKeptWhileNothingReads` |
