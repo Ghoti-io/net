@@ -4131,7 +4131,7 @@ plant unsent-change-ignored src/server/server.c testServer \
 # with its reader's speed, and a pause leaves it to the peer to fill.
 plant unread-unbounded src/server/link.c testServer \
   'ServerUnread.WhatTheSystemHoldsForAPausedUploadIsBounded' \
-  'assert: tests/unit/test_server.cpp: Value of: one.settled()' \
+  'assert: tests/unit/test_server.cpp: Value of: one.settled() || one.size() <= bound / 2' \
   '    bound_unread(link);
     link->rx_len' \
   '    link->rx_len'
@@ -4162,7 +4162,7 @@ plant unread-kept-for-good src/server/link.c testServer \
 # A zeroed bound is taken for none.
 plant unread-zero-is-none src/server/link.c testServer \
   'ServerUnread.WhatTheSystemHoldsForAPausedUploadIsBounded' \
-  'assert: tests/unit/test_server.cpp: Value of: one.settled()' \
+  'assert: tests/unit/test_server.cpp: Value of: one.settled() || one.size() <= bound / 2' \
   '    link->max_unread_bytes = defaults.max_unread_bytes;' \
   '    return;'
 
