@@ -2123,8 +2123,9 @@ its own.
 
 **Holding back.** The first connection to a server may turn out to take many uses, so
 the other waits for the target can be told to hold back for a moment
-(`hold_back_ms`). When a place has opened with room for one, nobody holds back for that
-target again while the pool remembers it, which is as long as it has a place or a wait.
+(`hold_back_ms`). It is the target's, because the same pool also serves targets known not
+to have such connections. When a place has opened with room for one, nobody holds back for
+that target again while the pool remembers it, which is as long as it has a place or a wait.
 
 **The total.** Pools on several loops share a `GNIO_PoolTotal`. A pool that only the total
 keeps from a connection is hungry, and the hungry are served first come first. When all

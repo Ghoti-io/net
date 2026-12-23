@@ -302,7 +302,6 @@ struct Walk {
       c.max_per_key = kPerKey;
       c.idle_ms = kIdle;
       c.life_ms = kLife;
-      c.hold_back_ms = hold;
       c.connect = connect;
       c.close = close;
       c.gone = gone;
@@ -404,7 +403,8 @@ struct Walk {
       case 0:
       case 1:
       case 2: {
-        const GNIO_PoolTarget t = target(arg % kTargets);
+        GNIO_PoolTarget t = target(arg % kTargets);
+        t.hold_back_ms = held_back;
         s.waits.push_back(Wait{&s, nullptr, arg % kTargets});
         Wait & w = s.waits.back();
         w.fresh = (op >> 1) % 12 == 2;

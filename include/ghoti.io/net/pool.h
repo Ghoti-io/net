@@ -114,6 +114,13 @@ typedef struct GNIO_PoolTarget {
    *  the addresses they may reach, say. Borrowed in a call; may be NULL. */
   const void * partition;
   size_t partition_len; ///< Its length.
+  /**
+   * For a target whose connections may take many uses at once: while the first is
+   * being opened, the target's other waits hold back this long before they open
+   * more. 0 for none. No part of what is compared: the first wait's counts for as
+   * long as the pool remembers the target.
+   */
+  uint64_t hold_back_ms;
 } GNIO_PoolTarget;
 
 /** @brief Why the pool asks for a connection to be closed. */
@@ -174,12 +181,6 @@ typedef struct GNIO_PoolConfig {
   size_t max_per_key;       ///< Places for one target; at least 1.
   uint64_t idle_ms; ///< How long a place nobody uses is kept; ::GNIO_NEVER.
   uint64_t life_ms; ///< How old a place may be and be given out; ::GNIO_NEVER.
-  /**
-   * For a protocol whose connections may take many uses at once: while the
-   * first place for a target is being opened, the target's other waits hold
-   * back this long before they open more. 0 for none.
-   */
-  uint64_t hold_back_ms;
   /**
    * Open a connection for @p place, and say what comes of it later with
    * gnio_pool_opened() or gnio_pool_remove(). Another result than ::GNIO_OK means

@@ -782,7 +782,7 @@ static void open_more(GNIO_Pool * p, uint64_t now) {
     k->count++;
     p->place_count++;
     if (!k->connecting++) {
-      k->held_until = later(now, p->config.hold_back_ms);
+      k->held_until = later(now, k->target.hold_back_ms);
     }
     COUNT(p, connecting);
     void * user = w->user;

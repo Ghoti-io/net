@@ -72,6 +72,7 @@ struct Pool {
   std::deque<std::pair<Pool *, std::string>> names;
   GNIO_Result begin = GNIO_OK;
   bool ends_at_once = true;
+  uint64_t hold_back = 0;
 
   static std::string name(GNIO_PoolPlace * c) {
     return c ? "P" + std::to_string(
@@ -146,6 +147,7 @@ struct Pool {
       GNIO_PoolUse use = GNIO_POOL_ANY) {
     GNIO_PoolTarget t = poolwalk::target(0);
     std::strcpy(t.dial.host, host);
+    t.hold_back_ms = hold_back;
     names.emplace_back(this, who);
     GNIO_PoolWait * w = nullptr;
     EXPECT_EQ(gnio_pool_acquire(
@@ -413,7 +415,8 @@ TEST(Pool, AFailureIsToldToTheOneItWasOpenedFor) {
 TEST(Pool, ManyUsesAtOnceShareAConnection) {
   Total total(10);
   Clock clock;
-  Pool p(total, clock, [](GNIO_PoolConfig & c) { c.hold_back_ms = 300; });
+  Pool p(total, clock);
+  p.hold_back = 300;
   p.ask("A");
   p.ask("B");
   p.ask("C");
@@ -431,7 +434,8 @@ TEST(Pool, ManyUsesAtOnceShareAConnection) {
 TEST(Pool, HoldsBackForItsTimeOnly) {
   Total total(10);
   Clock clock;
-  Pool p(total, clock, [](GNIO_PoolConfig & c) { c.hold_back_ms = 300; });
+  Pool p(total, clock);
+  p.hold_back = 300;
   p.ask("A");
   p.ask("B");
   EXPECT_EQ(p.next(), "open P1 a.test for A");
