@@ -1251,7 +1251,7 @@ runs on it; destroying a cutil loop cancels everything on it, which closes
 its connections and its hand-offs and returns their caps, after which it can
 be detached.
 
-## TLS
+## TLS {#net-tls}
 
 A connection runs TLS through `tls`: the record layer and the handshake are
 `tls`'s, and this library moves bytes between it, the transport and the
