@@ -3260,6 +3260,235 @@ plant link-not-holding-endpoint src/server/link.c testServer \
   }' \
   '  link->tls = st->listener->tls;'
 
+# ---- The connection pool ----------------------------------------------------------
+
+# A request rides a connection of another scheme or TLS endpoint.
+plant pool-key-parts src/pool/pool.c testPool \
+  'Pool.KeepsTargetsApart' \
+  'assert: tests/unit/test_pool.cpp: p.places.size() == i + 2' \
+  '  return gnio_pool_key_equal(&a->dial, &b->dial)
+' \
+  '  return !strcmp(a->dial.host, b->dial.host) && a->dial.port == b->dial.port
+'
+
+# A request rides a connection that the caller's partition keeps from it.
+plant pool-key-partition src/pool/pool.c testPool \
+  'Pool.KeepsTargetsApart' \
+  'assert: tests/unit/test_pool.cpp: p.places.size() == i + 2' \
+  '          || !memcmp(a->partition, b->partition, a->partition_len));' \
+  '          || a->partition_len);'
+
+# A target gets a connection more than its cap.
+plant pool-key-cap src/pool/pool.c testPool \
+  'Pool.WaitsInTurnAtTheCapForATarget' \
+  'assert: tests/unit/test_pool.cpp: p.next() == "open P1 a.test for A, open P2 a.test for B"' \
+  '    if (hungry || k->count >= p->config.max_per_key' \
+  '    if (hungry || k->count > p->config.max_per_key'
+
+# The pools together get a connection more than the total.
+plant pool-total-cap src/pool/pool.c testPool \
+  'Pool.PoolsShareATotalAndTakeTurns' \
+  'assert: tests/unit/test_pool.cpp: q.next() == ""' \
+  '  const bool ok = t->in_use < t->max &&' \
+  '  const bool ok = t->in_use <= t->max &&'
+
+# The newest wait is served first.
+plant pool-last-come-first src/pool/pool.c testPool \
+  'Pool.WaitsInTurnAtTheCapForATarget' \
+  'assert: tests/unit/test_pool.cpp: p.next() == "A has P2, B has P1"' \
+  '    tell(p, w, GNIO_POOL_READY, c, GNIO_OK);' \
+  '    tell(p, k->last_wait, GNIO_POOL_READY, c, GNIO_OK);'
+
+# A connection that was asked to close is given out.
+plant pool-closing-given src/pool/pool.c testPool \
+  'PoolWalk.KeepsItsPromisesAtRandom' \
+  'assert: tests/unit/test_pool.cpp: first == ""' \
+  '    if (c->state != OPEN || !c->room' \
+  '    if (c->state == CONNECTING || !c->room'
+
+# A connection past its life is given out.
+plant pool-aged-given src/pool/pool.c testPool \
+  'Pool.ClosesWhatIsIdleOrOld' \
+  'assert: tests/unit/test_pool.cpp: p.next() == "open P2 a.test for C"' \
+  '!c->room || aged(c, now)) {' \
+  '!c->room || now == 0) {'
+
+# A connection being opened for a wait already served is no other's.
+plant pool-orphan-kept src/pool/pool.c testPool \
+  'Pool.AnEarlierConnectionThatComesFreeIsUsedFirst' \
+  'assert: tests/unit/test_pool.cpp: p.next() == "B has P1"' \
+  '    if (c->state != CONNECTING || c->wait) {' \
+  '    if (c->state != CONNECTING || c->wait || k->count) {'
+
+# A failure that began with a request since canceled is told to the next.
+plant pool-failure-inherited src/pool/pool.c testPool \
+  'Pool.WhatFailsForOneThatGaveUpDoesNotFailTheNext' \
+  'assert: tests/unit/test_pool.cpp: p.next() == "gone P1, open P2 a.test for B"' \
+  '      c->inherited = true;
+' \
+  ''
+
+# Why a connection failed is lost.
+plant pool-failure-unexplained src/pool/pool.c testPool \
+  'Pool.AFailureIsToldToTheOneItWasOpenedFor' \
+  'assert: tests/unit/test_pool.cpp: p.next() == "B failed P2 OOM, gone P2"' \
+  'GNIO_POOL_FAILED, c, c->result);' \
+  'GNIO_POOL_FAILED, c, GNIO_ERR_IO);'
+
+# The connection idle the longest is used, so none is ever let go.
+plant pool-idle-oldest-first src/pool/pool.c testPool \
+  'Pool.WaitsInTurnAtTheCapForATarget' \
+  'assert: tests/unit/test_pool.cpp: p.next() == "D has P1"' \
+  'c->idle_turn > found->idle_turn' \
+  'c->idle_turn < found->idle_turn'
+
+# Uses are not gathered on the oldest connection with room.
+plant pool-uses-spread src/pool/pool.c testPool \
+  'Pool.ManyUsesAtOnceShareAConnection' \
+  'assert: tests/unit/test_pool.cpp: p.next() == "D has P1"' \
+  '    if (c->used) {
+      return c;
+    }
+' \
+  ''
+
+# A connection is opened for each wait before it is known what the first can take.
+plant pool-no-hold-back src/pool/pool.c testPool \
+  'Pool.ManyUsesAtOnceShareAConnection' \
+  'assert: tests/unit/test_pool.cpp: p.next() == "open P1 a.test for A"' \
+  'now < k->held_until)) {' \
+  'now > k->held_until)) {'
+
+# Waits hold back past their time.
+plant pool-hold-back-long src/pool/pool.c testPool \
+  'Pool.HoldsBackForItsTimeOnly' \
+  'assert: tests/unit/test_pool.cpp: p.next() == "open P2 a.test for B"' \
+  'now < k->held_until)) {' \
+  'now <= k->held_until)) {'
+
+# An idle connection keeps a wait for another target from its own.
+plant pool-idle-not-asked src/pool/pool.c testPool \
+  'Pool.AnIdleConnectionOfAnotherTargetMakesRoom' \
+  'assert: tests/unit/test_pool.cpp: p.heard() == "close P2 room, open P3 c.test for C, gone P2"' \
+  '  if (oldest && wake(oldest)) {' \
+  '  if (oldest && !t->max && wake(oldest)) {'
+
+# The connection used last is the one closed to make room.
+plant pool-newest-idle-closed src/pool/pool.c testPool \
+  'Pool.AnIdleConnectionOfAnotherTargetMakesRoom' \
+  'assert: tests/unit/test_pool.cpp: p.heard() == "close P2 room, open P3 c.test for C, gone P2"' \
+  'ask_to_close(p->idle, GNIO_POOL_CLOSE_ROOM);' \
+  'ask_to_close(p->last_idle, GNIO_POOL_CLOSE_ROOM);'
+
+# A pool takes the room another has waited for longer.
+plant pool-turns-ignored src/pool/pool.c testPool \
+  'Pool.PoolsShareATotalAndTakeTurns' \
+  'assert: tests/unit/test_pool.cpp: r.next() == ""' \
+  ' && (!t->hungry || t->hungry == p);' \
+  ';'
+
+# A server's hint keeps a connection longer than the pool would.
+plant pool-idle-lengthened src/pool/pool.c testPool \
+  'Pool.ClosesWhatIsIdleOrOld' \
+  'assert: tests/unit/test_pool.cpp: ghotiio_net_0_gnio_pool_next_wakeup(p.p) == 1250u' \
+  '  if (idle_ms < c->pool->config.idle_ms) {' \
+  '  if (idle_ms) {'
+
+# A wait outlasts its time.
+plant pool-wait-too-long src/pool/pool.c testPool \
+  'Pool.AWaitEndsWithItsTime' \
+  'assert: tests/unit/test_pool.cpp: p.next() == "B timed out"' \
+  '    if (w->deadline <= now) {' \
+  '    if (w->deadline < now) {'
+
+# More waits are taken than may be.
+plant pool-waits-unbounded src/pool/pool.c testPool \
+  'Pool.RefusesMoreWaitsThanItMayHave' \
+  'assert: tests/unit/test_pool.cpp: p.stats().refused == 1u' \
+  'p->total->waiting >= p->total->max_waiting' \
+  'p->total->waiting > p->total->max_waiting'
+
+# A connection being closed no longer counts, though its socket is open.
+plant pool-closing-uncounted src/pool/pool.c testPool \
+  'Pool.AConnectionBeingClosedStillCounts' \
+  'assert: tests/unit/test_pool.cpp: p.heard() == "close P1 room"' \
+  '  const bool ok = t->in_use < t->max &&' \
+  '  const bool ok = t->in_use - t->closing < t->max &&'
+
+# A drain leaves a connection being opened.
+plant pool-drain-keeps-opening src/pool/pool.c testPool \
+  'Pool.DrainsWhenWhatIsInUseHasEnded' \
+  'assert: tests/unit/test_pool.cpp: p.next() == "C drained, D drained, close P3 drained, close P2 drained, gone P3, gone P2"' \
+  '      while (c && c->state != CONNECTING) {' \
+  '      while (c) {'
+
+# A wait for a new connection is given one that was used.
+plant pool-new-reused src/pool/pool.c testPool \
+  'Pool.AWaitForANewConnectionGetsNoOther' \
+  'assert: tests/unit/test_pool.cpp: p.next() == "D has P2, close P1 room, open P3 a.test for C, gone P1"' \
+  '    if (use == GNIO_POOL_NEW && c->uses) {' \
+  '    if (use == GNIO_POOL_NEW && !c) {'
+
+# No idle place makes room for a new one of the same target.
+plant pool-new-no-room src/pool/pool.c testPool \
+  'Pool.AWaitForANewConnectionGetsNoOther' \
+  'assert: tests/unit/test_pool.cpp: p.next() == "D has P2, close P1 room, open P3 a.test for C, gone P1"' \
+  '        && (old = spare(k)) != NULL) {' \
+  '        && (old = spare(k)) == (void *)k) {'
+
+# A wait that the total holds up holds up the closing that a later one needs.
+plant pool-new-behind-hungry src/pool/pool.c testPool \
+  'Pool.ANewConnectionGetsItsPlaceWhateverTheTotalSays' \
+  'assert: tests/unit/test_pool.cpp: p.next() == "close P3 room"' \
+  '      hungry = true;
+      w = w->loose_next;' \
+  '      hungry = true;
+      w = NULL;'
+
+# A connection being opened for nobody keeps its place from the others.
+plant pool-unwanted-kept src/pool/pool.c testPool \
+  'Pool.WhatNobodyWaitsForAnyMoreMakesRoom' \
+  'assert: tests/unit/test_pool.cpp: p.heard() == "close P1 room, open P2 b.test for B, gone P1"' \
+  '    } else if (!c->in_idle) {' \
+  '    } else if (c->in_idle) {'
+
+# A pool does nothing when its loop is destroyed.
+plant pool-loop-end-unheard src/pool/pool.c testPool \
+  'PoolLoop.DrainsWhenItsLoopIsDestroyed' \
+  'assert: tests/unit/test_pool.cpp: seen.said == "drained "' \
+  '  p->draining = true;
+  turn(p);' \
+  '  (void)turn;'
+
+# A pool with nothing due has no timer in flight, so nothing tells it.
+plant pool-loop-unwatched src/pool/pool.c testPool \
+  'PoolLoop.DrainsWhenItsLoopIsDestroyed' \
+  'assert: tests/unit/test_pool.cpp: seen.said == "drained "' \
+  '    at = later(now, WATCH_MS);' \
+  '    at = GNIO_NEVER;'
+
+# That a pool is empty is told at every turn.
+plant pool-empty-again src/pool/pool.c testPool \
+  'Pool.DrainsWhenWhatIsInUseHasEnded' \
+  'assert: tests/unit/test_pool.cpp: p.next() == ""' \
+  '  if (!p->told_empty && !p->place_count' \
+  '  if (!p->place_count'
+
+# A place there was no memory for counts for good.
+plant pool-oom-place-kept src/pool/pool.c testPool \
+  'Pool.WithoutMemoryItSaysSo' \
+  'assert: tests/unit/test_pool.cpp: ghotiio_net_0_gnio_pool_total_connections(t) == 0u' \
+  '      give_back(p, false);
+' \
+  ''
+
+# A timer set for a later time is not brought forward.
+plant pool-timer-late src/pool/pool.c testPool \
+  'PoolLoop.ClosesAnIdleConnectionByItsTimer' \
+  'assert: tests/unit/test_pool.cpp: Value of: loop.until([&] { return seen.closed == 1 && seen.given == 2; })' \
+  ' || p->resetting) {' \
+  ') {'
+
 # ---- fuzz_net_tls: one plant per invariant ----------------------------------
 
 plant fuzz-tls-plaintext-early src/conn/conn.c fuzz-replay \

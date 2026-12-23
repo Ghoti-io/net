@@ -2,9 +2,8 @@
 
 **Status:** in progress. Streams, memory, deadlines, the test seam, the server
 (listening, the hand-off to event loops, the caps, the PROXY protocol, stop and
-destroy), TLS in both roles, dialing by name or address, and fibers are built;
-*What exists* lists them. Dialing through a proxy and connection pooling are
-not built.
+destroy), TLS in both roles, dialing by name or address, connection pools, and
+fibers are built; *What exists* lists them. Dialing through a proxy is not built.
 
 ## Purpose
 
@@ -83,8 +82,8 @@ except where its design says why.
 
 What a protocol decides stays with the protocol: dispatch on the negotiated
 ALPN protocol, message formats and status codes, per-protocol timeout values,
-and early-data policy. SOCKS5 and HTTP CONNECT proxies, connection pooling and
-datagram endpoints are not built; each waits for a library that needs it.
+and early-data policy. SOCKS5 and HTTP CONNECT proxies and datagram endpoints are
+not built; each waits for a library that needs it.
 
 ## Dependencies
 
@@ -155,6 +154,8 @@ build.
 - What class an address is in, and a rule for where a connection may go,
   `gnio_address_allowed`, with a resolver that applies it to a name,
   `gnio_resolver_judged` (see *Where a connection may go*).
+- Connection pools, `GNIO_Pool`: a client's connections kept for reuse, with caps and a
+  queue (see *Connection pools*).
 - Fibers, `GNIO_FiberConn`: a connection used from a fiber that parks (see
   *Fibers*).
 - The server's counts and its end hook (see *Observability*).
@@ -165,8 +166,8 @@ build.
   through the scripted transport with a protocol that records each callback, so
   that a test can assert the exact order of events; the toy line protocol then
   runs whole sessions over the same mechanisms, the way a real protocol drives
-  them. The fuzz harnesses `fuzz_net_stream`, `fuzz_net_proxy` and
-  `fuzz_net_tls` (see *Fuzzing*); the gates `make test` runs, among them
+  them. The fuzz harnesses `fuzz_net_stream`, `fuzz_net_proxy`,
+  `fuzz_net_tls` and `fuzz_net_pool` (see *Fuzzing*); the gates `make test` runs, among them
   `check-defects` (see *Plants*) and `fuzz-replay`; and `tools/specs/fetch.sh`,
   which downloads the specification texts listed in *Sources* and checks them
   against their pins.
@@ -2074,8 +2075,7 @@ an accepted one does to a server's, with no listener name, and it may outlive
 the dialer.
 
 **Not here.** Dialing through a proxy is not built (`GNIO_DialOptions.hops` is
-refused), nor is connection pooling, for which `GNIO_PoolKey` names what two
-dials must share. NAT64 prefix discovery (RFC 8305, section 7) needs a resolver
+refused). NAT64 prefix discovery (RFC 8305, section 7) needs a resolver
 that can ask for it.
 
 **TLS.** `GNIO_DialOptions.tls` is a client-role endpoint, held until the
@@ -2088,6 +2088,61 @@ trailing dot a name may carry (section 3 again: the name is sent without
 one). A dial by address has no name, so TLS needs `tls_host`. The endpoint's
 role is checked at the call: a server's is `GNIO_ERR_INVALID` for a dial, and
 a client's for a listener.
+
+## Connection pools
+
+`GNIO_Pool` (`pool.h`) keeps the connections of one loop for reuse. **It speaks no
+protocol and holds no socket.** Whether a connection can be used again is the
+protocol's to know: HTTP/1.1 reads a response to its end first, HTTP/2 asks the peer's
+limit on streams. So the pool keeps places. The runtime opens and closes the
+connections when asked, and says how many more uses each can take. The same code
+then serves a protocol with one use at a time and one with a hundred, and all of it is
+tested without a socket.
+
+**What may be shared.** A place serves requests for an equal `GNIO_PoolTarget`: the
+dial's pool key (scheme, host, port, TLS endpoint, the name TLS verifies, hops) and a
+partition of the caller's. The endpoint stands for the trust, the client certificate
+and the ALPN list. The partition is for what this library cannot see; a client that
+limits a request to public addresses puts the rule there, or the request could ride a
+connection that another made to a private one.
+
+**One place where callbacks are made.** Every call changes the books and asks for a turn,
+by one record posted to the loop, which allocates nothing. The turn alone calls back.
+So nothing is told from inside a call, any call may be made from a callback, and what
+happens at once is decided together.
+
+**Order.** For one target, first come first served. The oldest connection in use that has
+room goes first, so that the spare ones become idle; then the idle one used last, for
+the same reason. A connection being opened belongs to the wait it was opened for. When
+that wait is served by one that came free earlier, the next wait gets it, and with none
+left it is idle, and closed like the others when its place is needed. A wait can ask for a
+connection that was never used, because a request made again after a kept connection had
+died must not be given the next dead one; those behind it are not held up. A failure is told to the wait it belongs to alone. The time a
+wait may take runs only while nothing is being opened for it, because the opening has
+its own.
+
+**Holding back.** The first connection to a server may turn out to take many uses, so
+the other waits for the target can be told to hold back for a moment
+(`hold_back_ms`). When a place has opened with room for one, nobody holds back for that
+target again while the pool remembers it, which is as long as it has a place or a wait.
+
+**The total.** Pools on several loops share a `GNIO_PoolTotal`. A pool that only the total
+keeps from a connection is hungry, and the hungry are served first come first. When all
+the places are taken and one of them is idle, in any pool, the pool with the one idle the
+longest is asked to close it. A place being closed counts until its connection has
+ended, so the total is never passed. A pool wakes another by a post, which can fail
+when the system refuses the wake; a hungry pool therefore looks again each second.
+
+**Ends.** A place idle for its time or past its life is closed by a timer, or as soon as
+it is no longer in use. What arrives on an idle connection is the protocol's to judge: it
+says that the place is no more (`gnio_pool_remove()`). `on_empty` says that nothing is left,
+and a pool may be destroyed from inside it, so a runtime can make a pool when a loop first
+needs one and let it go by itself.
+
+**A loop that ends first.** A pool with anything in it always has a timer in flight, and
+its cancellation says that the loop is being destroyed. The pool then drains, so every wait
+is told, and posts nothing more to the loop, for another pool's sake either. As there are no
+more turns, callbacks come from inside the calls that cause them from then on.
 
 ## Fibers
 
@@ -2363,6 +2418,13 @@ printed as `fuzz_net_proxy: invariant: <name>`:
 Its corpus, `tests/fuzz/corpus/net_proxy/`, comes from the same script:
 headers a real sender wrote, each form of each version, and the malformed
 input each invariant is about.
+
+`tests/fuzz/fuzz_net_pool.cpp` walks two connection pools that share a total, one step
+for each two octets: requests, connections that open, fail and end, uses that end,
+cancels, time passing, and drains. `tests/pool_walk.h` has the model it is checked against
+and lists the invariants; a broken one is printed as `fuzz_net_pool: invariant: <name>`.
+The unit tests run the same walk on random octets. It does not reach loops and threads,
+which `test_pool.cpp` does, and failed allocations, which are swept there.
 
 `tests/fuzz/fuzz_net_tls.cpp` runs a connection serving TLS from the start
 against `tls` in the client role, over the scripted transport. Its first byte
@@ -2841,6 +2903,37 @@ rules out:
 | `policy-without-default-taken` | a policy table that leaves some address without a row is taken | `DialOptions.APolicyTableThatCannotBeUsedIsRefused` |
 | `empty-label-dialed` | a name with an empty label is dialed | `DialOptions.ANameWithAnEmptyLabelIsRefused` |
 | `pool-key-tls-name-raw` | a pool key keeps the TLS name as written, its trailing dot with it | `PoolKey.HoldsTheNameTlsIsGiven` |
+| `pool-key-parts` | a request rides a connection of another scheme or TLS endpoint | `Pool.KeepsTargetsApart` |
+| `pool-key-partition` | a request rides a connection that the caller's partition keeps from it | `Pool.KeepsTargetsApart` |
+| `pool-key-cap` | a target gets a connection more than its cap | `Pool.WaitsInTurnAtTheCapForATarget` |
+| `pool-total-cap` | the pools together get a connection more than the total | `Pool.PoolsShareATotalAndTakeTurns` |
+| `pool-last-come-first` | the newest wait is served first | `Pool.WaitsInTurnAtTheCapForATarget` |
+| `pool-closing-given` | a connection that was asked to close is given out | `PoolWalk.KeepsItsPromisesAtRandom` |
+| `pool-aged-given` | a connection past its life is given out | `Pool.ClosesWhatIsIdleOrOld` |
+| `pool-orphan-kept` | a connection being opened for a wait already served is no other's | `Pool.AnEarlierConnectionThatComesFreeIsUsedFirst` |
+| `pool-failure-inherited` | a failure that began with a request since canceled is told to the next | `Pool.WhatFailsForOneThatGaveUpDoesNotFailTheNext` |
+| `pool-failure-unexplained` | why a connection failed is lost | `Pool.AFailureIsToldToTheOneItWasOpenedFor` |
+| `pool-idle-oldest-first` | the connection idle the longest is used, so none is ever let go | `Pool.WaitsInTurnAtTheCapForATarget` |
+| `pool-uses-spread` | uses are not gathered on the oldest connection with room | `Pool.ManyUsesAtOnceShareAConnection` |
+| `pool-no-hold-back` | a connection is opened for each wait before it is known what the first can take | `Pool.ManyUsesAtOnceShareAConnection` |
+| `pool-hold-back-long` | waits hold back past their time | `Pool.HoldsBackForItsTimeOnly` |
+| `pool-idle-not-asked` | an idle connection keeps a wait for another target from its own | `Pool.AnIdleConnectionOfAnotherTargetMakesRoom` |
+| `pool-newest-idle-closed` | the connection used last is the one closed to make room | `Pool.AnIdleConnectionOfAnotherTargetMakesRoom` |
+| `pool-turns-ignored` | a pool takes the room another has waited for longer | `Pool.PoolsShareATotalAndTakeTurns` |
+| `pool-idle-lengthened` | a server's hint keeps a connection longer than the pool would | `Pool.ClosesWhatIsIdleOrOld` |
+| `pool-wait-too-long` | a wait outlasts its time | `Pool.AWaitEndsWithItsTime` |
+| `pool-waits-unbounded` | more waits are taken than may be | `Pool.RefusesMoreWaitsThanItMayHave` |
+| `pool-closing-uncounted` | a connection being closed no longer counts, though its socket is open | `Pool.AConnectionBeingClosedStillCounts` |
+| `pool-drain-keeps-opening` | a drain leaves a connection being opened | `Pool.DrainsWhenWhatIsInUseHasEnded` |
+| `pool-new-reused` | a wait for a new connection is given one that was used | `Pool.AWaitForANewConnectionGetsNoOther` |
+| `pool-new-no-room` | no idle place makes room for a new one of the same target | `Pool.AWaitForANewConnectionGetsNoOther` |
+| `pool-new-behind-hungry` | a wait the total holds up holds up the closing a later one needs | `Pool.ANewConnectionGetsItsPlaceWhateverTheTotalSays` |
+| `pool-unwanted-kept` | a connection being opened for nobody keeps its place from the others | `Pool.WhatNobodyWaitsForAnyMoreMakesRoom` |
+| `pool-loop-end-unheard` | a pool does nothing when its loop is destroyed | `PoolLoop.DrainsWhenItsLoopIsDestroyed` |
+| `pool-loop-unwatched` | a pool with nothing due has no timer in flight | `PoolLoop.DrainsWhenItsLoopIsDestroyed` |
+| `pool-empty-again` | that a pool is empty is told at every turn | `Pool.DrainsWhenWhatIsInUseHasEnded` |
+| `pool-oom-place-kept` | a place there was no memory for counts for good | `Pool.WithoutMemoryItSaysSo` |
+| `pool-timer-late` | a timer set for a later time is not brought forward | `PoolLoop.ClosesAnIdleConnectionByItsTimer` |
 | `pressed-budget-not-refused` | a dial is made on a pressed budget | `Dialer.ADialOnAPressedBudgetIsRefused` |
 | `rule-unusable-ignored` | RFC 6724 rule 1 is skipped | `DialSort.AnUnreachableDestinationComesLast` |
 | `rule-matching-scope-ignored` | rule 2 is skipped | `DialSort.MatchingScopeComesFirst` |

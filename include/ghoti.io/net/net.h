@@ -40,6 +40,7 @@
 #include <ghoti.io/net/inherit.h>
 #include <ghoti.io/net/libver.h>
 #include <ghoti.io/net/observe.h>
+#include <ghoti.io/net/pool.h>
 #include <ghoti.io/net/proxy.h>
 #include <ghoti.io/net/resolve.h>
 #include <ghoti.io/net/script.h>

@@ -13,8 +13,7 @@ yourself. It is written in C17, works from C++, and is part of the
 > [Ghoti.io HTTP Server](https://github.com/Ghoti-io/http-server), which is built
 > on this library.
 
-**Net is not finished.** It cannot yet reuse client connections from a pool,
-connect through a proxy, or use UDP. The rest of this page works today.
+**Net is not finished.** It cannot yet connect through a proxy or use UDP. The rest of this page works today.
 
 **Contents:** [A first look](#a-first-look) · [Get it](#get-it) · [What's in the box](#whats-in-the-box) · [A client](#a-client) · [TLS](#tls) · [Good to know](#good-to-know) · [Learn more](#learn-more) · [Platforms](#platforms-and-status) · [Working on Net](#working-on-net)
 
@@ -129,6 +128,7 @@ the header you need.
 | --- | --- | --- |
 | Accept connections | [`server.h`](include/ghoti.io/net/server.h) | `gnio_server_create()`, `gnio_server_listen()` |
 | Connect by name or address | [`dial.h`](include/ghoti.io/net/dial.h) | `gnio_dial_name()`, `gnio_dial_address()` |
+| Keep connections and use them again | [`pool.h`](include/ghoti.io/net/pool.h) | `gnio_pool_create()`, `gnio_pool_acquire()` |
 | Send, pause, or close a connection | [`conn.h`](include/ghoti.io/net/conn.h) | `gnio_conn_write()`, `gnio_conn_pause_read()`, `gnio_conn_close_staged()` |
 | Give up on a slow or silent peer | [`conn.h`](include/ghoti.io/net/conn.h) | `gnio_conn_set_deadline()`, `gnio_conn_set_read_progress()` |
 | Use TLS, from the start or later | [`tls.h`](include/ghoti.io/net/tls.h), [`conn.h`](include/ghoti.io/net/conn.h) | `gnio_tls_endpoint_create()`, `gnio_conn_start_tls()` |
@@ -299,7 +299,6 @@ against OpenSSL and GnuTLS, as a server and as a client.
 
 Not included:
 
-- A pool of client connections.
 - Connecting through a SOCKS5 or HTTP proxy.
 - UDP.
 

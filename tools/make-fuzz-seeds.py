@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-only
-"""Write the seed corpora of fuzz_net_stream and fuzz_net_proxy.
+"""Write the seed corpora of fuzz_net_stream, fuzz_net_proxy and fuzz_net_pool.
 
 Each fuzz_net_stream seed is a small scripted session in the harness's input format (see the
 comment at the top of tests/fuzz/fuzz_net_stream.cpp), chosen so that the
@@ -18,7 +18,11 @@ real sender wrote (HAProxy 3.0.11, with and without its checksum and unique
 ID), each version 1 form, each version 2 command, family and transport, and
 the malformed ones each invariant is about: a line too long, a field that
 overruns, a wrong checksum, an undefined family, a unique ID one byte too
-long, and bytes that are no header at all. Run from the library's root:
+long, and bytes that are no header at all.
+
+Each fuzz_net_pool seed is a walk over two pools (see step() in
+tests/pool_walk.h): connections shared, waited for, refused, idle past their
+time, closed for another pool's sake, and drained. Run from the library's root:
 
     tools/make-fuzz-seeds.py
 
@@ -199,6 +203,56 @@ PROXY_SEEDS = {
 }
 
 
+# The steps of fuzz_net_pool, as step() in tests/pool_walk.h numbers them.
+P_ASK, P_OPENED, P_REMOVE, P_RELEASE, P_CANCEL, P_TIME, P_NEXT, P_OTHER = (
+    0, 3, 5, 6, 8, 9, 10, 11)
+
+
+def pool(first, *steps):
+    out = bytes([first])
+    for side, code, arg in steps:
+        out += bytes([side & 0x81 | code << 1, arg])
+    return out
+
+
+# In a step, the side is 0 or 1; with 0x80 the pools take no turn after it.
+# An argument of P_ASK is a target (0 to 4) with 0x80 for no limit of time; of
+# P_OPENED 0x40 is room for three uses and 0x20 for none; of P_RELEASE 0x80
+# gives the use back as room; of P_OTHER below 8 drains and below 64 lets go.
+POOL_SEEDS = {
+    'reuse': pool(0, (0, P_ASK, 0x80), (0, P_OPENED, 0), (0, P_RELEASE, 0x80),
+        (0, P_ASK, 0x80), (0, P_RELEASE, 0x80)),
+    'key-cap': pool(0, *[(0x80, P_ASK, 0x80)] * 4, (0, P_ASK, 0x80),
+        (0, P_OPENED, 0), (0, P_OPENED, 0), *[(0, P_RELEASE, 0x80)] * 5),
+    'total-shared': pool(0, *[(0, P_ASK, 0x80 + t) for t in (0, 0, 5, 1)],
+        *[(0, P_OPENED, 0)] * 4, *[(1, P_ASK, 0x80 + t) for t in (1, 2)],
+        *[(0, P_RELEASE, 0x80)] * 4, (1, P_OPENED, 0), (1, P_RELEASE, 0x80)),
+    'closing-counts': pool(0, *[(0, P_ASK, 0x80 + t) for t in (0, 1, 2, 3)],
+        *[(0, P_OPENED, 0)] * 4, *[(0, P_RELEASE, 0x80)] * 4,
+        (1, P_ASK, 0x84), (1, P_ASK, 0x80), (0, P_REMOVE, 0), (0, P_REMOVE, 1)),
+    'many-uses': pool(1, *[(0x80, P_ASK, 0x80)] * 5, (0, P_TIME, 10),
+        (0, P_OPENED, 0x40), (0, P_TIME, 60), (0, P_OPENED, 0x40),
+        *[(0, P_RELEASE, 0x80)] * 5),
+    'no-room-yet': pool(1, (0, P_ASK, 0x80), (0, P_OPENED, 0x20), (0, P_ASK, 0x80),
+        (0, P_OPENED, 0)),
+    'times-out': pool(0, *[(0, P_ASK, 0x10)] * 4, (0, P_TIME, 11)),
+    'cancel-hands-on': pool(0, (0, P_ASK, 0x80), (0, P_ASK, 0x80), (0, P_ASK, 0x80),
+        (0, P_CANCEL, 0), (0, P_OPENED, 0), (0, P_CANCEL, 0)),
+    'idle-and-aged': pool(0, (0, P_ASK, 0x80), (0, P_ASK, 0x81), (0, P_OPENED, 0),
+        (0, P_OPENED, 0), (0, P_RELEASE, 0x80), (0, P_TIME, 200),
+        *[(0, P_TIME, 255)] * 4, (0, P_RELEASE, 0x80), (0, P_ASK, 0x81)),
+    'refused-and-failed': pool(0, (0, P_NEXT, 1), (0, P_ASK, 0x80), (0, P_ASK, 0x80),
+        (0, P_ASK, 0x80), (0, P_REMOVE, 0), (0, P_REMOVE, 0)),
+    'ends-at-once': pool(0, (0, P_NEXT, 0xC0), *[(0, P_ASK, 0x80 + t) for t in range(4)],
+        *[(0, P_OPENED, 0)] * 4, *[(0, P_RELEASE, 0x80)] * 4,
+        (1, P_ASK, 0x84), (1, P_ASK, 0x80), (0, P_OTHER, 32)),
+    'shorter-idle': pool(0, (0, P_ASK, 0x80), (0, P_OPENED, 0), (0, P_RELEASE, 0x80),
+        (0, P_OTHER, 80), (0, P_TIME, 17)),
+    'drained': pool(0, *[(0, P_ASK, 0x80)] * 4, (0, P_OPENED, 0), (1, P_ASK, 0x80),
+        (0, P_OTHER, 0), (0, P_ASK, 0x80), (0, P_RELEASE, 0x80)),
+}
+
+
 def write(corpus, seeds):
     root = os.path.join('tests', 'fuzz', 'corpus', corpus)
     os.makedirs(root, exist_ok=True)
@@ -210,6 +264,7 @@ def write(corpus, seeds):
 def main():
     write('net_stream', SEEDS)
     write('net_proxy', PROXY_SEEDS)
+    write('net_pool', POOL_SEEDS)
 
 
 if __name__ == '__main__':
