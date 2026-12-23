@@ -84,6 +84,7 @@ struct GNIO_Conn {
 
   bool started;
   bool ended;        // no more I/O; buffers emptied, transport closed
+  bool keeps;        // what is held outlives both sides' close
   bool end_reported; // on_end called and buffers freed
   GNIO_EndReason reason;
 
@@ -632,7 +633,7 @@ static void finalize(GNIO_Conn * c) {
 static void check_finish(GNIO_Conn * c) {
   if (!c->ended && c->write_shut
       && (c->read_eof
-          || (c->eof_pending && (c->paused || c->lingering)))) {
+          || (c->eof_pending && ((c->paused && !c->keeps) || c->lingering)))) {
     end_conn(c, GNIO_END_CLOSED);
   }
 }
@@ -1926,6 +1927,36 @@ void gnio_conn_set_observer(GNIO_Conn * c, const GNIO_ConnObserver * o) {
 
 const GNIO_ConnInfo * gnio_conn_observed_info(const GNIO_Conn * c) {
   return c && c->observer.dialed ? &c->observer.info : NULL;
+}
+
+size_t gnio_conn_unacked(const GNIO_Conn * c) {
+  if (!c || c->ended) {
+    return 0;
+  }
+  return output_waiting(c) || (c->shut_requested && !c->write_shut)
+      ? 1
+      : unacked(c);
+}
+
+void gnio_conn_finish_now(GNIO_Conn * c) {
+  if (!c->started || c->ended) {
+    return;
+  }
+  c->shut_requested = true;
+  if (c->depth > 0) {
+    (void)flush(c); // Every callback's caller looks at `ended` when it returns.
+    return;
+  }
+  enter(c);
+  (void)leave(c);
+}
+
+bool gnio_conn_fin_sent(const GNIO_Conn * c) {
+  return c && c->write_shut;
+}
+
+void gnio_conn_set_keeps(GNIO_Conn * c) {
+  c->keeps = true;
 }
 
 const GNIO_Clock * gnio_conn_clock(const GNIO_Conn * c) {

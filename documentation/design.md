@@ -154,6 +154,7 @@ build.
 - What class an address is in, and a rule for where a connection may go,
   `gnio_address_allowed`, with a resolver that applies it to a name,
   `gnio_resolver_judged` (see *Where a connection may go*).
+- Routes, `GNIO_Route`: the proxies a dial goes through (see *Through proxies*).
 - Connection pools, `GNIO_Pool`: a client's connections kept for reuse, with caps and a
   queue (see *Connection pools*).
 - Fibers, `GNIO_FiberConn`: a connection used from a fiber that parks (see
@@ -167,7 +168,7 @@ build.
   that a test can assert the exact order of events; the toy line protocol then
   runs whole sessions over the same mechanisms, the way a real protocol drives
   them. The fuzz harnesses `fuzz_net_stream`, `fuzz_net_proxy`,
-  `fuzz_net_tls` and `fuzz_net_pool` (see *Fuzzing*); the gates `make test` runs, among them
+  `fuzz_net_tls`, `fuzz_net_pool` and `fuzz_net_tunnel` (see *Fuzzing*); the gates `make test` runs, among them
   `check-defects` (see *Plants*) and `fuzz-replay`; and `tools/specs/fetch.sh`,
   which downloads the specification texts listed in *Sources* and checks them
   against their pins.
@@ -256,6 +257,7 @@ of a connection (see *Deadlines and progress*).
 | `handshake_ms` | 10 s | TLS wrapping | Accept to the end of the handshake, a revocation suspension included: several round trips and retransmissions over a slow, lossy link, plus a revocation fetch, fit; an attacker holding a handshake open costs a connection for at most this long |
 | `proxy_header_ms` | 10 s | PROXY listeners | Accept to the end of a PROXY header. A proxy sends the header at once, in the connection's first segment, so on a working path it takes one round trip; 10 s is the bound a handshake gets, enough for retransmissions on a lossy path between a proxy and this server, and a connection that sends no header holds a cap for no longer than one that stalls a handshake |
 | `dial_ms` | 30 s | the dialer | One dial, from the call to the outcome, never reset per attempt: it covers a system lookup's own retries, which take several seconds each, and the stagger across a dozen addresses, and stays well under the operating system's own connect timeout, which runs to minutes |
+| `hop_ms` | 10 s | the dialer | Each proxy of a route, from its connection to the word that the next place is reached, its TLS included: the bound a handshake gets, with a connection the proxy has to make in it. A proxy whose own connect hangs is given up in time for the dial to say which one it was |
 | `resolution_delay_ms` | 50 ms | the dialer | RFC 8305, sections 3 and 8: the recommended Resolution Delay |
 | `connection_attempt_delay_ms` | 250 ms | the dialer | RFC 8305, sections 5 and 8: the recommended Connection Attempt Delay. It is held to 10 ms, the section's MUST, and 2 s, its recommended maximum, because a longer stagger turns the race into a sequence |
 
@@ -2074,8 +2076,7 @@ A dialed connection reports its end to the dialer's `end_hook` and counts, as
 an accepted one does to a server's, with no listener name, and it may outlive
 the dialer.
 
-**Not here.** Dialing through a proxy is not built (`GNIO_DialOptions.hops` is
-refused). NAT64 prefix discovery (RFC 8305, section 7) needs a resolver
+**Not here.** NAT64 prefix discovery (RFC 8305, section 7) needs a resolver
 that can ask for it.
 
 **TLS.** `GNIO_DialOptions.tls` is a client-role endpoint, held until the
@@ -2089,6 +2090,52 @@ one). A dial by address has no name, so TLS needs `tls_host`. The endpoint's
 role is checked at the call: a server's is `GNIO_ERR_INVALID` for a dial, and
 a client's for a listener.
 
+### Through proxies
+
+A `GNIO_Route` (`route.h`) is the proxies a dial goes through, one to four, each asked for
+the next and the last for the place dialed. It is made once, never changes, is shared by
+counting, and may be used from any thread. The dial connects to the first proxy as it would
+to a place: the lookup, the race of its addresses and the rule on them are all for that name.
+
+**Asking.** SOCKS version 5 is spoken here (RFC 1928; the user name and password of RFC
+1929). A proxy that wants no password is not given it, and one that asks for something not
+offered is broken. Any other way to ask is the caller's `GNIO_HopExchange`: HTTP's CONNECT
+is a message of HTTP, which this library does not speak. It is given the connection to the
+proxy, writes to it, and is fed what the proxy says until it calls the hop open or says why
+not; what it leaves unread is the next place's, and may have come in the same segment.
+
+**The name goes to the proxy.** The place dialed is never looked up here, so its name is not
+shown to this host's resolver and the proxy's view of the network decides. A caller that
+wants the lookup made here makes it and dials the address, written as a name. For the same
+reason a rule on addresses (`address_rule`) judges only the first proxy: where the proxy goes from there
+cannot be seen. A caller that has to know refuses a route, or has a proxy that judges.
+
+**TLS** may run to each proxy, with an endpoint of its own, and to the place through all of
+them. Each is a connection like any other over what is below it, so the checks, the alerts,
+the ends and the bounds are the same code. TLS with a proxy offers no earlier session: the
+report has no place for its tickets.
+
+**Time.** `hop_ms` is for each proxy, from its connection to the word that it is open, its
+TLS included, and all of it is inside the dial's own time. One address of the first proxy
+wins the race, and a failure after that ends the dial: the other addresses are the same
+proxy, which has answered, or a caller's choice to make.
+
+**What is told.** The report counts the hops from 1 (`hop`), with SOCKS's reply code, the
+state of the caller's exchange, or how TLS failed. A proxy that refuses, one that wants
+another password, one that cannot be understood, one whose TLS fails and one that is too
+slow are five different outcomes, and none of them is ever a connection. The connection's
+own information has the proxy's address as the socket's peer and none for the place, which
+is not known.
+
+**Carrying.** An open hop is the transport of the next connection. It holds at most one
+write of `hold_bytes` that the proxy has not taken, and one delivery that the connection has not
+read, and stops reading from the proxy meanwhile. An end of the stream, a reset and an
+alert go through as what they are: an orderly close stays orderly, and one cut short is not
+made to look whole. When the connection ends in order, what it sent last may still be on its
+way to the proxy, and the proxy may have still to end its own side, with TLS in octets of its
+own. So the connection to the proxy then closes in stages, for at most 2 s, counted against
+the budget as other lingering is, and is given up when memory is short.
+
 ## Connection pools
 
 `GNIO_Pool` (`pool.h`) keeps the connections of one loop for reuse. **It speaks no
@@ -2100,7 +2147,7 @@ then serves a protocol with one use at a time and one with a hundred, and all of
 tested without a socket.
 
 **What may be shared.** A place serves requests for an equal `GNIO_PoolTarget`: the
-dial's pool key (scheme, host, port, TLS endpoint, the name TLS verifies, hops) and a
+dial's pool key (scheme, host, port, TLS endpoint, the name TLS verifies, the route) and a
 partition of the caller's. The endpoint stands for the trust, the client certificate
 and the ALPN list. The partition is for what this library cannot see; a client that
 limits a request to public addresses puts the rule there, or the request could ride a
@@ -2426,6 +2473,15 @@ cancels, time passing, and drains. `tests/pool_walk.h` has the model it is check
 and lists the invariants; a broken one is printed as `fuzz_net_pool: invariant: <name>`.
 The unit tests run the same walk on random octets. It does not reach loops and threads,
 which `test_pool.cpp` does, and failed allocations, which are swept there.
+
+`tests/fuzz/fuzz_net_tunnel.cpp` has two harnesses behind its first byte. One gives SOCKS5's
+half the input as the proxy's answers, in pieces, and compares what it says, what it
+takes and what it comes to with a reading of RFC 1928 and RFC 1929 written in the harness,
+which has the whole input at once. The other carries a connection over an open hop, on a
+scripted wire, and checks that a known sequence arrives whole and in order both ways, that an
+end comes only after the last octet, and that nothing is left when the connection is gone. A
+broken invariant is printed as `fuzz_net_tunnel: invariant: <name>`. It does not reach TLS over
+TLS, loops and failed allocations, which `test_dial_route.cpp` does.
 
 `tests/fuzz/fuzz_net_tls.cpp` runs a connection serving TLS from the start
 against `tls` in the client role, over the scripted transport. Its first byte
@@ -2884,7 +2940,6 @@ rules out:
 | `non-ascii-name-looked-up` | a byte at or above 0x80 reaches the resolver | `DialName.NonAsciiNameIsRefusedBeforeAnyLookup` |
 | `name-length-unchecked` | a name longer than DNS allows is taken | `DialName.NameLengthIsBounded` |
 | `tls-address-no-host` | a TLS dial by address needs no name to verify | `DialAddress.TlsWithoutHostIsRefused` |
-| `hops-accepted` | a proxy hop is ignored and dialed past | `DialOptions.HopsAreRefusedUntilProxies` |
 | `attempt-delay-unbounded` | the attempt delay has no lower bound | `DialerConfig.AttemptDelayIsBounded` |
 | `family-count-zero` | a first family count of 0 is taken | `DialerConfig.FirstFamilyCountIsAtLeastOne` |
 | `destroy-ignores-remnants` | a dialer is destroyed while a canceled attempt is completing | `Dialer.DestroyIsRefusedWhileALoserIsClosing` |
@@ -3041,6 +3096,58 @@ rules out:
 | `net-pha-staged-close-tells` | a staged close still reads the answer and tells the protocol | `TlsPha.AStagedCloseWithARequestPendingEndsInTheOrdinaryWayAndTellsNothing` |
 | `net-pha-deadline-applies` | the handshake deadline applies to a suspension after the handshake | `TlsPha.TheHandshakeDeadlineDoesNotApplyToASuspensionAfterIt` |
 | `net-eof-ends-connected` | the peer's end of stream during a suspension after the handshake is taken for the handshake's | `TlsPha.ASuspensionAfterTheHandshakeLeavesTheConnectionConnected` |
+| `route-too-long` | a route of five hops is made | `Route.WhatAHopHasToBe` |
+| `route-long-password` | a password longer than SOCKS5 can say is cut short | `Route.WhatAHopHasToBe` |
+| `route-exchange-kept` | a route goes without saying so to the exchange it was given | `Route.WhatAHopHasToBe` |
+| `route-tls-role` | a server's TLS endpoint is taken for a proxy | `Route.HoldsItsEndpoints` |
+| `route-endpoint-not-held` | the TLS endpoint of a hop may be destroyed under the route | `Route.HoldsItsEndpoints` |
+| `route-equal-password` | routes with different passwords are the same | `Route.IsTheSameHopByHop` |
+| `route-equal-endpoint` | routes with different TLS settings are the same | `Route.IsTheSameHopByHop` |
+| `route-equal-exchange` | routes that ask with another caller's exchange are the same | `Route.IsTheSameHopByHop` |
+| `pool-key-route` | a connection through one proxy is used for another, or for none | `Route.IsTheSameHopByHop` |
+| `pool-route-not-held` | a pool goes on with a route that the caller has let go | `Pool.HoldsTheRouteOfItsTargets` |
+| `address-with-route` | a dial by address ignores its route | `Route.IsNotForAnAddress` |
+| `route-ignored` | the place is looked up and dialed here, past the proxy | `DialRoute.ThroughSocks` |
+| `route-peer-told` | the proxy's address is given as the place's | `DialRoute.ThroughSocks` |
+| `hop-asked-for-the-last` | every proxy is asked for the place dialed | `DialRoute.ThroughSeveralAndWithTls` |
+| `hop-numbered-from-zero` | the report counts the proxies from 0 | `DialRoute.WhatAProxyDoesInstead` |
+| `hop-oom-is-a-failure` | a hop without memory reads as a proxy that failed | `DialRoute.EveryAllocationMayFail` |
+| `hop-rest-lost` | what the place said in the proxy's segment is dropped | `DialRoute.ThroughACallersExchange` |
+| `hop-time-stays` | the proxy's time goes on once it is open | `DialRoute.AnOpenProxyHasNoTimeOfItsOwn` |
+| `hop-untimed` | a silent proxy is waited for as long as the dial has | `DialRoute.WhatAProxyDoesInstead` |
+| `hop-close-unheard` | a SOCKS5 proxy that closes instead of answering is waited for | `DialRoute.WhatAProxyDoesInstead` |
+| `hop-reply-dropped` | the proxy's reason is not told | `DialRoute.WhatAProxyDoesInstead` |
+| `hop-tls-reason-dropped` | why TLS with the proxy failed is not told | `DialRoute.TlsWithAProxyThatFails` |
+| `hop-exchange-not-ended` | the caller's exchange is left when the hop opens | `DialRoute.ThroughACallersExchange` |
+| `hop-exchange-not-ended-on-cancel` | the caller's exchange is left when the dial is canceled | `DialRoute.ACancelAtAnyTime` |
+| `hop-exchange-ended-in-itself` | a cancel from inside the exchange ends it while it runs | `DialRoute.ACancelFromInsideAnExchange` |
+| `hop-closed-on-the-proxy` | the connection to a proxy that has more to say is closed on it | `DialRoute.WhatLingersIsBoundedAndCounted` |
+| `hop-overtaken` | the proxy is read on while the connection is behind | `DialRoute.AReaderThatIsBehindLosesNothing` |
+| `hop-drops-what-is-held` | what a slow reader has still to read is dropped when both sides have closed | `DialRoute.WhatCameBeforeTheEndIsThereAfterIt` |
+| `hop-abort-looks-whole` | a connection cut short is closed in order through the proxy | `DialRoute.AnAbortIsAnAbortAllTheWay` |
+| `hop-reset-looks-whole` | a reset from the proxy reads as the end of the stream | `DialRoute.AnAbortIsAnAbortAllTheWay` |
+| `hop-alert-lost` | the alert of a TLS failure does not go through the proxy | `DialRoute.TheAlertFollowsWhatWasBeingSent` |
+| `hop-timer-not-kept` | the times set on a carried connection never come | `DialRoute.TheTimersOfWhatIsCarriedRun` |
+| `hop-loop-end-unheard` | a connection with nothing to wait for outlives its loop | `DialRoute.NoRoomForATimerEndsTheConnection` |
+| `hop-timer-failure-ignored` | a carried connection that cannot be timed goes on | `DialRoute.NoRoomForATimerEndsTheConnection` |
+| `hop-oom-is-an-io-error` | a carried connection that ends for want of memory says its transport failed | `DialRoute.EveryAllocationMayFail` |
+| `hop-lingers-under-pressure` | a closing connection to a proxy is kept while memory is short | `DialRoute.WhatLingersIsBoundedAndCounted` |
+| `hop-linger-not-counted-off` | what lingered stays counted as lingering | `DialRoute.WhatLingersIsBoundedAndCounted` |
+| `socks-ipv6-as-a-name` | an IPv6 address is sent as a name | `Socks5.AsksForAPlaceAtEveryCut` |
+| `socks-rest-taken` | octets after the proxy's answer are taken for part of it | `Socks5.AsksForAPlaceAtEveryCut` |
+| `socks-password-offer-only` | a proxy is offered a password that it cannot choose | `Socks5.SaysWhoAsks` |
+| `socks-status-ignored` | a refused password is taken for accepted | `Socks5.WhatAProxyMayNotSay` |
+| `socks-reply-ignored` | a refused place is taken for reached | `Socks5.WhatAProxyMayNotSay` |
+| `socks-method-not-offered` | a method that was not offered is gone along with | `Socks5.WhatAProxyMayNotSay` |
+| `fuzz-tunnel-step` | a refused place is taken for reached | `fuzz_net_tunnel`: step |
+| `fuzz-tunnel-used` | octets after the proxy's answer are taken for part of it | `fuzz_net_tunnel`: step |
+| `fuzz-tunnel-reply` | the proxy's reason is not told | `fuzz_net_tunnel`: reply |
+| `fuzz-tunnel-said` | the port is sent with its octets swapped | `fuzz_net_tunnel`: said |
+| `fuzz-tunnel-invented` | a write says that less was taken than was | `fuzz_net_tunnel`: invented |
+| `fuzz-tunnel-lost` | the connection is not told that it can write again | `fuzz_net_tunnel`: lost |
+| `fuzz-tunnel-end-lost` | the end of the stream waits for a turn that does not come | `fuzz_net_tunnel`: lost |
+| `fuzz-tunnel-early-end` | what the connection did not read at once is dropped | `fuzz_net_tunnel`: order |
+| `fuzz-tunnel-freed` | the hop is not freed when its connection to the proxy is gone | `fuzz_net_tunnel`: freed |
 
 ## Sources
 
@@ -3094,6 +3201,8 @@ it was written from:
 - RFC 4213, IPv6 transition: configured tunnels.
 - RFC 8470, early data in HTTP: section 3, a server's answers to it.
 - RFC 9846, TLS 1.3: section 2.3, early data.
+- RFC 1928, SOCKS version 5: section 3, the methods; section 4, the request; section 6, the
+  replies. RFC 1929: the user name and password (see *Through proxies*).
 
 ## Conventions
 

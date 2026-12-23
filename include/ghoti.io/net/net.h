@@ -43,6 +43,7 @@
 #include <ghoti.io/net/pool.h>
 #include <ghoti.io/net/proxy.h>
 #include <ghoti.io/net/resolve.h>
+#include <ghoti.io/net/route.h>
 #include <ghoti.io/net/script.h>
 #include <ghoti.io/net/server.h>
 #include <ghoti.io/net/tls.h>

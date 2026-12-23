@@ -99,6 +99,21 @@ GNIO_INTERNAL_API void gnio_conn_set_observer(GNIO_Conn * conn,
 GNIO_INTERNAL_API const GNIO_ConnInfo * gnio_conn_observed_info(
     const GNIO_Conn * conn);
 
+/** What is written to @p conn but not known to have arrived: 0 once the peer has
+ *  acknowledged all of it, and the FIN when one was asked for, or cannot be asked. */
+GNIO_INTERNAL_API size_t gnio_conn_unacked(const GNIO_Conn * conn);
+
+/** gnio_conn_shutdown_write(), whose FIN goes out before this returns if nothing is ahead
+ *  of it, even from inside one of @p conn's own callbacks. */
+GNIO_INTERNAL_API void gnio_conn_finish_now(GNIO_Conn * conn);
+
+/** Whether the FIN has gone out after everything written. */
+GNIO_INTERNAL_API bool gnio_conn_fin_sent(const GNIO_Conn * conn);
+
+/** Keep what is held while reading is paused, though both sides have closed: for a
+ *  protocol that carries another connection, whose reader is only behind. */
+GNIO_INTERNAL_API void gnio_conn_set_keeps(GNIO_Conn * conn);
+
 /** The clock the connection was made with. */
 GNIO_INTERNAL_API const GNIO_Clock * gnio_conn_clock(const GNIO_Conn * conn);
 

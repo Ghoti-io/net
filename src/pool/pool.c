@@ -541,6 +541,7 @@ static Key * key_for(GNIO_Pool * p, const GNIO_PoolTarget * t) {
     memcpy(k->partition, t->partition, t->partition_len);
     k->target.partition = k->partition;
   }
+  gnio_route_retain(k->target.dial.route);
   k->next = p->buckets[h % BUCKETS];
   p->buckets[h % BUCKETS] = k;
   return k;
@@ -553,6 +554,7 @@ static void key_free(Key * k) {
     at = &(*at)->next;
   }
   *at = k->next;
+  gnio_route_release(k->target.dial.route);
   p->alloc->free_fn(p->alloc->ctx, k);
 }
 

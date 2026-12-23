@@ -229,6 +229,10 @@ typedef struct {
   /** RFC 8305's Connection Attempt Delay: from one attempt's start to the
    *  next's (read by the dialer). 10 to 2000 ms. 250 ms. */
   uint64_t connection_attempt_delay_ms;
+  /** For each proxy of a dial's route (route.h), from the connection to it to
+   *  its leave to go on, its TLS handshake included (read by the dialer). The
+   *  whole dial still has `dial_ms`. At least 1. 10 s. */
+  uint64_t hop_ms;
 } GNIO_Timeouts;
 
 /**

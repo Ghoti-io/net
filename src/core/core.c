@@ -87,4 +87,5 @@ void gnio_timeouts_default(GNIO_Timeouts * timeouts) {
   timeouts->dial_ms = 30000;
   timeouts->resolution_delay_ms = 50;
   timeouts->connection_attempt_delay_ms = 250;
+  timeouts->hop_ms = 10000;
 }

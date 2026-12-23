@@ -64,6 +64,7 @@
 #include <ghoti.io/net/core.h>
 #include <ghoti.io/net/observe.h>
 #include <ghoti.io/net/resolve.h>
+#include <ghoti.io/net/route.h>
 #include <ghoti.io/net/tls.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -81,16 +82,6 @@ typedef struct GNIO_Dial GNIO_Dial;
 /** @brief The connecting seam (script.h); NULL for sockets. */
 typedef struct GNIO_Connector GNIO_Connector;
 
-/**
- * @brief One hop of a route to the destination (a proxy).
- *
- * No kind is defined yet, and a dial or a pool key with any hop is
- * ::GNIO_ERR_UNSUPPORTED.
- */
-typedef struct GNIO_Hop {
-  uint32_t kind; ///< What the hop is.
-} GNIO_Hop;
-
 /** @brief Why a dial failed with ::GNIO_ERR_IO. */
 typedef enum GNIO_DialFailure {
   GNIO_DIAL_NONE = 0,    ///< It did not.
@@ -107,6 +98,11 @@ typedef enum GNIO_DialFailure {
   /** The name led to an address a rule does not allow, or the address dialed
    *  is one. Nothing was connected to. */
   GNIO_DIAL_NOT_ALLOWED,
+  GNIO_DIAL_HOP_REFUSED,  ///< A proxy of the route would not go on.
+  GNIO_DIAL_HOP_AUTH,     ///< It wants to know who asks, or did not take it.
+  GNIO_DIAL_HOP_FAILED,   ///< It said what cannot be, or was gone.
+  GNIO_DIAL_HOP_TLS,      ///< TLS with it failed.
+  GNIO_DIAL_HOP_DEADLINE, ///< It took longer than ::GNIO_Timeouts.hop_ms.
   GNIO_DIAL_FAILURE_COUNT ///< Number of values; not itself one.
 } GNIO_DialFailure;
 
@@ -119,8 +115,19 @@ typedef struct GNIO_DialReport {
   int os_error;             ///< The last system error seen, or 0.
   uint64_t attempts;        ///< Connection attempts started.
   uint64_t duration_ms;     ///< From the dial call to the outcome.
-  /** The address connected to; zeros for a failed dial. */
+  /** The address connected to, which with a route is the first proxy's; zeros
+   *  when there was none. */
   GCU_Socket_Address peer;
+  /** With a route, the proxy it failed at, 1 for the first, whose own lookup
+   *  and connection count as its; 0 otherwise. What follows is of that one. */
+  size_t hop;
+  /** What a SOCKS5 proxy replied when it refused (RFC 1928, section 6), or 0. */
+  int hop_reply;
+  /** The state of a ::GNIO_HopExchange, or NULL. It ends after the call. */
+  void * hop_state;
+  GTLS_Result hop_tls_failure;  ///< As gnio_conn_tls_failure() of the proxy's.
+  unsigned hop_tls_alert;       ///< As gnio_conn_tls_alert().
+  unsigned hop_tls_peer_alert;  ///< As gnio_conn_tls_peer_alert().
 } GNIO_DialReport;
 
 /**
@@ -160,8 +167,14 @@ typedef struct GNIO_DialOptions {
    */
   const char * tls_host;
   size_t tls_host_len;      ///< Its length.
-  const GNIO_Hop * hops;    ///< The route; none is supported yet.
-  size_t hop_count;         ///< Must be 0.
+  /**
+   * The proxies to go through (route.h), or NULL for none. The dial looks up and
+   * connects to the first, and `address_rule` judges only that: the name dialed is
+   * given to the last, and never looked up here. The dial holds the route until its
+   * outcome. ::GNIO_ERR_INVALID for gnio_dial_address(). The connection's
+   * gnio_conn_info() has the first proxy as its `socket_peer` and no `peer`.
+   */
+  const GNIO_Route * route;
   GNIO_DialedFn on_dialed;  ///< Told the outcome; required.
   void * user;              ///< Passed to `on_dialed`.
   /**
@@ -239,7 +252,7 @@ typedef struct GNIO_DialerConfig {
    *  `max_unread_bytes` of each connection, `max_dial_lookups` and `first_address_family_count`. */
   GNIO_Limits limits;
   /** `dial_ms`, `resolution_delay_ms`, `connection_attempt_delay_ms`
-   *  and `handshake_ms`. */
+   *  `hop_ms` and `handshake_ms`. */
   GNIO_Timeouts timeouts;
   GNIO_EndHook end_hook;    ///< Called as each dialed connection ends.
   /** NULL to connect sockets; a test's own (script.h). */
@@ -343,9 +356,8 @@ GNIO_API GNIO_Result gnio_dialer_stats(GNIO_Dialer * dialer,
  * @param out_dial The dial; may be NULL.
  * @return ::GNIO_OK, and `on_dialed` follows unless the dial is canceled;
  *         ::GNIO_ERR_INVALID (a bad argument or name; a call from inside
- *         this dialer's resolver); ::GNIO_ERR_UNSUPPORTED (a hop);
- *         ::GNIO_ERR_LIMIT (`max_dial_lookups` in flight, or the resolver at a
- *         limit of its own);
+ *         this dialer's resolver); ::GNIO_ERR_LIMIT (`max_dial_lookups` in
+ *         flight, or the resolver at a limit of its own);
  *         ::GNIO_ERR_REFUSED (the budget is pressed); ::GNIO_ERR_OOM; what
  *         the resolver's `start` returned.
  */
@@ -406,14 +418,14 @@ typedef struct GNIO_PoolKey {
   /** The name TLS is given, lower case, without a trailing dot; empty
    *  without TLS. */
   char tls_host[254];
-  size_t hop_count;     ///< 0.
+  const GNIO_Route * route; ///< The route, borrowed, or NULL.
 } GNIO_PoolKey;
 
 /**
  * @brief The pool key of a dial.
  *
  * @return ::GNIO_OK; ::GNIO_ERR_INVALID (as gnio_dial_name(), or a NULL
- *         `scheme`); ::GNIO_ERR_UNSUPPORTED (a hop).
+ *         `scheme`).
  */
 GNIO_API GNIO_Result gnio_dial_pool_key(const char * scheme,
     const char * name, size_t name_len, uint16_t port,

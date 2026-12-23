@@ -24,6 +24,8 @@
 using loopfx::Client;
 using loopfx::Loop;
 using loopfx::address;
+using tlsfx::ClientEndpoint;
+using tlsfx::test_clock;
 
 #define NEEDS_A_LOOP()                                                        \
   if (!GCU_LOOP_SUPPORTED) {                                                  \
@@ -31,42 +33,6 @@ using loopfx::address;
   }
 
 namespace {
-
-// A client-role endpoint trusting the test root.
-struct ClientEndpoint {
-  GTLS_ContextConfig cfg;
-  GNIO_TlsSettings settings;
-  GNIO_TlsEndpointConfig ec;
-  GNIO_TlsRef * trust = nullptr;
-  GNIO_TlsEndpoint * ep = nullptr;
-  const char * alpn[1] = {"toyline"};
-
-  explicit ClientEndpoint(bool create = true) {
-    gtls_context_config_default(&cfg);
-    gnio_tls_settings_default(&settings);
-    settings.config = &cfg;
-    settings.alpn = alpn;
-    settings.alpn_count = 1;
-    EXPECT_EQ(gnio_tls_ref_create(nullptr, tlsfx::pki().trust,
-                  nullptr, nullptr, &trust),
-        GNIO_OK);
-    settings.trust = trust;
-    std::memset(&ec, 0, sizeof ec);
-    ec.role = GTLS_ROLE_CLIENT;
-    ec.settings = &settings;
-    if (create) {
-      EXPECT_EQ(make(), GNIO_OK);
-    }
-  }
-  GNIO_Result make() {
-    return gnio_tls_endpoint_create(&ec, &ep);
-  }
-  ~ClientEndpoint() {
-    size_t out = 0;
-    EXPECT_EQ(gnio_tls_endpoint_destroy(ep, &out), GNIO_OK) << out;
-    gnio_tls_ref_release(trust);
-  }
-};
 
 // A TLS listener that echoes, on `loop`, recording the name it was asked
 // for.
@@ -124,17 +90,6 @@ struct TlsServer {
     }));
   }
 };
-
-// The certificates are of the past: the dialer's clock says when they were
-// valid, and its monotonic half is the system's.
-const GNIO_Clock * test_clock() {
-  static GNIO_Clock c = [] {
-    GNIO_Clock clock = *gnio_clock_system();
-    clock.unix_s = [](void *) -> int64_t { return 1700000000; };
-    return clock;
-  }();
-  return &c;
-}
 
 // The outcome, and whether `on_open` had come by then.
 struct TlsClient : Client {

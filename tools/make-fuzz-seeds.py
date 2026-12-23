@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-only
-"""Write the seed corpora of fuzz_net_stream, fuzz_net_proxy and fuzz_net_pool.
+"""Write the seed corpora of fuzz_net_stream, fuzz_net_proxy, fuzz_net_pool and
+fuzz_net_tunnel.
 
 Each fuzz_net_stream seed is a small scripted session in the harness's input format (see the
 comment at the top of tests/fuzz/fuzz_net_stream.cpp), chosen so that the
@@ -253,6 +254,61 @@ POOL_SEEDS = {
 }
 
 
+# fuzz_net_tunnel: SOCKS5 behind an even options byte. 2 is a user, 4 to 12 the
+# place, and 16 to 112 how many octets come at once.
+H_USER, H_V4, H_V6, H_LONG = 2, 4, 8, 12
+
+
+def socks(options, *said):
+    return bytes([options]) + b''.join(bytes.fromhex(s) for s in said)
+
+
+BOUND4, BOUND6 = '05000001' + '7f000001' + '1234', '05000004' + '00' * 16 + '0000'
+
+
+# A connection over a hop behind an odd one: how much the place sends with the
+# proxy's answer, then steps of two bytes.
+def carried(first, *steps):
+    return bytes([1, first]) + b''.join(bytes(s) for s in steps)
+
+
+(H_SEND, H_TAKE, H_PAUSE, H_RESUME, H_WRITE, H_FINISH, H_FIN, H_RESET, H_CLOSE,
+    H_DESTROY) = range(10)
+
+HOP_SEEDS = {
+    'socks-name': socks(0, '0500', BOUND4, 'aabb'),
+    'socks-octet-by-octet': socks(16 | H_V4, '0500', BOUND4, 'aabb'),
+    'socks-ipv6': socks(48 | H_V6, '0500', BOUND6, 'aabb'),
+    'socks-long-name': socks(H_LONG, '0500', '0500000304686f73740050', '01'),
+    'socks-password': socks(32 | H_USER, '0502', '0100', BOUND4, 'ff'),
+    'socks-password-not-asked': socks(H_USER, '0500', BOUND4),
+    'socks-password-refused': socks(H_USER, '0502', '0101'),
+    'socks-password-version': socks(H_USER, '0502', '0500'),
+    'socks-method-not-offered': socks(0, '0502', '0100'),
+    'socks-no-method': socks(0, '05ff'),
+    'socks-refused-short': socks(0, '0500', '0505'),
+    'socks-refused-whole': socks(16, '0500', '0504000100000000000000'),
+    'socks-version': socks(0, '0500', '0400'),
+    'socks-address-type': socks(0, '0500', '05000002'),
+    'socks-unfinished': socks(0, '0500', '050000030a61'),
+    'carry-alone': carried(0, (H_TAKE, 255), (H_WRITE, 5), (H_FIN, 0)),
+    'carry-both-ways': carried(9, (H_WRITE, 200), (H_TAKE, 90), (H_SEND, 250),
+        (H_TAKE, 255), (H_WRITE, 3), (H_FINISH, 0), (H_TAKE, 255), (H_SEND, 5),
+        (H_FIN, 0)),
+    'carry-paused': carried(0, (H_PAUSE, 0), *[(H_SEND, 250)] * 9, (H_RESUME, 0),
+        (H_PAUSE, 0), (H_SEND, 100), (H_FIN, 0), (H_RESUME, 0)),
+    'carry-first-in-pieces': carried(255, (H_PAUSE, 0), (H_SEND, 255), (H_SEND, 1),
+        (H_FIN, 0)),
+    'carry-blocked': carried(0, *[(H_WRITE, 250)] * 8, (H_TAKE, 10), (H_WRITE, 250),
+        *[(H_TAKE, 200)] * 6, (H_FINISH, 0)),
+    'carry-reset': carried(3, (H_WRITE, 100), (H_SEND, 9), (H_RESET, 0), (H_WRITE, 1)),
+    'carry-closed': carried(3, (H_WRITE, 100), (H_CLOSE, 0), (H_TAKE, 200)),
+    'carry-end-behind-output': carried(0, (H_WRITE, 1), (H_FINISH, 0), (H_FIN, 0)),
+    'carry-end-behind-pause': carried(9, (H_PAUSE, 0), (H_FINISH, 0), (H_FIN, 0)),
+    'carry-destroyed': carried(200, (H_PAUSE, 0), (H_SEND, 200), (H_DESTROY, 0)),
+}
+
+
 def write(corpus, seeds):
     root = os.path.join('tests', 'fuzz', 'corpus', corpus)
     os.makedirs(root, exist_ok=True)
@@ -265,6 +321,7 @@ def main():
     write('net_stream', SEEDS)
     write('net_proxy', PROXY_SEEDS)
     write('net_pool', POOL_SEEDS)
+    write('net_tunnel', HOP_SEEDS)
 
 
 if __name__ == '__main__':

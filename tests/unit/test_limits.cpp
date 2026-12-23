@@ -18,7 +18,7 @@
 // size and fails to compile here, which is what keeps the next test complete.
 static_assert(sizeof(GNIO_Limits) == 12 * sizeof(uint64_t),
     "GNIO_Limits gained or lost a field: update LimitsDefault below");
-static_assert(sizeof(GNIO_Timeouts) == 5 * sizeof(uint64_t),
+static_assert(sizeof(GNIO_Timeouts) == 6 * sizeof(uint64_t),
     "GNIO_Timeouts gained or lost a field: update TimeoutsDefault below");
 
 // The accepted defaults, each with its reason in documentation/design.md.
@@ -69,6 +69,7 @@ TEST(TimeoutsDefault, EveryFieldHoldsTheAcceptedDefault) {
   EXPECT_EQ(timeouts.dial_ms, 30000u);
   EXPECT_EQ(timeouts.resolution_delay_ms, 50u);
   EXPECT_EQ(timeouts.connection_attempt_delay_ms, 250u);
+  EXPECT_EQ(timeouts.hop_ms, 10000u);
 }
 
 TEST(TimeoutsDefault, SetsEveryFieldWhateverTheStructHeldBefore) {

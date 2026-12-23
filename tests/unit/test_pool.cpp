@@ -237,7 +237,15 @@ TEST(Pool, KeepsTargetsApart) {
   all[3].dial.scheme = "https";
   all[4].dial.tls = reinterpret_cast<const GNIO_TlsEndpoint *>(&who);
   std::strcpy(all[5].dial.tls_host, "other.test");
-  all[6].dial.hop_count = 1;
+  GNIO_Hop hop;
+  std::memset(&hop, 0, sizeof hop);
+  hop.kind = GNIO_HOP_SOCKS5;
+  hop.host = "proxy.test";
+  hop.host_len = 10;
+  hop.port = 1080;
+  GNIO_Route * route = nullptr;
+  ASSERT_EQ(gnio_route_create(nullptr, &hop, 1, &route), GNIO_OK);
+  all[6].dial.route = route;
   all[7].partition = "public";
   all[7].partition_len = 6;
   all[8].partition = "publix";
@@ -267,6 +275,51 @@ TEST(Pool, KeepsTargetsApart) {
     p.turn();
     EXPECT_EQ(got[i], p.at(i + 1)) << i;
   }
+  gnio_route_release(route);
+}
+
+TEST(Pool, HoldsTheRouteOfItsTargets) {
+  int released = 0;
+  GNIO_Hop hop;
+  std::memset(&hop, 0, sizeof hop);
+  hop.kind = GNIO_HOP_EXCHANGE;
+  hop.host = "proxy.test";
+  hop.host_len = 10;
+  hop.port = 3128;
+  hop.exchange.ctx = &released;
+  hop.exchange.begin = [](void *, GNIO_Conn *, const char *, uint16_t, void **) {
+    return GNIO_HOP_REFUSED;
+  };
+  hop.exchange.feed = [](void *, GNIO_Conn *, const uint8_t *, size_t, size_t *) {
+    return GNIO_HOP_REFUSED;
+  };
+  hop.exchange.end = [](void *) {};
+  hop.exchange.release = [](void * ctx) { ++*static_cast<int *>(ctx); };
+  GNIO_Route * route = nullptr;
+  ASSERT_EQ(gnio_route_create(nullptr, &hop, 1, &route), GNIO_OK);
+  {
+    Total total(10);
+    Clock clock;
+    Pool p(total, clock);
+    GNIO_PoolTarget target = poolwalk::target(0);
+    target.dial.route = route;
+    GNIO_PoolWait * w = nullptr;
+    std::pair<Pool *, std::string> * n = &p.names.emplace_back(&p, "x");
+    ASSERT_EQ(gnio_pool_acquire(
+                  p.p, &target, GNIO_NEVER, GNIO_POOL_ANY,
+                  [](void *, GNIO_PoolWait *, GNIO_PoolOutcome, GNIO_PoolPlace *,
+                      GNIO_Result) {},
+                  n, &w),
+        GNIO_OK);
+    p.turn();
+    ASSERT_EQ(p.places.size(), 2u);
+    gnio_route_release(route);
+    EXPECT_EQ(released, 0);
+    ASSERT_EQ(gnio_pool_opened(p.at(1), 1), GNIO_OK);
+    p.turn();
+    p.done(1);
+  }
+  EXPECT_EQ(released, 1);
 }
 
 TEST(Pool, WaitsInTurnAtTheCapForATarget) {

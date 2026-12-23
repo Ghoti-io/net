@@ -1157,28 +1157,6 @@ TEST(DialName, LiteralSkipsTheResolver) {
   }
 }
 
-TEST(DialOptions, HopsAreRefusedUntilProxies) {
-  World w;
-  ASSERT_EQ(w.create(), GNIO_OK);
-  GNIO_Hop hop{1};
-  GNIO_DialOptions o = w.options();
-  o.hops = &hop;
-  o.hop_count = 1;
-  GCU_Socket_Address a = at(A4);
-  GNIO_PoolKey key;
-  EXPECT_EQ(gnio_dial_name(w.dialer, nullptr, "host.example", 12, 80, &o,
-                nullptr),
-      GNIO_ERR_UNSUPPORTED);
-  EXPECT_EQ(gnio_dial_address(w.dialer, nullptr, &a, 1, &o, nullptr),
-      GNIO_ERR_UNSUPPORTED);
-  EXPECT_EQ(gnio_dial_pool_key("http", "host.example", 12, 80, &o, &key),
-      GNIO_ERR_UNSUPPORTED);
-  o.hops = nullptr;
-  EXPECT_EQ(gnio_dial_address(w.dialer, nullptr, &a, 1, &o, nullptr),
-      GNIO_ERR_INVALID);
-  EXPECT_EQ(gnio_dialer_outstanding(w.dialer), 0u);
-}
-
 TEST(DialOptions, ADialNeedsItsCallbacks) {
   World w;
   ASSERT_EQ(w.create(), GNIO_OK);

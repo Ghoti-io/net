@@ -1630,8 +1630,9 @@ plant client-host-unchecked src/conn/conn.c testDial_tls \
 plant server-host-accepted src/conn/conn.c testDial_tls \
   'DialTls.TheRoleDecidesWhetherAHostIsGiven' \
   'assert: tests/unit/test_dial_tls.cpp: ghotiio_net_0_gnio_conn_start_tls(u.conn, server_side.ep, &s) == GNIO_ERR_INVALID' \
-  '             : start->host != NULL || start->host_len != 0) {' \
-  '             : false) {'
+  '             : start->host != NULL || start->host_len != 0
+                 || start->session) {' \
+  '             : start->session != NULL) {'
 
 # A client handshake takes a place under the loop's cap.
 plant client-handshake-counted src/conn/conn.c testDial_tls \
@@ -1645,8 +1646,8 @@ plant server-endpoint-dials src/dial/dial.c testDial_tls \
   'DialTls.WhatDoesNotFitIsRefused' \
   'assert: tests/unit/test_dial_tls.cpp: dial(dialer.get(), loop, c, server_side.ep, "toy.test", 443) == GNIO_ERR_INVALID' \
   '      && (gnio_tls_endpoint_role(options->tls) != GTLS_ROLE_CLIENT
-          || !tls_name(' \
-  '      && (!tls_name('
+          || !gnio_dial_tls_name(' \
+  '      && (!gnio_dial_tls_name('
 
 # A listener takes a client's endpoint.
 plant listener-takes-client-endpoint src/server/server.c testDial_tls \
@@ -1971,9 +1972,11 @@ plant dialer-handshake-time-ignored src/dial/dial.c testDial_tls \
 plant tls-host-override-ignored src/dial/dial.c testDial_tls \
   'DialTls.AGivenTlsHostIsTheNameVerified' \
   'assert: tests/unit/test_dial_tls.cpp: Value of: c.open' \
-  '          || !tls_name(options->tls_host ? options->tls_host : n.host,
+  '          || !gnio_dial_tls_name(
+              options->tls_host ? options->tls_host : n.host,
               options->tls_host ? options->tls_host_len : n.host_len,' \
-  '          || !tls_name(n.host,
+  '          || !gnio_dial_tls_name(
+              n.host,
               n.host_len,'
 
 # The system connector is not asked for source addresses.
@@ -2038,9 +2041,9 @@ plant attempt-oom-read-as-network src/dial/dial.c testDial_engine \
 plant dial-resolver-oom-read-as-refusal src/dial/dial.c testDial_engine \
   'DialEngine.ARefusalBesideAResolverOutOfMemoryIsNoMemory' \
   'assert: tests/unit/test_dial_engine.cpp: out->result == GNIO_ERR_OOM' \
-  'return d->stalled || d->lost || d->status[V6] == GNIO_RESOLVE_OOM
+  'return d->walking ? false : d->stalled || d->lost || d->status[V6] == GNIO_RESOLVE_OOM
       || d->status[V4] == GNIO_RESOLVE_OOM;' \
-  'return d->stalled || d->lost;'
+  'return d->walking ? false : d->stalled || d->lost;'
 
 plant dial-dropped-addresses-read-as-refusal src/dial/dial.c testDial_engine \
   'DialEngine.ARefusalAfterAddressesWereDroppedIsNoMemory' \
@@ -2061,10 +2064,10 @@ plant on-open-destroy-unheld src/dial/dial.c testDial_loop \
 ' \
   '    gnio_conn_destroy(conn);
 ' \
-  '  finish(d, GNIO_OK, GNIO_DIAL_NONE, conn, &peer);
+  '  finish(d, GNIO_OK, GNIO_DIAL_NONE, conn);
   gnio_conn_unhold(conn);
 ' \
-  '  finish(d, GNIO_OK, GNIO_DIAL_NONE, conn, &peer);
+  '  finish(d, GNIO_OK, GNIO_DIAL_NONE, conn);
 '
 
 # Canceling the system resolver's lookup does nothing.
@@ -2099,11 +2102,11 @@ plant link-attach-failure-ignored src/dial/dial.c testDial_loop \
   'assert: tests/unit/test_dial_loop.cpp: Death test: dial_without_buffers()' \
   '  if (r != GNIO_OK) {
     gnio_conn_destroy(conn);
-    finish(d, r, GNIO_DIAL_NONE, NULL, NULL);
+    finish(d, r, GNIO_DIAL_NONE, NULL);
     return;
   }
-  // Held' \
-  '  // Held'
+  gnio_hop_attach(' \
+  '  gnio_hop_attach('
 
 # A second fiber parks on one adapter.
 plant fiber-second-park-taken src/fiber/fiber.c testFiber \
@@ -3936,9 +3939,9 @@ plant non-ascii-name-looked-up src/dial/dial.c testDial_engine \
 plant name-length-unchecked src/dial/dial.c testDial_engine \
   'DialName.NameLengthIsBounded' \
   'assert: tests/unit/test_dial_engine.cpp: try_name(w, std::string(254, '\''a'\'')) == GNIO_ERR_INVALID' \
-  '#define MAX_NAME 253
+  '#define MAX_NAME GNIO_NAME_MAX
 ' \
-  '#define MAX_NAME 254
+  '#define MAX_NAME (GNIO_NAME_MAX + 1)
 '
 
 # A TLS dial by address needs no name.
@@ -3951,16 +3954,6 @@ plant tls-address-no-host src/dial/dial.c testDial_tls \
   '  if (options->tls && options->tls_host
       && (!options->tls_host
 '
-
-# A hop is dialed past.
-plant hops-accepted src/dial/dial.c testDial_engine \
-  'DialOptions.HopsAreRefusedUntilProxies' \
-  'assert: tests/unit/test_dial_engine.cpp: ghotiio_net_0_gnio_dial_name(w.dialer, nullptr, "host.example", 12, 80, &o, nullptr) == GNIO_ERR_UNSUPPORTED' \
-  '  if (options->hop_count) {
-    return GNIO_ERR_UNSUPPORTED;
-  }
-  return GNIO_OK;' \
-  '  return GNIO_OK;'
 
 # The attempt delay has no lower bound.
 plant attempt-delay-unbounded src/dial/dial.c testDial_engine \
@@ -4024,9 +4017,9 @@ plant cancel-from-on-open-told src/dial/dial.c testDial_engine \
 plant untimed-address-dial-accepted src/dial/dial.c testDial_loop \
   'DialLoop.ADialWhoseTimerCannotStartIsRefusedByTheCall' \
   'assert: tests/unit/test_dial_loop.cpp: dialer.dial(c, address("127.0.0.1", 9)) == GNIO_ERR_OOM' \
-  '  set_tls(d, host, host_len);
+  '  set_dest(d, dest);
   GCU_Loop_Result armed = arm(d);' \
-  '  set_tls(d, host, host_len);
+  '  set_dest(d, dest);
   GCU_Loop_Result armed = GCU_LOOP_OK;
   schedule(d);'
 
@@ -4983,6 +4976,468 @@ plant conn-loop-accepted src/server/link.c testServer \
   '  d.loop = link->gcu;
   d.info = &link->info;' \
   '  d.info = &link->info;'
+
+# ---- Dialing through proxies -----------------------------------------------------
+
+# A route of five hops is made.
+plant route-too-long src/dial/route.c testDial_route \
+  'Route.WhatAHopHasToBe' \
+  'assert: tests/unit/test_dial_route.cpp: five.make(&r) == GNIO_ERR_INVALID' \
+  'count > GNIO_ROUTE_HOPS_MAX' \
+  'count > GNIO_ROUTE_HOPS_MAX + 1'
+
+# A password longer than SOCKS5 can say is cut short.
+plant route-long-password src/dial/route.c testDial_route \
+  'Route.WhatAHopHasToBe' \
+  'assert: tests/unit/test_dial_route.cpp: one.make(&r) == GNIO_ERR_INVALID' \
+  '|| in->password_len < 1 || in->password_len > 255))' \
+  '|| in->password_len < 1))'
+
+# A route goes without saying so to the exchange it was given.
+plant route-exchange-kept src/dial/route.c testDial_route \
+  'Route.WhatAHopHasToBe' \
+  'assert: tests/unit/test_dial_route.cpp: c.released == 1' \
+  '      r->hops[i].exchange.release(r->hops[i].exchange.ctx);' \
+  '      (void)0;'
+
+# A server's TLS endpoint is taken for a proxy.
+plant route-tls-role src/dial/route.c testDial_route \
+  'Route.HoldsItsEndpoints' \
+  'assert: tests/unit/test_dial_route.cpp: wrong.make(&r) == GNIO_ERR_INVALID' \
+  'gnio_tls_endpoint_role(in->tls) != GTLS_ROLE_CLIENT
+        || ' \
+  ''
+
+# The TLS endpoint of a hop may be destroyed under the route.
+plant route-endpoint-not-held src/dial/route.c testDial_route \
+  'Route.HoldsItsEndpoints' \
+  'assert: tests/unit/test_dial_route.cpp: destroyed == GNIO_ERR_REFUSED' \
+  '      gnio_tls_endpoint_hold(hops[i].tls);
+' \
+  '      (void)0;
+' \
+  '      gnio_tls_endpoint_unhold(r->hops[i].tls);
+' \
+  '      (void)0;
+'
+
+# Routes with different passwords are the same.
+plant route-equal-password src/dial/route.c testDial_route \
+  'Route.IsTheSameHopByHop' \
+  'assert: tests/unit/test_dial_route.cpp: ghotiio_net_0_gnio_route_equal(a, b) == all[i].first' \
+  '
+      && !memcmp(a->password, b->password, a->password_len)' \
+  ''
+
+# Routes with different TLS settings are the same.
+plant route-equal-endpoint src/dial/route.c testDial_route \
+  'Route.IsTheSameHopByHop' \
+  'assert: tests/unit/test_dial_route.cpp: ghotiio_net_0_gnio_route_equal(a, b) == all[i].first' \
+  ' && a->tls == b->tls
+' \
+  '
+'
+
+# Routes that ask with another caller's exchange are the same.
+plant route-equal-exchange src/dial/route.c testDial_route \
+  'Route.IsTheSameHopByHop' \
+  'assert: tests/unit/test_dial_route.cpp: ghotiio_net_0_gnio_route_equal(a, b) == all[i].first' \
+  '
+      && a->exchange.ctx == b->exchange.ctx' \
+  ''
+
+# A connection through one proxy is used for another, or for none.
+plant pool-key-route src/dial/dial.c testDial_route \
+  'Route.IsTheSameHopByHop' \
+  'assert: tests/unit/test_dial_route.cpp: Value of: ghotiio_net_0_gnio_pool_key_equal(&direct, &first)' \
+  'gnio_route_equal(a->route, b->route) && ' \
+  ''
+
+# A pool goes on with a route that the caller has let go.
+plant pool-route-not-held src/pool/pool.c testPool \
+  'Pool.HoldsTheRouteOfItsTargets' \
+  'assert: tests/unit/test_pool.cpp: released == 0' \
+  '  gnio_route_retain(k->target.dial.route);
+' \
+  '' \
+  '  gnio_route_release(k->target.dial.route);
+' \
+  ''
+
+# A dial by address ignores its route.
+plant address-with-route src/dial/dial.c testDial_route \
+  'Route.IsNotForAnAddress' \
+  'assert: tests/unit/test_dial_route.cpp: ghotiio_net_0_gnio_dial_address(dialer.d, loop.gcu, &a, 1, &o, nullptr) == GNIO_ERR_INVALID' \
+  'if (!addresses || !count || options->route) {' \
+  'if (!addresses || !count) {'
+
+# The place is looked up and dialed here, past the proxy.
+plant route-ignored src/dial/dial.c testDial_route \
+  'DialRoute.ThroughSocks' \
+  'assert: tests/unit/test_dial_route.cpp: Value of: t.run(r, name)' \
+  '  if (!d->options.route) {
+    hand_over(d, &transport);' \
+  '  if (d->options.route || !d->options.route) {
+    hand_over(d, &transport);' \
+  '    r = parse_name(first->name, first->name_len, port, &n);' \
+  '    port = dest.port;'
+
+# The proxy's address is given as the place's.
+plant route-peer-told src/dial/dial.c testDial_route \
+  'DialRoute.ThroughSocks' \
+  'assert: tests/unit/test_dial_route.cpp: info->peer.port == 0' \
+  '  if (!d->options.route) {
+    // Where' \
+  '  if (d->options.route || !d->options.route) {
+    // Where'
+
+# Every proxy is asked for the place dialed.
+plant hop-asked-for-the-last src/dial/dial.c testDial_route \
+  'DialRoute.ThroughSeveralAndWithTls' \
+  'assert: tests/unit/test_dial_route.cpp: Value of: t.run(chain.route)' \
+  'last ? d->dest : route->hops[d->hop_at + 1].host' \
+  'last || !last ? d->dest : route->hops[d->hop_at + 1].host'
+
+# The report counts the proxies from 0.
+plant hop-numbered-from-zero src/dial/dial.c testDial_route \
+  'DialRoute.WhatAProxyDoesInstead' \
+  'assert: tests/unit/test_dial_route.cpp: t.report.hop == 1u' \
+  '    report.hop = d->hop_at + 1;' \
+  '    report.hop = d->hop_at;'
+
+# A hop without memory reads as a proxy that failed.
+plant hop-oom-is-a-failure src/dial/dial.c testDial_route \
+  'DialRoute.EveryAllocationMayFail' \
+  'assert: tests/unit/test_dial_route.cpp: t.result == GNIO_ERR_OOM' \
+  'report.step == GNIO_HOP_OOM ? GNIO_ERR_OOM : GNIO_ERR_IO' \
+  'GNIO_ERR_IO'
+
+# What the place said in the proxy's segment is dropped.
+plant hop-rest-lost src/dial/hop.c testDial_route \
+  'DialRoute.ThroughACallersExchange' \
+  'assert: tests/unit/test_dial_route.cpp: Value of: loop.until([&] { return t.read.size() >= place.hello.size(); })' \
+  '    if (!keep(h, rest, len)) {' \
+  '    if (!keep(h, rest, len - len)) {'
+
+# The proxy's time goes on once it is open.
+plant hop-time-stays src/dial/hop.c testDial_route \
+  'DialRoute.AnOpenProxyHasNoTimeOfItsOwn' \
+  'assert: tests/unit/test_dial_route.cpp: t.ended == GNIO_END_OPEN' \
+  '    (void)gnio_conn_set_deadline(h->in, GNIO_NEVER);
+' \
+  ''
+
+# A silent proxy is waited for as long as the dial has.
+plant hop-untimed src/dial/hop.c testDial_route \
+  'DialRoute.WhatAProxyDoesInstead' \
+  'assert: tests/unit/test_dial_route.cpp: t.failure == a.failure' \
+  'c->hop_ms > GNIO_NEVER - 1 - now ? GNIO_NEVER - 1 : now + c->hop_ms' \
+  'GNIO_NEVER - 1 - (now - now)'
+
+# A SOCKS5 proxy that closes instead of answering is waited for.
+plant hop-close-unheard src/dial/hop.c testDial_route \
+  'DialRoute.WhatAProxyDoesInstead' \
+  'assert: tests/unit/test_dial_route.cpp: t.failure == a.failure' \
+  '  if (len == 0) {
+    take_step(h, GNIO_HOP_BROKEN, NULL, 0);
+  }
+' \
+  ''
+
+# The proxy's reason is not told.
+plant hop-reply-dropped src/dial/hop.c testDial_route \
+  'DialRoute.WhatAProxyDoesInstead' \
+  'assert: tests/unit/test_dial_route.cpp: t.report.hop_reply == a.reply' \
+  '    h->report.reply = h->socks.reply;
+' \
+  ''
+
+# Why TLS with the proxy failed is not told.
+plant hop-tls-reason-dropped src/dial/hop.c testDial_route \
+  'DialRoute.TlsWithAProxyThatFails' \
+  'assert: tests/unit/test_dial_route.cpp: Expected: (t.report.hop_tls_failure) != (GTLS_OK)' \
+  '    h->report.tls_failure = gnio_conn_tls_failure(conn);
+' \
+  ''
+
+# The caller's exchange is left when the hop opens.
+plant hop-exchange-not-ended src/dial/hop.c testDial_route \
+  'DialRoute.ThroughACallersExchange' \
+  'assert: tests/unit/test_dial_route.cpp: c.ended == 1' \
+  '    end_exchange(h);
+    h->phase = OPEN;' \
+  '    h->phase = OPEN;'
+
+# The caller's exchange is left when the dial is canceled.
+plant hop-exchange-not-ended-on-cancel src/dial/hop.c testDial_route \
+  'DialRoute.ACancelAtAnyTime' \
+  'assert: tests/unit/test_dial_route.cpp: chain.c.begun == chain.c.ended' \
+  '  end_exchange(h);
+  h->phase = CLOSING;' \
+  '  h->phase = CLOSING;'
+
+# A cancel from inside the exchange ends it while it runs.
+plant hop-exchange-ended-in-itself src/dial/hop.c testDial_route \
+  'DialRoute.ACancelFromInsideAnExchange' \
+  'assert: tests/unit/test_dial_route.cpp: c.ended == 0' \
+  '  if (h->ends && !h->calling) {' \
+  '  if (h->ends) {'
+
+# The connection to a proxy that has more to say is closed on it.
+plant hop-closed-on-the-proxy src/dial/hop.c testDial_route \
+  'DialRoute.WhatLingersIsBoundedAndCounted' \
+  'assert: tests/unit/test_dial_route.cpp: Expected: (took) >= (1900u)' \
+  '((!gnio_conn_fin_sent(h->in) || h->rx_status == GNIO_IO_OK)
+              && linger(h))' \
+  '(!gnio_conn_fin_sent(h->in) && linger(h))'
+
+# The proxy is read on while the connection is behind.
+plant hop-overtaken src/dial/hop.c testDial_route \
+  'DialRoute.AReaderThatIsBehindLosesNothing' \
+  'assert: tests/unit/test_dial_route.cpp: Value of: t.read == chain.place.goodbye' \
+  '  (void)gnio_conn_pause_read(h->in);
+  return true;' \
+  '  return true;'
+
+# What a slow reader has still to read is dropped when both sides have closed.
+plant hop-drops-what-is-held src/dial/hop.c testDial_route \
+  'DialRoute.WhatCameBeforeTheEndIsThereAfterIt' \
+  'assert: tests/unit/test_dial_route.cpp: t.read.size() == size' \
+  '  gnio_conn_set_keeps(h->in);
+' \
+  ''
+
+# A connection cut short is closed in order through the proxy.
+plant hop-abort-looks-whole src/dial/hop.c testDial_route \
+  'DialRoute.AnAbortIsAnAbortAllTheWay' \
+  'assert: tests/unit/test_dial_route.cpp: chain.first.ends[0] == GNIO_END_RESET' \
+  '  if (!ended && !h->told && abortive) {' \
+  '  if (!ended && !h->told && abortive && !h->loop) {'
+
+# A reset from the proxy reads as the end of the stream.
+plant hop-reset-looks-whole src/dial/hop.c testDial_route \
+  'DialRoute.AnAbortIsAnAbortAllTheWay' \
+  'assert: tests/unit/test_dial_route.cpp: Value of: chain.loop.until([&] { return t.ended != GNIO_END_OPEN; })' \
+  '  if (h->rx_status == GNIO_IO_OK) {
+    h->rx_status = how;' \
+  '  if (h->rx_status == GNIO_IO_OK) {
+    h->rx_status = GNIO_IO_EOF;'
+
+# The alert of a TLS failure does not go through the proxy.
+plant hop-alert-lost src/dial/hop.c testDial_route \
+  'DialRoute.TheAlertFollowsWhatWasBeingSent' \
+  'assert: tests/unit/test_dial_route.cpp: chain.place.ends[0] == GNIO_END_TLS_FAILED' \
+  '  if (h->tx_status != GNIO_IO_OK || !linger(h)) {' \
+  '  if (h->tx_status != GNIO_IO_OK || rest) {'
+
+# The times set on a carried connection never come.
+plant hop-timer-not-kept src/dial/hop.c testDial_route \
+  'DialRoute.TheTimersOfWhatIsCarriedRun' \
+  'assert: tests/unit/test_dial_route.cpp: Value of: chain.loop.until([&] { return t.ended != GNIO_END_OPEN; })' \
+  '  enter(h);
+  sync_timer(h);
+  leave(h);' \
+  '  (void)h;'
+
+# A connection with nothing to wait for outlives its loop.
+plant hop-loop-end-unheard src/dial/hop.c testDial_route \
+  'DialRoute.NoRoomForATimerEndsTheConnection' \
+  'assert: tests/unit/test_dial_route.cpp: Value of: loop.until([&] { return t.ended != GNIO_END_OPEN; })' \
+  '  if (!h->loop || h->phase != CARRYING) {
+    return;
+  }
+' \
+  '  if (!h->loop || h->phase != CARRYING
+      || gnio_conn_next_wakeup(h->out) == GNIO_NEVER) {
+    return;
+  }
+'
+
+# A carried connection that cannot be timed goes on.
+plant hop-timer-failure-ignored src/dial/hop.c testDial_route \
+  'DialRoute.NoRoomForATimerEndsTheConnection' \
+  'assert: tests/unit/test_dial_route.cpp: Value of: loop.until([&] { return t.ended != GNIO_END_OPEN; })' \
+  '  if (r == GCU_LOOP_OK) {
+    return;
+  }
+  // A connection' \
+  '  if (r == GCU_LOOP_OK || h->loop) {
+    return;
+  }
+  // A connection'
+
+# A carried connection that ends for want of memory says its transport failed.
+plant hop-oom-is-an-io-error src/dial/hop.c testDial_route \
+  'DialRoute.EveryAllocationMayFail' \
+  'assert: tests/unit/test_dial_route.cpp: t.result == GNIO_ERR_OOM' \
+  '    (void)gnio_conn_close(h->out, GNIO_END_OOM);
+  }
+}
+
+static void in_data' \
+  '    (void)gnio_conn_close(h->out, GNIO_END_IO);
+  }
+}
+
+static void in_data'
+
+# A closing connection to a proxy is kept while memory is short.
+plant hop-lingers-under-pressure src/dial/hop.c testDial_route \
+  'DialRoute.WhatLingersIsBoundedAndCounted' \
+  'assert: tests/unit/test_dial_route.cpp: Expected: (took) < (1000u)' \
+  '  if (gnio_budget_pressed(h->budget)
+      || start_timer' \
+  '  if (start_timer'
+
+# What lingered stays counted as lingering.
+plant hop-linger-not-counted-off src/dial/hop.c testDial_route \
+  'DialRoute.WhatLingersIsBoundedAndCounted' \
+  'assert: tests/unit/test_dial_route.cpp: Value of: gnio_budget_linger_begin(budget, 262144)' \
+  '  gnio_budget_linger_end(h->budget, h->linger_bytes);
+' \
+  ''
+
+# An IPv6 address is sent as a name.
+plant socks-ipv6-as-a-name src/dial/socks5.c testDial_route \
+  'Socks5.AsksForAPlaceAtEveryCut' \
+  'assert: tests/unit/test_dial_route.cpp: s.said == std::string("050100 ") + p.asked' \
+  '(a.family == GCU_SOCKET_IPV4 || a.family == GCU_SOCKET_IPV6)' \
+  'a.family == GCU_SOCKET_IPV4'
+
+# Octets after the proxy's answer are taken for part of it.
+plant socks-rest-taken src/dial/socks5.c testDial_route \
+  'Socks5.AsksForAPlaceAtEveryCut' \
+  'assert: tests/unit/test_dial_route.cpp: s.hear(all, cut) == GNIO_HOP_OPEN' \
+  '  *out_used = at;' \
+  '  *out_used = at < len ? len : at;'
+
+# A proxy is offered a password that it cannot choose.
+plant socks-password-offer-only src/dial/socks5.c testDial_route \
+  'Socks5.SaysWhoAsks' \
+  'assert: tests/unit/test_dial_route.cpp: s.said == "05020002 01026d6506736563726574 05010003016101bb"' \
+  '  add_octet(s, hop->username_len ? 2 : 1);' \
+  '  add_octet(s, 1);'
+
+# A refused password is taken for accepted.
+plant socks-status-ignored src/dial/socks5.c testDial_route \
+  'Socks5.WhatAProxyMayNotSay' \
+  'assert: tests/unit/test_dial_route.cpp: s.hear(a.said, cut) == a.step' \
+  '    if (s->in[1] != 0) {
+      return GNIO_HOP_AUTH;
+    }
+' \
+  ''
+
+# A refused place is taken for reached.
+plant socks-reply-ignored src/dial/socks5.c testDial_route \
+  'Socks5.WhatAProxyMayNotSay' \
+  'assert: tests/unit/test_dial_route.cpp: s.hear(a.said, cut) == a.step' \
+  '  if (s->have >= 2 && s->in[1] != 0) {' \
+  '  if (s->have >= 2 && s->in[1] == 0xFF) {'
+
+# A method that was not offered is gone along with.
+plant socks-method-not-offered src/dial/socks5.c testDial_route \
+  'Socks5.WhatAProxyMayNotSay' \
+  'assert: tests/unit/test_dial_route.cpp: s.hear(a.said, cut) == a.step' \
+  '    if (!h->username_len) {
+      return GNIO_HOP_BROKEN; // It was not offered.
+    }
+' \
+  ''
+
+# A refused place is taken for reached.
+plant fuzz-tunnel-step src/dial/socks5.c fuzz-replay \
+  'step' \
+  'assert: fuzz_net_tunnel: invariant: step' \
+  '  if (s->have >= 2 && s->in[1] != 0) {' \
+  '  if (s->have >= 2 && s->in[1] == 0xFF) {'
+
+# Octets after the proxy's answer are taken for part of it.
+plant fuzz-tunnel-used src/dial/socks5.c fuzz-replay \
+  'step' \
+  'assert: fuzz_net_tunnel: invariant: step' \
+  '  *out_used = at;' \
+  '  *out_used = at < len ? len : at;'
+
+# The proxy's reason is not told.
+plant fuzz-tunnel-reply src/dial/socks5.c fuzz-replay \
+  'reply' \
+  'assert: fuzz_net_tunnel: invariant: reply' \
+  '    s->reply = s->in[1];
+' \
+  ''
+
+# The port is sent with its octets swapped.
+plant fuzz-tunnel-said src/dial/socks5.c fuzz-replay \
+  'said' \
+  'assert: fuzz_net_tunnel: invariant: said' \
+  '  add_octet(s, (uint8_t)(s->port >> 8));
+  add_octet(s, (uint8_t)s->port);' \
+  '  add_octet(s, (uint8_t)s->port);
+  add_octet(s, (uint8_t)(s->port >> 8));'
+
+# A write says that less was taken than was.
+plant fuzz-tunnel-invented src/dial/hop.c fuzz-replay \
+  'invented' \
+  'assert: fuzz_net_tunnel: invariant: invented' \
+  '  if (r == GNIO_OK) {
+    *out_n = n;' \
+  '  if (r == GNIO_OK) {
+    *out_n = n > 1 ? n - 1 : n;'
+
+# The connection is not told that it can write again.
+plant fuzz-tunnel-lost src/dial/hop.c fuzz-replay \
+  'lost' \
+  'assert: fuzz_net_tunnel: invariant: lost' \
+  '    (void)gnio_conn_writable(h->out);
+  }
+  leave(h);
+}
+
+static void in_end' \
+  '    (void)0;
+  }
+  leave(h);
+}
+
+static void in_end'
+
+# The end of the stream waits for a turn that does not come.
+plant fuzz-tunnel-end-lost src/dial/hop.c fuzz-replay \
+  'lost' \
+  'assert: fuzz_net_tunnel: invariant: lost' \
+  '  gnio_conn_finish_now(h->in);' \
+  '  (void)gnio_conn_shutdown_write(h->in);'
+
+# What the connection did not read at once is dropped.
+plant fuzz-tunnel-early-end src/dial/hop.c fuzz-replay \
+  'order' \
+  'assert: fuzz_net_tunnel: invariant: order' \
+  '  if (len > 0 && h->phase == CARRYING' \
+  '  if (len > 0 && !h->loop) {
+      len = 0;
+    }
+    if (len > 0 && h->phase == CARRYING'
+
+# The hop is not freed when its connection to the proxy is gone.
+plant fuzz-tunnel-freed src/dial/hop.c fuzz-replay \
+  'freed' \
+  'assert: fuzz_net_tunnel: invariant: freed' \
+  '  if (h->phase == CLOSING) {
+    drop_in(h);
+    done(h);
+  }
+  leave(h);
+}
+
+// ---- For' \
+  '  if (h->phase == CLOSING) {
+    drop_in(h);
+  }
+  leave(h);
+}
+
+// ---- For'
 
 # ---- Run what was queued above ---------------------------------------------------
 

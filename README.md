@@ -13,7 +13,7 @@ yourself. It is written in C17, works from C++, and is part of the
 > [Ghoti.io HTTP Server](https://github.com/Ghoti-io/http-server), which is built
 > on this library.
 
-**Net is not finished.** It cannot yet connect through a proxy or use UDP. The rest of this page works today.
+**Net is not finished.** It cannot yet use UDP. The rest of this page works today.
 
 **Contents:** [A first look](#a-first-look) · [Get it](#get-it) · [What's in the box](#whats-in-the-box) · [A client](#a-client) · [TLS](#tls) · [Good to know](#good-to-know) · [Learn more](#learn-more) · [Platforms](#platforms-and-status) · [Working on Net](#working-on-net)
 
@@ -140,6 +140,7 @@ the header you need.
 | Take over sockets from systemd | [`inherit.h`](include/ghoti.io/net/inherit.h) | `gnio_inherited_from_environment()` |
 | Count and log connections | [`server.h`](include/ghoti.io/net/server.h), [`observe.h`](include/ghoti.io/net/observe.h) | `gnio_server_stats()`, `GNIO_EndHook` |
 | Choose which addresses a dial may reach | [`address.h`](include/ghoti.io/net/address.h), [`resolve.h`](include/ghoti.io/net/resolve.h) | `gnio_address_allowed()`, `gnio_resolver_judged()` |
+| Connect through SOCKS5 proxies, or ones I ask in my own way | [`route.h`](include/ghoti.io/net/route.h) | `gnio_route_create()`, `route` in `GNIO_DialOptions` |
 | Look names up my own way | [`resolve.h`](include/ghoti.io/net/resolve.h) | `GNIO_Resolver` |
 | Test my protocol with no network and no waiting | [`script.h`](include/ghoti.io/net/script.h), [`clock.h`](include/ghoti.io/net/clock.h) | `GNIO_Script`, `GNIO_VirtualClock` |
 
@@ -297,10 +298,7 @@ For the full reference, run `make docs` and open `docs/html/index.html`.
 Net has not had its first release, so its API can still change. Its TLS is tested
 against OpenSSL and GnuTLS, as a server and as a client.
 
-Not included:
-
-- Connecting through a SOCKS5 or HTTP proxy.
-- UDP.
+Not included: UDP.
 
 | Platform | State |
 | --- | --- |

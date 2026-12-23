@@ -281,8 +281,8 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 # The fuzz harnesses: tests/fuzz/fuzz_net_stream.cpp runs a connection and the
 # toy line protocol against a peer whose every action comes from the input,
 # tests/fuzz/fuzz_net_proxy.cpp the PROXY header parser over the first
-# bytes of a connection, and tests/fuzz/fuzz_net_pool.cpp two connection pools
-# against a model. `make fuzz` is a campaign, not a gate: it needs
+# bytes of a connection, tests/fuzz/fuzz_net_pool.cpp two connection pools
+# against a model, and tests/fuzz/fuzz_net_tunnel.cpp the way through a proxy. `make fuzz` is a campaign, not a gate: it needs
 # clang. `fuzz-replay`, which feeds each committed corpus through its harness
 # built with the ordinary compiler, is the gate.
 #
@@ -1012,8 +1012,9 @@ $(eval $(call fuzz-rule,fuzz_net_stream,net-stream,net_stream))
 $(eval $(call fuzz-rule,fuzz_net_proxy,net-proxy,net_proxy))
 $(eval $(call fuzz-rule,fuzz_net_tls,net-tls,net_tls))
 $(eval $(call fuzz-rule,fuzz_net_pool,net-pool,net_pool))
+$(eval $(call fuzz-rule,fuzz_net_tunnel,net-tunnel,net_tunnel))
 
-fuzz: fuzz-run-net-stream fuzz-run-net-proxy fuzz-run-net-tls fuzz-run-net-pool ## Build and run every fuzzer for $(FUZZ_TIME) seconds each
+fuzz: fuzz-run-net-stream fuzz-run-net-proxy fuzz-run-net-tls fuzz-run-net-pool fuzz-run-net-tunnel ## Build and run every fuzzer for $(FUZZ_TIME) seconds each
 
 # One harness with an overflow in it, built with the flags the fuzzers use, has
 # to exit nonzero, and the same without it to exit 0: a gate that fails for

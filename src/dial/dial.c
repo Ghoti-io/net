@@ -45,6 +45,7 @@
 #include "../server/dialed.h"
 #include "../tls/tls_internal.h"
 #include "connector_internal.h"
+#include "hop_internal.h"
 #include "lookup_internal.h"
 #include "../conn/conn_internal.h"
 #include "../observe/counter_internal.h"
@@ -56,8 +57,7 @@
  *  holds fewer attempts than this at the recommended stagger. */
 #define MAX_ADDRESSES 128 // of each family
 #define MAX_ENTRIES (2 * MAX_ADDRESSES)
-/** A name without its trailing dot (RFC 1035, section 2.3.4). */
-#define MAX_NAME 253
+#define MAX_NAME GNIO_NAME_MAX
 /** RFC 8305, section 5: "MUST NOT be started within 10 milliseconds". */
 #define MIN_ATTEMPT_GAP_MS 10
 #define MIN_ATTEMPT_DELAY_MS 10
@@ -146,6 +146,15 @@ struct GNIO_Dial {
   GNIO_DialFailure last_failure;
   bool lost;    // addresses there was no memory to keep, or to try
   bool stalled; // no memory to start an attempt
+
+  // The route, once its first proxy is connected to.
+  char dest[MAX_NAME + 1]; // what the last is asked for
+  uint16_t dest_port;
+  bool walking;
+  size_t hop_at;      // the proxy that is asked
+  GNIO_HopLink * hop; // it, until it is open
+  GCU_Socket_Address peer;
+  GCU_Socket_Address local;
 
   bool canceled;
   bool done;
@@ -272,6 +281,16 @@ const char * gnio_dial_failure_string(GNIO_DialFailure failure) {
     return "local";
   case GNIO_DIAL_NOT_ALLOWED:
     return "not allowed";
+  case GNIO_DIAL_HOP_REFUSED:
+    return "proxy refused";
+  case GNIO_DIAL_HOP_AUTH:
+    return "proxy authentication";
+  case GNIO_DIAL_HOP_FAILED:
+    return "proxy failed";
+  case GNIO_DIAL_HOP_TLS:
+    return "proxy TLS";
+  case GNIO_DIAL_HOP_DEADLINE:
+    return "proxy deadline";
   case GNIO_DIAL_FAILURE_COUNT:
     break;
   }
@@ -358,6 +377,17 @@ static GNIO_Result parse_name(const char * name, size_t len, uint16_t port,
                                                           : GNIO_OK;
 }
 
+GNIO_Result gnio_dial_name_host(
+    const char * name, size_t len, uint16_t port, char * host) {
+  Name n;
+  GNIO_Result r = parse_name(name, len, port, &n);
+  if (r == GNIO_OK) {
+    memcpy(host, n.host, n.host_len);
+    host[n.host_len] = 0;
+  }
+  return r;
+}
+
 /* ---- The dialer ----------------------------------------------------------- */
 
 void gnio_dialer_config_default(GNIO_DialerConfig * config) {
@@ -388,7 +418,7 @@ static bool policy_ok(const GNIO_AddressPolicy * policy, size_t count) {
 
 static bool settings_ok(const GNIO_Limits * l, const GNIO_Timeouts * t) {
   return l->hold_bytes && l->max_output_bytes && l->max_dial_lookups
-      && l->first_address_family_count && t->dial_ms
+      && l->first_address_family_count && t->dial_ms && t->hop_ms
       && t->connection_attempt_delay_ms >= MIN_ATTEMPT_DELAY_MS
       && t->connection_attempt_delay_ms <= MAX_ATTEMPT_DELAY_MS
       && t->resolution_delay_ms <= t->dial_ms;
@@ -790,16 +820,21 @@ static uint64_t attempt_due(const GNIO_Dial * d) {
 
 /* ---- The outcome ----------------------------------------------------------- */
 
+static void drop_hop(GNIO_Dial * d) {
+  GNIO_HopLink * hop = d->hop;
+  d->hop = NULL;
+  gnio_hop_drop(hop);
+}
+
 /* Whether some of what there was to try never was, for want of memory: what
  * the rest failed with then says nothing of it. */
 static bool starved(const GNIO_Dial * d) {
-  return d->stalled || d->lost || d->status[V6] == GNIO_RESOLVE_OOM
+  return d->walking ? false : d->stalled || d->lost || d->status[V6] == GNIO_RESOLVE_OOM
       || d->status[V4] == GNIO_RESOLVE_OOM;
 }
 
 static void finish(GNIO_Dial * d, GNIO_Result result,
-    GNIO_DialFailure failure, GNIO_Conn * conn,
-    const GCU_Socket_Address * peer) {
+    GNIO_DialFailure failure, GNIO_Conn * conn) {
   GNIO_Dialer * dialer = d->dialer;
   d->done = true;
   cancel_lookup(d);
@@ -814,8 +849,18 @@ static void finish(GNIO_Dial * d, GNIO_Result result,
   report.os_error = result == GNIO_OK ? 0 : d->last_error;
   report.attempts = d->attempt_number;
   report.duration_ms = now_ms(dialer) - d->started_ms;
-  if (peer) {
-    report.peer = *peer;
+  report.peer = d->peer;
+  if (d->options.route && result != GNIO_OK) {
+    report.hop = d->hop_at + 1;
+  }
+  if (d->hop) {
+    GNIO_HopReport hop;
+    gnio_hop_report(d->hop, &hop);
+    report.hop_reply = hop.reply;
+    report.hop_state = hop.state;
+    report.hop_tls_failure = hop.tls_failure;
+    report.hop_tls_alert = hop.tls_alert;
+    report.hop_tls_peer_alert = hop.tls_peer_alert;
   }
   if (result == GNIO_OK) {
     COUNT(dialer, connected);
@@ -823,18 +868,20 @@ static void finish(GNIO_Dial * d, GNIO_Result result,
     COUNT(dialer, failures[failure]);
   }
   d->options.on_dialed(d->options.user, d, result, conn, &report);
+  drop_hop(d);
 }
 
-/* The winning attempt's connection, started and handed over. */
-static void succeed(GNIO_Dial * d, GNIO_Attempt * a) {
+/* The connection over @p transport, which is taken, started and handed over. */
+static void hand_over(GNIO_Dial * d, const GNIO_Transport * transport) {
   GNIO_Dialer * dialer = d->dialer;
   GNIO_Conn * conn = NULL;
   GNIO_Result r = gnio_conn_create(dialer->alloc, &dialer->limits,
-      &a->transport, dialer->clock, &d->options.handler, d->options.ctx,
+      transport, dialer->clock, &d->options.handler, d->options.ctx,
       &conn);
   if (r != GNIO_OK) {
-    close_unused(a);
-    finish(d, r, GNIO_DIAL_NONE, NULL, NULL);
+    // Nothing was cut short, so it is closed in order.
+    transport->close(transport->ctx, false);
+    finish(d, r, GNIO_DIAL_NONE, NULL);
     return;
   }
   GNIO_ConnObserver o;
@@ -842,22 +889,25 @@ static void succeed(GNIO_Dial * d, GNIO_Attempt * a) {
   o.counters = &dialer->shared->conns;
   o.hook = dialer->end_hook;
   o.dialed = true;
-  o.info.peer = a->address;
-  o.info.local = a->local;
-  o.info.socket_peer = a->address;
-  o.info.socket_local = a->local;
+  if (!d->options.route) {
+    // Where a proxy connected to is not known.
+    o.info.peer = d->peer;
+    o.info.local = d->local;
+  }
+  o.info.socket_peer = d->peer;
+  o.info.socket_local = d->local;
   o.release = shared_release;
   o.owner = dialer->shared;
   (void)gcu_atomic_fetch_add_u32(&dialer->shared->refs, 1);
   gnio_conn_set_observer(conn, &o);
-  r = gnio_link_attach(&a->transport, conn, &dialer->limits,
+  r = gnio_link_attach(transport, conn, &dialer->limits,
       dialer->timeouts.handshake_ms, dialer->clock, dialer->budget);
-  a->transport.close = NULL; // the connection's now
   if (r != GNIO_OK) {
     gnio_conn_destroy(conn);
-    finish(d, r, GNIO_DIAL_NONE, NULL, NULL);
+    finish(d, r, GNIO_DIAL_NONE, NULL);
     return;
   }
+  gnio_hop_attach(transport, conn, dialer->timeouts.handshake_ms);
   // Held until on_dialed returns: on_open may destroy it.
   gnio_conn_hold(conn);
   if (d->options.tls) {
@@ -880,9 +930,90 @@ static void succeed(GNIO_Dial * d, GNIO_Attempt * a) {
     gnio_conn_unhold(conn);
     return;
   }
-  GCU_Socket_Address peer = a->address;
-  finish(d, GNIO_OK, GNIO_DIAL_NONE, conn, &peer);
+  finish(d, GNIO_OK, GNIO_DIAL_NONE, conn);
   gnio_conn_unhold(conn);
+}
+
+/* ---- The route ------------------------------------------------------------- */
+
+static void hop_changed(void * ctx) {
+  advance(ctx);
+}
+
+/* Ask the proxy at `hop_at` for what comes after it, over @p transport, which is
+ * taken. */
+static void begin_hop(GNIO_Dial * d, const GNIO_Transport * transport) {
+  GNIO_Dialer * dialer = d->dialer;
+  const GNIO_Route * route = d->options.route;
+  const bool last = d->hop_at + 1 == route->count;
+  GNIO_HopConfig config;
+  memset(&config, 0, sizeof config);
+  config.alloc = dialer->alloc;
+  config.limits = &dialer->limits;
+  config.clock = dialer->clock;
+  config.budget = dialer->budget;
+  config.loop = d->loop;
+  config.hop_ms = dialer->timeouts.hop_ms;
+  config.route = route;
+  config.hop = &route->hops[d->hop_at];
+  config.host =
+      last ? d->dest : route->hops[d->hop_at + 1].host;
+  config.port = last ? d->dest_port : route->hops[d->hop_at + 1].port;
+  config.changed = hop_changed;
+  config.ctx = d;
+  const GNIO_Result r = gnio_hop_begin(&config, transport, &d->hop);
+  if (r != GNIO_OK) {
+    finish(d, r, GNIO_DIAL_NONE, NULL);
+  } else if (d->canceled) {
+    drop_hop(d); // from inside the exchange, which gnio_dial_cancel() did not see
+  }
+}
+
+/* Go on where a proxy has answered. */
+static void walk(GNIO_Dial * d) {
+  while (!d->done && !d->canceled) {
+    if (!d->loop) {
+      gnio_hop_tick(d->hop);
+      if (d->canceled) {
+        return;
+      }
+    }
+    GNIO_HopReport report;
+    gnio_hop_report(d->hop, &report);
+    if (report.step == GNIO_HOP_MORE) {
+      return;
+    }
+    if (report.step != GNIO_HOP_OPEN) {
+      finish(d, report.step == GNIO_HOP_OOM ? GNIO_ERR_OOM : GNIO_ERR_IO,
+          report.failure, NULL);
+      return;
+    }
+    GNIO_Transport transport;
+    gnio_hop_take(d->hop, &transport);
+    d->hop = NULL;
+    if (d->hop_at + 1 == d->options.route->count) {
+      hand_over(d, &transport);
+      return;
+    }
+    d->hop_at++;
+    begin_hop(d, &transport);
+  }
+}
+
+/* The winning attempt: what was dialed, or the first proxy. */
+static void succeed(GNIO_Dial * d, GNIO_Attempt * a) {
+  const GNIO_Transport transport = a->transport;
+  a->transport.close = NULL; // the connection's now
+  d->peer = a->address;
+  d->local = a->local;
+  if (!d->options.route) {
+    hand_over(d, &transport);
+    return;
+  }
+  d->walking = true;
+  cancel_lookup(d);
+  cancel_attempts(d);
+  begin_hop(d, &transport);
 }
 
 /* Nothing is left to try. */
@@ -901,7 +1032,7 @@ static void fail_exhausted(GNIO_Dial * d) {
             ? GNIO_DIAL_RESOLVER
             : GNIO_DIAL_NOT_FOUND;
   }
-  finish(d, GNIO_ERR_IO, f, NULL, NULL);
+  finish(d, GNIO_ERR_IO, f, NULL);
 }
 
 /* ---- Advancing ------------------------------------------------------------- */
@@ -913,7 +1044,7 @@ static void take_completions(GNIO_Dial * d, uint64_t now) {
       continue;
     }
     a->handled = true;
-    if (d->done || d->canceled) {
+    if (d->done || d->canceled || d->walking) {
       close_unused(a);
     } else if (a->result == GNIO_OK) {
       succeed(d, a);
@@ -963,7 +1094,7 @@ static bool may_attempt(GNIO_Dial * d, uint64_t now) {
 static void run(GNIO_Dial * d) {
   while (!d->done && !d->canceled) {
     if (d->not_allowed) {
-      finish(d, GNIO_ERR_IO, GNIO_DIAL_NOT_ALLOWED, NULL, NULL);
+      finish(d, GNIO_ERR_IO, GNIO_DIAL_NOT_ALLOWED, NULL);
       break;
     }
     uint64_t now = now_ms(d->dialer);
@@ -972,7 +1103,11 @@ static void run(GNIO_Dial * d) {
       break;
     }
     if (now >= d->deadline) {
-      finish(d, GNIO_ERR_IO, GNIO_DIAL_DEADLINE, NULL, NULL);
+      finish(d, GNIO_ERR_IO, GNIO_DIAL_DEADLINE, NULL);
+      break;
+    }
+    if (d->walking) {
+      walk(d);
       break;
     }
     if (d->pending && !d->stalled && may_attempt(d, now)) {
@@ -1003,7 +1138,9 @@ static uint64_t wake_of(const GNIO_Dial * d) {
   }
   uint64_t at = d->deadline;
   uint64_t next = GNIO_NEVER;
-  if (d->pending && !d->stalled) {
+  if (d->walking) {
+    next = d->hop && !d->loop ? gnio_hop_next_wakeup(d->hop) : GNIO_NEVER;
+  } else if (d->pending && !d->stalled) {
     next = d->attempting ? attempt_due(d) : d->resolution_at;
   }
   return next < at ? next : at;
@@ -1044,13 +1181,14 @@ static GCU_Loop_Result arm(GNIO_Dial * d) {
 static void schedule(GNIO_Dial * d) {
   if (arm(d) != GCU_LOOP_OK) {
     d->busy++;
-    finish(d, GNIO_ERR_OOM, GNIO_DIAL_NONE, NULL, NULL);
+    finish(d, GNIO_ERR_OOM, GNIO_DIAL_NONE, NULL);
     d->busy--;
   }
 }
 
-/* Give back the hold set_tls() took on the dial's endpoint. */
+/* Give back what set_tls() took: the dial's endpoint, and its route. */
 static void release_endpoint(GNIO_Dial * d) {
+  gnio_route_release(d->options.route);
   if (d->options.tls) {
     gnio_tls_endpoint_unhold(d->options.tls);
     gnio_tls_session_release(d->options.session);
@@ -1204,12 +1342,8 @@ void gnio_attempt_complete(GNIO_Attempt * a, GNIO_Result result, int os_error,
 
 static GNIO_Result check_options(const GNIO_DialOptions * options) {
   if (!options || !options->on_dialed || !options->handler.on_data
-      || (options->hop_count && !options->hops)
       || (options->session && !options->tls)) {
     return GNIO_ERR_INVALID;
-  }
-  if (options->hop_count) {
-    return GNIO_ERR_UNSUPPORTED;
   }
   return GNIO_OK;
 }
@@ -1256,7 +1390,7 @@ static GNIO_Dial * new_dial(GNIO_Dialer * dialer, GCU_Loop * loop,
 }
 
 /* The name TLS verifies: `host` without one trailing dot. */
-static bool tls_name(const char * host, size_t len, char * out,
+bool gnio_dial_tls_name(const char * host, size_t len, char * out,
     size_t * out_len) {
   if (len && host[len - 1] == '.') {
     len--;
@@ -1276,13 +1410,28 @@ static bool tls_name(const char * host, size_t len, char * out,
   return true;
 }
 
-/* Keep what TLS will need: the endpoint held, the name copied. */
+/* Keep what TLS and the route will need: the endpoint and the route held, the
+ * name copied. */
 static void set_tls(GNIO_Dial * d, const char * host, size_t host_len) {
+  gnio_route_retain(d->options.route);
   if (d->options.tls) {
     memcpy(d->tls_host, host, host_len + 1);
     d->tls_host_len = host_len;
     gnio_tls_endpoint_hold(d->options.tls);
     gnio_tls_session_retain(d->options.session);
+  }
+}
+
+/* Where a dial with a route goes. */
+typedef struct Dest {
+  char host[MAX_NAME + 1];
+  uint16_t port;
+} Dest;
+
+static void set_dest(GNIO_Dial * d, const Dest * dest) {
+  if (dest) {
+    memcpy(d->dest, dest->host, sizeof d->dest);
+    d->dest_port = dest->port;
   }
 }
 
@@ -1327,7 +1476,7 @@ static void discard_dial(GNIO_Dial * d) {
 static GNIO_Result dial_known(GNIO_Dialer * dialer, GCU_Loop * loop,
     const GCU_Socket_Address * addresses, size_t count,
     const GNIO_DialOptions * options, const char * host, size_t host_len,
-    GNIO_Dial ** out_dial) {
+    const Dest * dest, GNIO_Dial ** out_dial) {
   GNIO_Dial * d = new_dial(dialer, loop, options);
   if (!d) {
     return GNIO_ERR_OOM;
@@ -1344,6 +1493,7 @@ static GNIO_Result dial_known(GNIO_Dialer * dialer, GCU_Loop * loop,
     return GNIO_ERR_OOM;
   }
   set_tls(d, host, host_len);
+  set_dest(d, dest);
   GCU_Loop_Result armed = arm(d);
   if (armed != GCU_LOOP_OK) {
     discard_dial(d);
@@ -1382,10 +1532,24 @@ GNIO_Result gnio_dial_name(GNIO_Dialer * dialer, GCU_Loop * loop,
   size_t tls_host_len = 0;
   if (options->tls
       && (gnio_tls_endpoint_role(options->tls) != GTLS_ROLE_CLIENT
-          || !tls_name(options->tls_host ? options->tls_host : n.host,
+          || !gnio_dial_tls_name(
+              options->tls_host ? options->tls_host : n.host,
               options->tls_host ? options->tls_host_len : n.host_len,
               tls_host, &tls_host_len))) {
     return GNIO_ERR_INVALID;
+  }
+  Dest dest;
+  if (options->route) {
+    // From here on the name is the first proxy's.
+    memcpy(dest.host, n.host, n.host_len);
+    dest.host[n.host_len] = 0;
+    dest.port = port;
+    const GNIO_RouteHop * first = &options->route->hops[0];
+    port = first->port;
+    r = parse_name(first->name, first->name_len, port, &n);
+    if (r != GNIO_OK) {
+      return r;
+    }
   }
   r = check_pressure(dialer);
   if (r != GNIO_OK) {
@@ -1393,7 +1557,7 @@ GNIO_Result gnio_dial_name(GNIO_Dialer * dialer, GCU_Loop * loop,
   }
   if (n.literal) {
     return dial_known(dialer, loop, &n.address, 1, options, tls_host, tls_host_len,
-        out_dial);
+        options->route ? &dest : NULL, out_dial);
   }
   lock(dialer);
   if (gnio_counter_read(&dialer->counts.lookups_in_flight)
@@ -1434,6 +1598,7 @@ GNIO_Result gnio_dial_name(GNIO_Dialer * dialer, GCU_Loop * loop,
   }
   COUNT(dialer, lookups);
   set_tls(d, tls_host, tls_host_len);
+  set_dest(d, options->route ? &dest : NULL);
   d->input = true;
   GCU_Loop_Result armed = arm(d);
   if (armed != GCU_LOOP_OK) {
@@ -1461,7 +1626,7 @@ GNIO_Result gnio_dial_address(GNIO_Dialer * dialer, GCU_Loop * loop,
   if (r != GNIO_OK) {
     return r;
   }
-  if (!addresses || !count) {
+  if (!addresses || !count || options->route) {
     return GNIO_ERR_INVALID;
   }
   for (size_t i = 0; i < count; i++) {
@@ -1476,7 +1641,7 @@ GNIO_Result gnio_dial_address(GNIO_Dialer * dialer, GCU_Loop * loop,
   if (options->tls
       && (!options->tls_host
           || gnio_tls_endpoint_role(options->tls) != GTLS_ROLE_CLIENT
-          || !tls_name(options->tls_host, options->tls_host_len, tls_host,
+          || !gnio_dial_tls_name(options->tls_host, options->tls_host_len, tls_host,
               &tls_host_len))) {
     return GNIO_ERR_INVALID;
   }
@@ -1485,7 +1650,7 @@ GNIO_Result gnio_dial_address(GNIO_Dialer * dialer, GCU_Loop * loop,
     return r;
   }
   return dial_known(dialer, loop, addresses, count, options, tls_host, tls_host_len,
-        out_dial);
+        NULL, out_dial);
 }
 
 GNIO_Result gnio_dial_cancel(GNIO_Dial * d) {
@@ -1497,6 +1662,7 @@ GNIO_Result gnio_dial_cancel(GNIO_Dial * d) {
   d->busy++;
   cancel_lookup(d);
   cancel_attempts(d);
+  drop_hop(d);
   take_completions(d, now_ms(d->dialer));
   d->busy--;
   schedule(d);
@@ -1567,9 +1733,6 @@ GNIO_Result gnio_dial_pool_key(const char * scheme, const char * name,
   if (!scheme || !options) {
     return GNIO_ERR_INVALID;
   }
-  if (options->hop_count) {
-    return options->hops ? GNIO_ERR_UNSUPPORTED : GNIO_ERR_INVALID;
-  }
   Name n;
   GNIO_Result r = parse_name(name, name_len, port, &n);
   if (r != GNIO_OK) {
@@ -1579,7 +1742,7 @@ GNIO_Result gnio_dial_pool_key(const char * scheme, const char * name,
   char tls_host[MAX_NAME + 1];
   size_t tls_len = 0;
   if (options->tls
-      && !tls_name(options->tls_host ? options->tls_host : n.host,
+      && !gnio_dial_tls_name(options->tls_host ? options->tls_host : n.host,
           options->tls_host ? options->tls_host_len : n.host_len, tls_host,
           &tls_len)) {
     return GNIO_ERR_INVALID;
@@ -1587,6 +1750,7 @@ GNIO_Result gnio_dial_pool_key(const char * scheme, const char * name,
   out_key->scheme = scheme;
   out_key->port = port;
   out_key->tls = options->tls;
+  out_key->route = options->route;
   lower_copy(out_key->host, name, n.len);
   if (options->tls) {
     lower_copy(out_key->tls_host, tls_host, tls_len);
@@ -1597,6 +1761,6 @@ GNIO_Result gnio_dial_pool_key(const char * scheme, const char * name,
 bool gnio_pool_key_equal(const GNIO_PoolKey * a, const GNIO_PoolKey * b) {
   return a && b && a->scheme && b->scheme && !strcmp(a->scheme, b->scheme)
       && a->port == b->port && a->tls == b->tls
-      && a->hop_count == b->hop_count && !strcmp(a->host, b->host)
+      && gnio_route_equal(a->route, b->route) && !strcmp(a->host, b->host)
       && !strcmp(a->tls_host, b->tls_host);
 }
