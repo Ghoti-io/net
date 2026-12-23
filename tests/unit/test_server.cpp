@@ -1015,6 +1015,22 @@ struct Upload {
   }
 };
 
+// Whether this system tells that it keeps a buffer's size (Linux 5.14), and
+// whether it can be told to: an emulator may pass on only the first.
+bool size_lock(bool set) {
+  const int fd = socket(AF_INET, SOCK_STREAM, 0);
+  int which = SOCK_RCVBUF_LOCK;
+  socklen_t len = sizeof which;
+  const bool good =
+      (!set || setsockopt(fd, SOL_SOCKET, SO_BUF_LOCK, &which, len) == 0)
+      && getsockopt(fd, SOL_SOCKET, SO_BUF_LOCK, &which, &len) == 0;
+  close(fd);
+  return good;
+}
+#define NEEDS_SIZE_LOCK(set) \
+  if (!size_lock(set)) \
+  GTEST_SKIP() << "this system has no SO_BUF_LOCK"
+
 void read_all(GNIO_ServerConfig * cfg, uint64_t max_unread) {
   gnio_server_config_default(cfg);
   cfg->limits.max_unread_bytes = max_unread;
@@ -1026,6 +1042,7 @@ void read_all(GNIO_ServerConfig * cfg, uint64_t max_unread) {
 // passes. A connection that then stops reading has no more than that waiting,
 // and gets every octet when it goes on. A zeroed bound is the default.
 TEST(ServerUnread, WhatTheSystemHoldsForAPausedUploadIsBounded) {
+  NEEDS_SIZE_LOCK(false);
   GNIO_Limits defaults;
   gnio_limits_default(&defaults);
   const ReceiveSizes system;
@@ -1085,6 +1102,7 @@ TEST(ServerUnread, ASmallBoundHoldsFromTheStart) {
 // A size that is within the bound and past half of it is kept as it is. Set, it
 // would be the bound, or what net.core.rmem_max leaves of it.
 TEST(ServerUnread, ASizeNearTheBoundIsKept) {
+  NEEDS_SIZE_LOCK(true);
   Fixture f;
   GNIO_ServerConfig cfg;
   read_all(&cfg, uint64_t{1} << 31);
@@ -1121,6 +1139,7 @@ TEST(ServerUnread, AChangedBoundIsANewConnections) {
 // A value past INT32_MAX leaves the system's own limits, which also shows that
 // the client of these tests makes a buffer grow past a bound.
 TEST(ServerUnread, ABoundPastTheOptionsLeavesTheSystemsOwn) {
+  NEEDS_SIZE_LOCK(false);
   const ReceiveSizes system;
   if (system.most < 4 * MiB) {
     GTEST_SKIP() << "tcp_rmem lets a receive buffer grow to " << system.most
