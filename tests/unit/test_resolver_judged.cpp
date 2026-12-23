@@ -77,7 +77,8 @@ TEST(ResolverJudged, AZeroRuleRefusesLoopback) {
   ASSERT_EQ(w.make(0), GNIO_OK);
   Outcome * out = w.resolve();
   EXPECT_EQ(out->result, GNIO_ERR_IO);
-  EXPECT_EQ(out->report.failure, GNIO_DIAL_RESOLVER);
+  EXPECT_EQ(out->report.failure, GNIO_DIAL_NOT_ALLOWED);
+  EXPECT_STREQ(gnio_dial_failure_string(out->report.failure), "not allowed");
   EXPECT_EQ(w.attempts(), "");
 }
 
@@ -188,6 +189,84 @@ TEST(ResolverJudged, AFailureIsPassedOnAsItWas) {
   w.answer(3, GCU_SOCKET_IPV4, {}, true, GNIO_RESOLVE_NOT_FOUND);
   ASSERT_EQ(w.make(0), GNIO_OK);
   EXPECT_EQ(w.resolve()->report.failure, GNIO_DIAL_NOT_FOUND);
+}
+
+namespace {
+
+// Dials with a rule of their own, over a resolver that judges nothing.
+struct Ruled : World {
+  GNIO_AddressRule own{};
+  Ruled() { rule = &own; }
+
+  Outcome * finish(Outcome * out) {
+    own.allow = GNIO_ADDRESS_ALL; // it was copied
+    run(now() + 60000);
+    own.allow = 0;
+    EXPECT_EQ(out->calls, 1);
+    return out;
+  }
+};
+
+} // namespace
+
+TEST(DialRule, ANameWithOneAddressItRefusesIsRefusedWhole) {
+  for (const bool v6_first : {true, false}) {
+    Ruled w;
+    w.v6(v6_first ? 0 : 9, {"2606:4700::1111"}, !v6_first);
+    w.v4(5, {PRIVATE}, v6_first);
+    (void)w.plan("2606:4700::1111", 1);
+    ASSERT_EQ(w.create(), GNIO_OK);
+    Outcome * out = w.finish(w.dial("host.example"));
+    EXPECT_EQ(out->result, GNIO_ERR_IO);
+    EXPECT_EQ(out->report.failure, GNIO_DIAL_NOT_ALLOWED);
+    EXPECT_EQ(w.attempts(), "") << "IPv6 first: " << v6_first;
+  }
+}
+
+TEST(DialRule, WhatItAllowsIsConnectedToAndWithoutOneNothingIsJudged) {
+  for (const bool ruled : {true, false}) {
+    Ruled w;
+    w.v4(5, {PRIVATE}, true);
+    (void)w.plan(PRIVATE, 1);
+    ASSERT_EQ(w.create(), GNIO_OK);
+    w.own.allow = GNIO_ADDRESS_PRIVATE;
+    if (!ruled) {
+      w.rule = nullptr;
+    }
+    EXPECT_EQ(w.finish(w.dial("host.example"))->result, GNIO_OK) << ruled;
+    EXPECT_EQ(w.attempts(), "10.0.0.1@5") << ruled;
+  }
+}
+
+TEST(DialRule, AnAddressThatIsNotLookedUpIsJudgedToo) {
+  Ruled w;
+  for (int i = 0; i < 3; i++) {
+    (void)w.plan(LOOPBACK, 1);
+  }
+  ASSERT_EQ(w.create(), GNIO_OK);
+  Outcome * literal = w.finish(w.dial(LOOPBACK));
+  EXPECT_EQ(literal->result, GNIO_ERR_IO);
+  EXPECT_EQ(literal->report.failure, GNIO_DIAL_NOT_ALLOWED);
+  // A public one in front changes nothing.
+  Outcome * listed =
+      w.finish(w.dial_addresses({"192.31.196.1", LOOPBACK}));
+  EXPECT_EQ(listed->report.failure, GNIO_DIAL_NOT_ALLOWED);
+  EXPECT_EQ(w.attempts(), "");
+  w.own.allow = GNIO_ADDRESS_LOOPBACK;
+  EXPECT_EQ(w.finish(w.dial(LOOPBACK))->result, GNIO_OK);
+}
+
+TEST(DialRule, ACanceledDialWithdrawsItsLookup) {
+  Ruled w;
+  w.v4(50, {LOOPBACK}, true);
+  ASSERT_EQ(w.create(), GNIO_OK);
+  Outcome * out = w.dial("a.test");
+  EXPECT_EQ(gnio_dial_cancel(out->dial), GNIO_OK);
+  out->dial = nullptr;
+  EXPECT_EQ(w.resolver().cancels, 1u);
+  EXPECT_EQ(gnio_dialer_outstanding(w.dialer), 0u);
+  w.run(60000);
+  EXPECT_EQ(out->calls, 0);
 }
 
 TEST(ResolverJudged, ALookupTheInnerResolverRefusesIsRefused) {

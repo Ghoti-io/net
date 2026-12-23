@@ -38,6 +38,7 @@
 #include <ghoti.io/cutil/mutex.h>
 #include <ghoti.io/cutil/once.h>
 #include <ghoti.io/cutil/tls.h>
+#include <ghoti.io/net/address.h>
 #include <ghoti.io/net/dial.h>
 #include <ghoti.io/net/script.h>
 
@@ -109,6 +110,9 @@ struct GNIO_Dial {
   GCU_Loop * loop;
   GNIO_DialOptions options;
 
+  GNIO_Resolver resolver; // the dialer's, or `judge` over it
+  GNIO_Judge judge;       // with options.address_rule
+  bool not_allowed;       // an address given is one the rule does not allow
   GNIO_Lookup lookup;
   bool answered[2];
   GNIO_ResolveStatus status[2];
@@ -266,6 +270,8 @@ const char * gnio_dial_failure_string(GNIO_DialFailure failure) {
     return "resolver";
   case GNIO_DIAL_LOCAL:
     return "local";
+  case GNIO_DIAL_NOT_ALLOWED:
+    return "not allowed";
   case GNIO_DIAL_FAILURE_COUNT:
     break;
   }
@@ -726,7 +732,7 @@ static void cancel_lookup(GNIO_Dial * d) {
   unlock(dialer);
   Mark m;
   mark_enter(&m, dialer);
-  dialer->resolver.cancel(dialer->resolver.ctx, &d->lookup);
+  d->resolver.cancel(d->resolver.ctx, &d->lookup);
   mark_leave(&m);
 }
 
@@ -886,7 +892,9 @@ static void fail_exhausted(GNIO_Dial * d) {
     GNIO_ResolveStatus a = d->status[V6];
     GNIO_ResolveStatus b = d->status[V4];
     d->last_error = d->resolve_error;
-    f = a == GNIO_RESOLVE_TRY_AGAIN || b == GNIO_RESOLVE_TRY_AGAIN
+    f = a == GNIO_RESOLVE_NOT_ALLOWED || b == GNIO_RESOLVE_NOT_ALLOWED
+        ? GNIO_DIAL_NOT_ALLOWED
+        : a == GNIO_RESOLVE_TRY_AGAIN || b == GNIO_RESOLVE_TRY_AGAIN
         ? GNIO_DIAL_TRY_AGAIN
         : a == GNIO_RESOLVE_FAILED || b == GNIO_RESOLVE_FAILED
             ? GNIO_DIAL_RESOLVER
@@ -953,6 +961,10 @@ static bool may_attempt(GNIO_Dial * d, uint64_t now) {
 /* One pass over everything due. */
 static void run(GNIO_Dial * d) {
   while (!d->done && !d->canceled) {
+    if (d->not_allowed) {
+      finish(d, GNIO_ERR_IO, GNIO_DIAL_NOT_ALLOWED, NULL, NULL);
+      break;
+    }
     uint64_t now = now_ms(d->dialer);
     take_completions(d, now);
     if (d->done || d->canceled) {
@@ -1218,6 +1230,16 @@ static GNIO_Dial * new_dial(GNIO_Dialer * dialer, GCU_Loop * loop,
   d->options = *options;
   d->options.tls_host = NULL; // copied by set_tls()
   d->options.tls_host_len = 0;
+  d->resolver = dialer->resolver;
+  if (options->address_rule) {
+    d->options.address_rule = &d->judge.rule;
+    d->judge.rule = *options->address_rule;
+    d->judge.alloc = dialer->alloc;
+    d->judge.inner = dialer->resolver;
+    d->resolver.ctx = &d->judge;
+    d->resolver.start = gnio_judge_start;
+    d->resolver.cancel = gnio_judge_cancel;
+  }
   d->lookup.dial = d;
   d->last_family = V4; // the first is chosen by the order, not by this
   d->started_ms = now_ms(dialer);
@@ -1307,6 +1329,11 @@ static GNIO_Result dial_known(GNIO_Dialer * dialer, GCU_Loop * loop,
     return GNIO_ERR_OOM;
   }
   d->by_address = true;
+  for (size_t i = 0; d->options.address_rule && i < count; i++) {
+    if (!gnio_address_allowed(d->options.address_rule, &addresses[i])) {
+      d->not_allowed = true;
+    }
+  }
   add_addresses(d, addresses, count);
   if (d->lost) {
     free_new_dial(d);
@@ -1385,7 +1412,7 @@ GNIO_Result gnio_dial_name(GNIO_Dialer * dialer, GCU_Loop * loop,
   d->busy = 1;
   Mark m;
   mark_enter(&m, dialer);
-  r = dialer->resolver.start(dialer->resolver.ctx, &d->lookup, loop, n.host,
+  r = d->resolver.start(d->resolver.ctx, &d->lookup, loop, n.host,
       n.host_len, port);
   mark_leave(&m);
   d->busy = 0;

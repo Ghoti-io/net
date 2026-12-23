@@ -43,17 +43,17 @@
 
 enum { V6, V4 };
 
-typedef struct Judge {
-  const GNIO_Allocator * alloc;
-  GNIO_Resolver inner;
+// The resolver gnio_resolver_judged() makes.
+typedef struct JudgeResolver {
+  GNIO_Judge judge; // first: its address is the resolver's `ctx`
   bool own_inner;
-  GNIO_AddressRule rule;
-} Judge;
+} JudgeResolver;
 
 typedef struct Judged {
   GNIO_Lookup asked;    // what the inner resolver answers
   GNIO_Lookup * lookup; // the dialer's
-  Judge * judge;
+  GNIO_Judge * judge;           // gone once `over`
+  const GNIO_Allocator * alloc; // outlives it
   GNIO_ResolveStatus status[2];
   int os_error[2];
   GCU_Socket_Address * addresses[2];
@@ -65,7 +65,7 @@ typedef struct Judged {
 } Judged;
 
 static void free_judged(Judged * j) {
-  const GNIO_Allocator * a = j->judge->alloc;
+  const GNIO_Allocator * a = j->alloc;
   for (int f = V6; f <= V4; f++) {
     if (j->addresses[f]) {
       a->free_fn(a->ctx, j->addresses[f]);
@@ -96,7 +96,7 @@ static void take(Judged * j, int f, const GNIO_ResolveAnswer * answer) {
   if (j->status[f] == GNIO_RESOLVE_OOM) {
     return;
   }
-  const GNIO_Allocator * a = j->judge->alloc;
+  const GNIO_Allocator * a = j->alloc;
   const size_t most = SIZE_MAX / sizeof(GCU_Socket_Address);
   GCU_Socket_Address * grown = NULL;
   if (answer->count <= most - j->count[f]) {
@@ -141,7 +141,7 @@ static void deliver(Judged * j) {
   for (int f = V6; f <= V4; f++) {
     const bool last = f == V4;
     if (j->refused) {
-      tell(j, f, GNIO_RESOLVE_FAILED, 0, last);
+      tell(j, f, GNIO_RESOLVE_NOT_ALLOWED, 0, last);
     } else if (j->status[f] != GNIO_RESOLVE_OK && j->count[f]) {
       // Part of the family came before what failed.
       tell(j, f, GNIO_RESOLVE_OK, 0, false);
@@ -167,15 +167,16 @@ static void relay(void * relay_ctx, const GNIO_ResolveAnswer * answer) {
   }
 }
 
-static GNIO_Result start(void * ctx, GNIO_Lookup * lookup, GCU_Loop * loop,
+GNIO_Result gnio_judge_start(void * ctx, GNIO_Lookup * lookup, GCU_Loop * loop,
     const char * name, size_t name_len, uint16_t port) {
-  Judge * s = ctx;
+  GNIO_Judge * s = ctx;
   Judged * j = s->alloc->malloc_fn(s->alloc->ctx, sizeof *j);
   if (!j) {
     return GNIO_ERR_OOM;
   }
   memset(j, 0, sizeof *j);
   j->judge = s;
+  j->alloc = s->alloc;
   j->lookup = lookup;
   j->asked.relay = relay;
   j->asked.relay_ctx = j;
@@ -194,8 +195,8 @@ static GNIO_Result start(void * ctx, GNIO_Lookup * lookup, GCU_Loop * loop,
   return r;
 }
 
-static void cancel(void * ctx, GNIO_Lookup * lookup) {
-  Judge * s = ctx;
+void gnio_judge_cancel(void * ctx, GNIO_Lookup * lookup) {
+  GNIO_Judge * s = ctx;
   Judged * j = gnio_lookup_data(lookup);
   j->over = true;
   if (j->asked.live) {
@@ -206,11 +207,11 @@ static void cancel(void * ctx, GNIO_Lookup * lookup) {
 }
 
 static void destroy(void * ctx) {
-  Judge * s = ctx;
-  if (s->own_inner && s->inner.destroy) {
-    s->inner.destroy(s->inner.ctx);
+  JudgeResolver * s = ctx;
+  if (s->own_inner && s->judge.inner.destroy) {
+    s->judge.inner.destroy(s->judge.inner.ctx);
   }
-  s->alloc->free_fn(s->alloc->ctx, s);
+  s->judge.alloc->free_fn(s->judge.alloc->ctx, s);
 }
 
 GNIO_Result gnio_resolver_judged(const GNIO_Allocator * allocator,
@@ -220,29 +221,29 @@ GNIO_Result gnio_resolver_judged(const GNIO_Allocator * allocator,
     return GNIO_ERR_INVALID;
   }
   const GNIO_Allocator * a = allocator ? allocator : gnio_allocator_default();
-  Judge * s = a->malloc_fn(a->ctx, sizeof *s);
+  JudgeResolver * s = a->malloc_fn(a->ctx, sizeof *s);
   if (!s) {
     return GNIO_ERR_OOM;
   }
   memset(s, 0, sizeof *s);
-  s->alloc = a;
+  s->judge.alloc = a;
   s->own_inner = own_inner;
   if (rule) {
-    s->rule = *rule;
+    s->judge.rule = *rule;
   }
   if (inner) {
-    s->inner = *inner;
+    s->judge.inner = *inner;
   } else {
     s->own_inner = true;
-    GNIO_Result r = gnio_resolver_system(a, NULL, &s->inner);
+    GNIO_Result r = gnio_resolver_system(a, NULL, &s->judge.inner);
     if (r != GNIO_OK) {
       a->free_fn(a->ctx, s);
       return r;
     }
   }
   out_resolver->ctx = s;
-  out_resolver->start = start;
-  out_resolver->cancel = cancel;
+  out_resolver->start = gnio_judge_start;
+  out_resolver->cancel = gnio_judge_cancel;
   out_resolver->destroy = destroy;
   return GNIO_OK;
 }

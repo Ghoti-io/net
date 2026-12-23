@@ -57,6 +57,8 @@ typedef enum GNIO_ResolveStatus {
   GNIO_RESOLVE_TRY_AGAIN, ///< A temporary failure.
   GNIO_RESOLVE_FAILED,    ///< The resolver failed.
   GNIO_RESOLVE_OOM,       ///< The resolver had no memory.
+  /** It was answered, with an address a rule does not allow (address.h). */
+  GNIO_RESOLVE_NOT_ALLOWED,
 } GNIO_ResolveStatus;
 
 /** @brief One family's answer, or part of it. */
@@ -152,7 +154,7 @@ GNIO_API GNIO_Result gnio_resolver_system(const GNIO_Allocator * allocator,
  *
  * Each address of each family is judged. Nothing is passed on until the last
  * answer is in, and then a name with one address the rule refuses fails whole,
- * as ::GNIO_RESOLVE_FAILED for both families with no system error: such a name
+ * as ::GNIO_RESOLVE_NOT_ALLOWED for both families: such a name
  * may be meant to be tried until the refused address is the one connected to.
  * Waiting for both families gives up the head start RFC 8305 allows the first
  * to answer. An SVCB or HTTPS record set is not passed on, since its address
@@ -160,7 +162,8 @@ GNIO_API GNIO_Result gnio_resolver_system(const GNIO_Allocator * allocator,
  *
  * It judges names. A dialer never asks a resolver about an IP literal, or about
  * the addresses of gnio_dial_address(): ask gnio_address_allowed() before
- * dialing one.
+ * dialing one, or give the dial its own rule
+ * (::GNIO_DialOptions.address_rule), which judges all three.
  *
  * @param allocator Allocates its records, and those of the system's resolver
  *        when it makes one; NULL is gnio_allocator_default().

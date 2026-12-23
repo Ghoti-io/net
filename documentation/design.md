@@ -1959,7 +1959,12 @@ an ordinary name, and dialed often enough it would get what it is after. The
 cost is that IPv6 gets no head start over a slow IPv4 answer (RFC 8305, section
 3). The dialer connects to the addresses it is given and does not look the name
 up again, so what was judged is what is connected to. A dial to an IP literal or
-by address asks no resolver, so its caller asks `gnio_address_allowed`. No rule
+by address asks no resolver, so its caller asks `gnio_address_allowed`. A dial
+may instead carry a rule of its own (`GNIO_DialOptions.address_rule`), for a
+program that sends some requests anywhere and others to public addresses only:
+the same judge stands between that dial and the dialer's resolver, and literals
+and given addresses are judged with it. Either way the outcome is
+`GNIO_DIAL_NOT_ALLOWED`, kept apart from a resolver that failed. No rule
 is applied unless a caller sets one: most programs dial names their operator
 chose.
 
@@ -2568,6 +2573,9 @@ rules out:
 | `address-6to4-unwrapped` | every 6to4 address is public | `AddressClass.AnAddressInsideAnotherIsJudgedAsTheOneItCarries` |
 | `address-rule-null-allows` | no rule allows everything | `AddressRule.AZeroRuleAllowsOnlyAPublicAddress` |
 | `address-rule-one-bit-allows-all` | a rule that allows one class allows them all | `AddressRule.EachBitAllowsItsOwnClassOnly` |
+| `dial-rule-literal-unjudged` | a literal is dialed whatever the dial's own rule says | `DialRule.AnAddressThatIsNotLookedUpIsJudgedToo` |
+| `dial-rule-name-unjudged` | a name's answers are not held to the dial's own rule | `DialRule.ANameWithOneAddressItRefusesIsRefusedWhole` |
+| `dial-rule-refusal-unnamed` | a refusal reads as a name that was not found | `ResolverJudged.AZeroRuleRefusesLoopback` |
 | `judged-address-unchecked` | the addresses of a name are not judged | `ResolverJudged.AZeroRuleRefusesLoopback` |
 | `judged-first-address-only` | only the first address of a name is judged | `ResolverJudged.AMixedNameIsRefusedWhole` |
 | `judged-one-family` | only one family is judged | `ResolverJudged.AnAddressInTheOtherFamilyRefusesTheNameToo` |

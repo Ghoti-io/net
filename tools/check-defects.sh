@@ -4633,6 +4633,28 @@ plant judged-cancel-kept src/dial/resolver_judged.c testResolver_judged \
   '    s->inner.cancel(s->inner.ctx, &j->asked);' \
   '    (void)s;'
 
+# A literal is dialed whatever the dial's own rule says.
+plant dial-rule-literal-unjudged src/dial/dial.c testResolver_judged \
+  'DialRule.AnAddressThatIsNotLookedUpIsJudgedToo' \
+  'assert: tests/unit/test_resolver_judged.cpp: literal->result == GNIO_ERR_IO' \
+  '    if (!gnio_address_allowed(d->options.address_rule, &addresses[i])) {' \
+  '    if (0) {'
+
+# The answers to a name are not held to the dial's own rule.
+plant dial-rule-name-unjudged src/dial/dial.c testResolver_judged \
+  'DialRule.ANameWithOneAddressItRefusesIsRefusedWhole' \
+  'assert: tests/unit/test_resolver_judged.cpp: out->result == GNIO_ERR_IO' \
+  '    d->resolver.start = gnio_judge_start;
+    d->resolver.cancel = gnio_judge_cancel;' \
+  '    d->resolver = dialer->resolver;'
+
+# A refusal reads as a name that was not found.
+plant dial-rule-refusal-unnamed src/dial/dial.c testResolver_judged \
+  'ResolverJudged.AZeroRuleRefusesLoopback' \
+  'assert: tests/unit/test_resolver_judged.cpp: out->report.failure == GNIO_DIAL_NOT_ALLOWED' \
+  '    f = a == GNIO_RESOLVE_NOT_ALLOWED || b == GNIO_RESOLVE_NOT_ALLOWED' \
+  '    f = false'
+
 plant conn-loop-dialed src/server/link.c testDial_loop \
   'DialLoop.ADialedConnectionKnowsTheLoopItRunsOn' \
   'assert: tests/unit/test_dial_loop.cpp: ghotiio_net_0_gnio_conn_loop(c.conn) == loop.gcu' \

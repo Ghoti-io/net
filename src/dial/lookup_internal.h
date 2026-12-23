@@ -29,10 +29,14 @@
 
 #include <ghoti.io/net/macros.h>
 
+#include <ghoti.io/net/address.h>
+#include <ghoti.io/net/allocator.h>
 #include <ghoti.io/net/dial.h>
 #include <ghoti.io/net/resolve.h>
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 struct GNIO_Lookup {
   GNIO_Dial * dial; ///< Whose lookup it is; NULL for one that is relayed.
@@ -43,5 +47,18 @@ struct GNIO_Lookup {
   void * data;      ///< gnio_lookup_set_data()'s.
   bool live;        ///< Started, and neither answered finally nor canceled.
 };
+
+/** What judges the answers of `inner`: a whole resolver's, or one dial's. */
+typedef struct GNIO_Judge {
+  const GNIO_Allocator * alloc;
+  GNIO_Resolver inner;
+  GNIO_AddressRule rule;
+} GNIO_Judge;
+
+/** ::GNIO_Resolver.start and .cancel over a ::GNIO_Judge, their `ctx`. It has to
+ *  live until the lookup was answered finally or canceled, and no longer. */
+GNIO_INTERNAL_API GNIO_Result gnio_judge_start(void * ctx, GNIO_Lookup * lookup, GCU_Loop * loop,
+    const char * name, size_t name_len, uint16_t port);
+GNIO_INTERNAL_API void gnio_judge_cancel(void * ctx, GNIO_Lookup * lookup);
 
 #endif // GHOTI_IO_GNIO_SRC_DIAL_LOOKUP_INTERNAL_H

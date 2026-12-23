@@ -367,6 +367,8 @@
 #define gnio_conn_clear_driver GHOTIIO_NET(gnio_conn_clear_driver)
 #define gnio_tls_endpoint_role GHOTIIO_NET(gnio_tls_endpoint_role)
 #define gnio_link_dialed GHOTIIO_NET(gnio_link_dialed)
+#define gnio_judge_cancel GHOTIIO_NET(gnio_judge_cancel)
+#define gnio_judge_start GHOTIIO_NET(gnio_judge_start)
 #define gnio_link_attach GHOTIIO_NET(gnio_link_attach)
 #define gnio_connector_system_create GHOTIIO_NET(gnio_connector_system_create)
 #define gnio_connector_system_destroy GHOTIIO_NET(gnio_connector_system_destroy)

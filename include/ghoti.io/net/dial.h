@@ -56,6 +56,7 @@
 
 #include <ghoti.io/cutil/loop.h>
 #include <ghoti.io/cutil/socket.h>
+#include <ghoti.io/net/address.h>
 #include <ghoti.io/net/allocator.h>
 #include <ghoti.io/net/budget.h>
 #include <ghoti.io/net/clock.h>
@@ -103,6 +104,9 @@ typedef enum GNIO_DialFailure {
    *  (descriptors spent, a family it does not have) or would not begin the
    *  connect. `os_error` says why. */
   GNIO_DIAL_LOCAL,
+  /** The name led to an address a rule does not allow, or the address dialed
+   *  is one. Nothing was connected to. */
+  GNIO_DIAL_NOT_ALLOWED,
   GNIO_DIAL_FAILURE_COUNT ///< Number of values; not itself one.
 } GNIO_DialFailure;
 
@@ -167,6 +171,16 @@ typedef struct GNIO_DialOptions {
    * dial.
    */
   uint64_t dial_ms;
+  /**
+   * Where this dial may go (address.h), or NULL for no rule; copied. Every
+   * address is judged before any is connected to, whether it was looked up,
+   * written as a literal or given to gnio_dial_address(), and one the rule does
+   * not allow fails the dial whole with ::GNIO_DIAL_NOT_ALLOWED, told like any
+   * other outcome. A name's answers are all waited for, as
+   * gnio_resolver_judged() does. A dialer whose resolver judges too applies
+   * both rules to a name.
+   */
+  const GNIO_AddressRule * address_rule;
 } GNIO_DialOptions;
 
 /**

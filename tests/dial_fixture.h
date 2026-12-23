@@ -90,6 +90,7 @@ struct World {
   GNIO_ScriptConnector * sc = nullptr;
   GNIO_Dialer * dialer = nullptr;
   GNIO_DialerConfig config;
+  const GNIO_AddressRule * rule = nullptr; // what later dials are held to
   std::deque<FakeSocket> sockets; // their addresses stay
   std::deque<Outcome> outcomes;
 
@@ -197,6 +198,7 @@ struct World {
     outcomes.emplace_back();
     GNIO_DialOptions o;
     std::memset(&o, 0, sizeof o);
+    o.address_rule = rule;
     o.handler.on_data = [](GNIO_Conn *, void *, const uint8_t *, size_t) {};
     o.user = &outcomes.back();
     o.on_dialed = [](void * user, GNIO_Dial * dial, GNIO_Result result,
