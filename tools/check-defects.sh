@@ -4467,6 +4467,142 @@ plant prefix-mapped-taken src/address/address.c testPrefix \
   '(!v4 && bits >= 96 && memcmp' \
   '(false && bits >= 96 && memcmp'
 
+# 172.16.0.0/12 is taken for 172.0.0.0/11.
+plant address-private-172 src/address/class.c testAddress \
+  'AddressClass.EveryClassOfIpv4' \
+  'assert: tests/unit/test_address.cpp: class_of(c.text) == c.cls' \
+  '(a[0] == 172 && (a[1] & 0xf0) == 16)' \
+  '(a[0] == 172 && (a[1] & 0xe0) == 0)'
+
+# Only 0.0.0.0 is unspecified, not its network.
+plant address-unspecified-slash-8 src/address/class.c testAddress \
+  'AddressClass.EveryClassOfIpv4' \
+  'assert: tests/unit/test_address.cpp: class_of(c.text) == c.cls' \
+  '  if (a[0] == 0) {' \
+  '  if (a[0] == 0 && a[1] == 0 && a[2] == 0 && a[3] == 0) {'
+
+# The commonest metadata address is not named.
+plant address-metadata-unnamed src/address/class.c testAddress \
+  'AddressClass.ACloudMetadataAddressIsNeitherLinkLocalNorPrivate' \
+  'assert: tests/unit/test_address.cpp: class_of(text) == M' \
+  '  if (is_v4(a, 169, 254, 169, 254) || is_v4(a, 169, 254, 170, 2) ||' \
+  '  if (is_v4(a, 169, 254, 169, 1) || is_v4(a, 169, 254, 170, 2) ||'
+
+# Allowing link-local addresses allows the metadata service.
+plant address-metadata-is-link-local src/address/class.c testAddress \
+  'AddressClass.ACloudMetadataAddressIsNeitherLinkLocalNorPrivate' \
+  'assert: tests/unit/test_address.cpp: Value of: ghotiio_net_0_gnio_address_allowed(&rule, &metadata)' \
+  '  return (gnio_address_classify(address) & ~allow) == 0;' \
+  '  unsigned c = gnio_address_classify(address);
+  if (c == GNIO_ADDRESS_METADATA) {
+    c = GNIO_ADDRESS_LINK_LOCAL;
+  }
+  return (c & ~allow) == 0;'
+
+# fe80::/10 is taken for fe80::/9.
+plant address-v6-link-local-wide src/address/class.c testAddress \
+  'AddressClass.EveryClassOfIpv6' \
+  'assert: tests/unit/test_address.cpp: class_of(c.text) == c.cls' \
+  '  if (a[0] == 0xfe && (a[1] & 0xc0) == 0x80) {' \
+  '  if (a[0] == 0xfe && (a[1] & 0x80) == 0x80) {'
+
+# An IPv4-mapped address is not judged as the address it carries.
+plant address-mapped-unwrapped src/address/class.c testAddress \
+  'AddressClass.AnAddressInsideAnotherIsJudgedAsTheOneItCarries' \
+  'assert: tests/unit/test_address.cpp: class_of(c.text) == c.cls' \
+  '  if (all_zero(a, 10) && a[10] == 0xff && a[11] == 0xff) {' \
+  '  if (0) {'
+
+# Every NAT64 address is public.
+plant address-nat64-unwrapped src/address/class.c testAddress \
+  'AddressClass.AnAddressInsideAnotherIsJudgedAsTheOneItCarries' \
+  'assert: tests/unit/test_address.cpp: class_of(c.text) == c.cls' \
+  '    if (all_zero(a + 4, 8)) {
+      return classify_v4(a + 12);' \
+  '    if (all_zero(a + 4, 8)) {
+      return 0;'
+
+# Every 6to4 address is public.
+plant address-6to4-unwrapped src/address/class.c testAddress \
+  'AddressClass.AnAddressInsideAnotherIsJudgedAsTheOneItCarries' \
+  'assert: tests/unit/test_address.cpp: class_of(c.text) == c.cls' \
+  '  if (a[0] == 0x20 && a[1] == 0x02) {
+    return classify_v4(a + 2);' \
+  '  if (a[0] == 0x20 && a[1] == 0x02) {
+    return 0;'
+
+# No rule allows everything.
+plant address-rule-null-allows src/address/class.c testAddress \
+  'AddressRule.AZeroRuleAllowsOnlyAPublicAddress' \
+  'assert: tests/unit/test_address.cpp: Value of: allowed(nullptr, text)' \
+  '  unsigned allow = rule ? rule->allow : 0;' \
+  '  unsigned allow = rule ? rule->allow : GNIO_ADDRESS_ALL;'
+
+# A rule that allows one class allows them all.
+plant address-rule-one-bit-allows-all src/address/class.c testAddress \
+  'AddressRule.EachBitAllowsItsOwnClassOnly' \
+  'assert: tests/unit/test_address.cpp: allowed(&rule, m.text) == m.bit == own.bit' \
+  '  return (gnio_address_classify(address) & ~allow) == 0;' \
+  '  return gnio_address_classify(address) == 0 || allow != 0;'
+
+# The addresses of a name are not judged.
+plant judged-address-unchecked src/dial/resolver_judged.c testResolver_judged \
+  'ResolverJudged.AZeroRuleRefusesLoopback' \
+  'assert: tests/unit/test_resolver_judged.cpp: w.attempts() == ""' \
+  '    if (!gnio_address_allowed(&j->judge->rule, &answer->addresses[i])) {' \
+  '    if (false && !gnio_address_allowed(&j->judge->rule, &answer->addresses[i])) {'
+
+# Only the first address of a name is judged.
+plant judged-first-address-only src/dial/resolver_judged.c testResolver_judged \
+  'ResolverJudged.AMixedNameIsRefusedWhole' \
+  'assert: tests/unit/test_resolver_judged.cpp: w.attempts() == ""' \
+  '    if (!gnio_address_allowed(&j->judge->rule, &answer->addresses[i])) {' \
+  '    if (i == 0 && !gnio_address_allowed(&j->judge->rule, &answer->addresses[i])) {'
+
+# Only one family is judged.
+plant judged-one-family src/dial/resolver_judged.c testResolver_judged \
+  'ResolverJudged.AnAddressInTheOtherFamilyRefusesTheNameToo' \
+  'assert: tests/unit/test_resolver_judged.cpp: w.attempts() == ""' \
+  '    if (!gnio_address_allowed(&j->judge->rule, &answer->addresses[i])) {' \
+  '    if (f == V4 && !gnio_address_allowed(&j->judge->rule, &answer->addresses[i])) {'
+
+# A later part of an answer clears the refusal of an earlier one.
+plant judged-last-part-decides src/dial/resolver_judged.c testResolver_judged \
+  'ResolverJudged.AMixedNameIsRefusedWhole' \
+  'assert: tests/unit/test_resolver_judged.cpp: w.attempts() == ""' \
+  '      j->refused = true;
+    }' \
+  '      j->refused = true;
+    } else {
+      j->refused = false;
+    }'
+
+# An address there is no memory to keep is not judged.
+plant judged-unkept-unjudged src/dial/resolver_judged.c testResolver_judged \
+  'ResolverJudged.ARefusedAddressIsRefusedWithoutMemoryToKeepIt' \
+  'assert: tests/unit/test_resolver_judged.cpp: w.attempts() == ""' \
+  '    j->status[f] = GNIO_RESOLVE_OOM;
+    return;' \
+  '    j->status[f] = GNIO_RESOLVE_OOM;
+    j->refused = false;
+    return;'
+
+# What comes after memory ran out is not judged.
+plant judged-after-memory-unjudged src/dial/resolver_judged.c testResolver_judged \
+  'ResolverJudged.WhatComesAfterMemoryRanOutIsJudgedToo' \
+  'assert: tests/unit/test_resolver_judged.cpp: w.attempts() == ""' \
+  '  take(j, f, answer);' \
+  '  if (j->status[f] != GNIO_RESOLVE_OOM) {
+    take(j, f, answer);
+  }'
+
+# A canceled dial leaves its lookup in the inner resolver.
+plant judged-cancel-kept src/dial/resolver_judged.c testResolver_judged \
+  'ResolverJudged.ACanceledDialWithdrawsTheInnerLookup' \
+  'assert: tests/unit/test_resolver_judged.cpp: w.resolver().cancels == 1u' \
+  '    s->inner.cancel(s->inner.ctx, &j->asked);' \
+  '    (void)s;'
+
 # ---- Run what was queued above ---------------------------------------------------
 
 run_queued

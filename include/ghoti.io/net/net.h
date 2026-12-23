@@ -29,6 +29,7 @@
 
 #include <ghoti.io/net/macros.h>
 
+#include <ghoti.io/net/address.h>
 #include <ghoti.io/net/allocator.h>
 #include <ghoti.io/net/budget.h>
 #include <ghoti.io/net/clock.h>

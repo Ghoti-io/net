@@ -24,7 +24,8 @@
  * The resolver a dialer asks (dial.h): an interface of one asynchronous,
  * cancelable lookup of a name, answered family by family as each answer
  * arrives (RFC 8305, section 3), with a slot for SVCB and HTTPS records.
- * gnio_resolver_system() is the operating system's resolver behind it.
+ * gnio_resolver_system() is the operating system's resolver behind it, and
+ * gnio_resolver_judged() refuses a name that leads where a rule does not allow.
  */
 
 #ifndef GHOTI_IO_GNIO_RESOLVE_H
@@ -35,6 +36,7 @@
 #include <ghoti.io/cutil/loop.h>
 #include <ghoti.io/cutil/resolver.h>
 #include <ghoti.io/cutil/socket.h>
+#include <ghoti.io/net/address.h>
 #include <ghoti.io/net/allocator.h>
 #include <ghoti.io/net/core.h>
 #include <stdbool.h>
@@ -143,6 +145,39 @@ GNIO_API void * gnio_lookup_data(const GNIO_Lookup * lookup);
  */
 GNIO_API GNIO_Result gnio_resolver_system(const GNIO_Allocator * allocator,
     const GCU_Resolver_Config * config, GNIO_Resolver * out_resolver);
+
+/**
+ * @brief A resolver that asks another one, and refuses a name that leads to an
+ * address a rule does not allow (address.h).
+ *
+ * Each address of each family is judged. Nothing is passed on until the last
+ * answer is in, and then a name with one address the rule refuses fails whole,
+ * as ::GNIO_RESOLVE_FAILED for both families with no system error: such a name
+ * may be meant to be tried until the refused address is the one connected to.
+ * Waiting for both families gives up the head start RFC 8305 allows the first
+ * to answer. An SVCB or HTTPS record set is not passed on, since its address
+ * hints are not judged.
+ *
+ * It judges names. A dialer never asks a resolver about an IP literal, or about
+ * the addresses of gnio_dial_address(): ask gnio_address_allowed() before
+ * dialing one.
+ *
+ * @param allocator Allocates its records, and those of the system's resolver
+ *        when it makes one; NULL is gnio_allocator_default().
+ * @param inner The resolver to ask; copied. NULL makes gnio_resolver_system()
+ *        with its defaults.
+ * @param own_inner Destroy `inner` with this one. Not read when `inner` is
+ *        NULL. On failure `inner` is still the caller's.
+ * @param rule Copied; NULL is a zero rule, public addresses only.
+ * @param out_resolver Receives the resolver; give it to one dialer with
+ *        `own_resolver`, or call its `destroy` yourself.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for no `out_resolver`, or an `inner`
+ *         without a `start` or a `cancel`; ::GNIO_ERR_OOM; or what
+ *         gnio_resolver_system() returned.
+ */
+GNIO_API GNIO_Result gnio_resolver_judged(const GNIO_Allocator * allocator,
+    const GNIO_Resolver * inner, bool own_inner, const GNIO_AddressRule * rule,
+    GNIO_Resolver * out_resolver);
 
 #ifdef __cplusplus
 }

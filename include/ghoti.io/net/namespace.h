@@ -41,8 +41,10 @@
 /* Public types. GCU_* names are cutil's, and cutil has already renamed them. */
 #define GNIO_AcceptCallback GHOTIIO_NET(GNIO_AcceptCallback)
 #define GNIO_ListenerClosedCallback GHOTIIO_NET(GNIO_ListenerClosedCallback)
+#define GNIO_AddressClass GHOTIIO_NET(GNIO_AddressClass)
 #define GNIO_AddressPolicy GHOTIIO_NET(GNIO_AddressPolicy)
 #define GNIO_AddressPrefix GHOTIIO_NET(GNIO_AddressPrefix)
+#define GNIO_AddressRule GHOTIIO_NET(GNIO_AddressRule)
 #define GNIO_Allocator GHOTIIO_NET(GNIO_Allocator)
 #define GNIO_Budget GHOTIIO_NET(GNIO_Budget)
 #define GNIO_Clock GHOTIIO_NET(GNIO_Clock)
@@ -95,6 +97,8 @@
 #define gnio_timeout_string GHOTIIO_NET(gnio_timeout_string)
 
 /* Public functions. */
+#define gnio_address_allowed GHOTIIO_NET(gnio_address_allowed)
+#define gnio_address_classify GHOTIIO_NET(gnio_address_classify)
 #define gnio_address_policy_default GHOTIIO_NET(gnio_address_policy_default)
 #define gnio_allocator_default GHOTIIO_NET(gnio_allocator_default)
 #define gnio_budget_allocator GHOTIIO_NET(gnio_budget_allocator)
@@ -367,6 +371,7 @@
 #define gnio_connector_system_destroy GHOTIIO_NET(gnio_connector_system_destroy)
 #define gnio_dialer_system_connector GHOTIIO_NET(gnio_dialer_system_connector)
 #define GNIO_SystemConnector GHOTIIO_NET(GNIO_SystemConnector)
+#define gnio_resolver_judged GHOTIIO_NET(gnio_resolver_judged)
 #define gnio_resolver_system GHOTIIO_NET(gnio_resolver_system)
 #define gnio_conn_observed_info GHOTIIO_NET(gnio_conn_observed_info)
 #define gnio_conn_hold GHOTIIO_NET(gnio_conn_hold)

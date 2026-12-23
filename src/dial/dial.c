@@ -44,6 +44,7 @@
 #include "../server/dialed.h"
 #include "../tls/tls_internal.h"
 #include "connector_internal.h"
+#include "lookup_internal.h"
 #include "../conn/conn_internal.h"
 #include "../observe/counter_internal.h"
 #include "sort_internal.h"
@@ -83,12 +84,6 @@ typedef struct DialerCounters {
 } DialerCounters;
 
 #define COUNT(dialer, field) gnio_counter_add(&(dialer)->counts.field, 1)
-
-struct GNIO_Lookup {
-  GNIO_Dial * dial;
-  void * data;
-  bool live; // started, and neither answered finally nor canceled
-};
 
 struct GNIO_Attempt {
   GNIO_Dial * dial;
@@ -1122,6 +1117,11 @@ void gnio_lookup_deliver(GNIO_Lookup * lookup,
   if (!lookup || !answer || !lookup->live
       || (answer->family != GCU_SOCKET_IPV6
           && answer->family != GCU_SOCKET_IPV4)) {
+    return;
+  }
+  if (lookup->relay) {
+    lookup->live = !answer->final;
+    lookup->relay(lookup->relay_ctx, answer);
     return;
   }
   GNIO_Dial * d = lookup->dial;

@@ -152,6 +152,9 @@ build.
 - Dialing, `GNIO_Dialer`, by name or by address, over the resolver interface
   `GNIO_Resolver` and a connector, with the system's resolver,
   `gnio_resolver_system` (see *Dialing*).
+- What class an address is in, and a rule for where a connection may go,
+  `gnio_address_allowed`, with a resolver that applies it to a name,
+  `gnio_resolver_judged` (see *Where a connection may go*).
 - Fibers, `GNIO_FiberConn`: a connection used from a fiber that parks (see
   *Fibers*).
 - The server's counts and its end hook (see *Observability*).
@@ -1921,6 +1924,33 @@ literal, or an IPv6 literal in brackets, is dialed without asking the
 resolver; an IPv6 literal without brackets is invalid, since a port could not
 be told from it.
 
+**Where a connection may go** (`address.h`). A program that connects to a name
+or an address somebody else chose can be sent to its own machine, its private
+network, or the service that hands out its cloud credentials. Neither the text
+of the name nor a lookup made beforehand decides that: the name resolves to
+whatever the resolver says when it is dialed. So the decision is made on the
+address, after resolution and before the connection. An address is in one class
+(unspecified, loopback, link-local, private, cloud metadata, multicast and
+broadcast, reserved) or in none, which is a public address. One that carries
+another (IPv4-mapped, IPv4-translated and IPv4-compatible IPv6 addresses, NAT64,
+6to4) is in the class of the one it carries, so `::ffff:127.0.0.1` is loopback.
+The metadata services (169.254.169.254 and its kin) are a class of their own,
+which allowing link-local or private addresses does not allow. A
+`GNIO_AddressRule` is the set of classes allowed besides public addresses, and
+its zero value allows none.
+
+`gnio_resolver_judged` puts a rule in front of any resolver. It holds a lookup's
+answers until the last is in and judges every address of both families; one
+that is refused refuses the name. Passing on the addresses that are allowed
+would be wrong: a name that answers a public address and a private one is not
+an ordinary name, and dialed often enough it would get what it is after. The
+cost is that IPv6 gets no head start over a slow IPv4 answer (RFC 8305, section
+3). The dialer connects to the addresses it is given and does not look the name
+up again, so what was judged is what is connected to. A dial to an IP literal or
+by address asks no resolver, so its caller asks `gnio_address_allowed`. No rule
+is applied unless a caller sets one: most programs dial names their operator
+chose.
+
 **Order.** The untried addresses are kept sorted by RFC 6724, section 6, and
 then the families alternate, starting with IPv6 when the first of the sorted
 list is IPv6 (RFC 8305, section 4). Rules 2 to 5, 7 and 9 need to know both
@@ -2512,6 +2542,23 @@ rules out:
 | `prefix-host-bits-dropped` | bits beyond a prefix's length are dropped | `Prefix.RefusesBitsBeyondTheLength` |
 | `prefix-leading-zero` | a number with a leading zero is read as decimal | `Prefix.RefusesALeadingZero` |
 | `prefix-mapped-taken` | a prefix of IPv4-mapped addresses is taken, and matches no IPv4 client | `Prefix.RefusesAnIpv4PrefixInAnIpv6Spelling` |
+| `address-private-172` | 172.16.0.0/12 is taken for 172.0.0.0/11 | `AddressClass.EveryClassOfIpv4` |
+| `address-unspecified-slash-8` | only 0.0.0.0 is unspecified, not its network | `AddressClass.EveryClassOfIpv4` |
+| `address-metadata-unnamed` | the commonest metadata address is not named | `AddressClass.ACloudMetadataAddressIsNeitherLinkLocalNorPrivate` |
+| `address-metadata-is-link-local` | allowing link-local addresses allows the metadata service | `AddressClass.ACloudMetadataAddressIsNeitherLinkLocalNorPrivate` |
+| `address-v6-link-local-wide` | fe80::/10 is taken for fe80::/9 | `AddressClass.EveryClassOfIpv6` |
+| `address-mapped-unwrapped` | an IPv4-mapped address is not judged as the address it carries | `AddressClass.AnAddressInsideAnotherIsJudgedAsTheOneItCarries` |
+| `address-nat64-unwrapped` | every NAT64 address is public | `AddressClass.AnAddressInsideAnotherIsJudgedAsTheOneItCarries` |
+| `address-6to4-unwrapped` | every 6to4 address is public | `AddressClass.AnAddressInsideAnotherIsJudgedAsTheOneItCarries` |
+| `address-rule-null-allows` | no rule allows everything | `AddressRule.AZeroRuleAllowsOnlyAPublicAddress` |
+| `address-rule-one-bit-allows-all` | a rule that allows one class allows them all | `AddressRule.EachBitAllowsItsOwnClassOnly` |
+| `judged-address-unchecked` | the addresses of a name are not judged | `ResolverJudged.AZeroRuleRefusesLoopback` |
+| `judged-first-address-only` | only the first address of a name is judged | `ResolverJudged.AMixedNameIsRefusedWhole` |
+| `judged-one-family` | only one family is judged | `ResolverJudged.AnAddressInTheOtherFamilyRefusesTheNameToo` |
+| `judged-last-part-decides` | a later part of an answer clears the refusal of an earlier one | `ResolverJudged.AMixedNameIsRefusedWhole` |
+| `judged-unkept-unjudged` | an address there is no memory to keep is not judged | `ResolverJudged.ARefusedAddressIsRefusedWithoutMemoryToKeepIt` |
+| `judged-after-memory-unjudged` | what comes after memory ran out is not judged | `ResolverJudged.WhatComesAfterMemoryRanOutIsJudgedToo` |
+| `judged-cancel-kept` | a canceled dial leaves its lookup in the inner resolver | `ResolverJudged.ACanceledDialWithdrawsTheInnerLookup` |
 | `tls-failure-closes-at-once` | the socket closes as TLS fails, over what the peer has in flight | `ServerTlsFailure.APeerWithOctetsInFlightReadsWhy` |
 | `tls-failure-rest-dropped` | an alert that waits for a write in flight is dropped | `ServerTlsFailure.APeerWithOctetsInFlightReadsWhy` |
 | `tls-failure-told-for-good` | a peer that does not close after a TLS failure keeps its socket | `ServerTlsFailure.TellingIsBoundedInTime` |
