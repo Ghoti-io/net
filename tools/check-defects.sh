@@ -4145,6 +4145,20 @@ plant unread-size-not-kept src/server/link.c testServer \
   (void)which;
   return true;'
 
+# The size of a buffer that nobody reads is left to the system.
+plant unread-stopped-not-kept src/server/link.c testServer \
+  'ServerUnread.TheSizeIsKeptWhileNothingReads' \
+  'assert: tests/unit/test_server.cpp: Value of: eventually([&] { return one.settled(); })' \
+  '      unread_stopped(link);' \
+  ''
+
+# It is still kept once the connection reads again.
+plant unread-kept-for-good src/server/link.c testServer \
+  'ServerUnread.TheSizeIsKeptWhileNothingReads' \
+  'assert: tests/unit/test_server.cpp: Value of: one.settled()' \
+  '  if (link->unread_kept) {' \
+  '  if (false) {'
+
 # A zeroed bound is taken for none.
 plant unread-zero-is-none src/server/link.c testServer \
   'ServerUnread.WhatTheSystemHoldsForAPausedUploadIsBounded' \

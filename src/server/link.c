@@ -110,6 +110,7 @@ struct GNIO_Link {
   size_t max_output_bytes;
   uint64_t max_unsent_bytes;
   uint64_t max_unread_bytes; // 0 once there is nothing left to bound
+  bool unread_kept; // the receive buffer's size is kept while nothing reads
   uint64_t proxy_until; // monotonic ms
   uint64_t accepted_ms;  // monotonic ms: the TLS handshake's time runs from here
   uint64_t handshake_ms;
@@ -183,13 +184,15 @@ static void l_free_link(GNIO_Link * link) {
 /* ---- What the system holds unread ----------------------------------------- */
 
 #ifdef __linux__
-/* Keep the receive buffer at the size it has. Linux 5.14. */
-static bool keep_receive_buffer(int fd) {
+/* Keep the receive buffer at the size it has, or let the system size it again.
+ * Linux 5.14. */
+static bool keep_receive_buffer(int fd, bool keep) {
 #ifdef SO_BUF_LOCK
-  int which = SOCK_RCVBUF_LOCK;
+  int which = keep ? SOCK_RCVBUF_LOCK : 0;
   return setsockopt(fd, SOL_SOCKET, SO_BUF_LOCK, &which, sizeof which) == 0;
 #else
   (void)fd;
+  (void)keep;
   return false;
 #endif
 }
@@ -224,7 +227,7 @@ static void bound_unread(GNIO_Link * link) {
       || (uint64_t)size <= most / 2) {
     return;
   }
-  if ((uint64_t)size > most || !keep_receive_buffer(fd)) {
+  if ((uint64_t)size > most || !keep_receive_buffer(fd, true)) {
     int half = (int)(most / 2);
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &half, sizeof half);
   }
@@ -440,7 +443,29 @@ static GNIO_IoStatus io_status(const GCU_Loop_Op * op) {
   return GNIO_IO_ERROR;
 }
 
+/*
+ * Nothing reads the connection until it asks again. The system enlarges the
+ * buffer without a reader too, when a peer sends an octet at a time and each
+ * is charged as a whole segment, so the size is kept for as long.
+ */
+static void unread_stopped(GNIO_Link * link) {
+#ifdef __linux__
+  if (link->max_unread_bytes != 0 && !link->unread_kept) {
+    link->unread_kept =
+        keep_receive_buffer((int)gcu_socket_native(link->sock), true);
+  }
+#else
+  (void)link;
+#endif
+}
+
 static bool start_read(GNIO_Link * link) {
+#ifdef __linux__
+  if (link->unread_kept) {
+    link->unread_kept = false;
+    (void)keep_receive_buffer((int)gcu_socket_native(link->sock), false);
+  }
+#endif
   return gcu_loop_read(link->gcu, &link->read_op, link->sock,
              link->rx + link->rx_len, link->rx_cap - link->rx_len)
       == GCU_LOOP_OK;
@@ -988,6 +1013,10 @@ static void read_done(GCU_Loop_Op * op, void * ud) {
       link->rx_status = GNIO_IO_ERROR; // cancelled by the loop's destroy
     }
     (void)gnio_conn_readable(link->conn);
+    if (link->phase == PHASE_RUNNING
+        && !gcu_loop_op_is_pending(&link->read_op)) {
+      unread_stopped(link);
+    }
   }
   link_exit(link);
 }

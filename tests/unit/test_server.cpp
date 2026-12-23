@@ -1122,6 +1122,28 @@ TEST(ServerUnread, ASizeNearTheBoundIsKept) {
   EXPECT_EQ(one.upload([] { return false; }, 300ms), starts);
 }
 
+// The system enlarges the buffer of a connection that nobody reads as well, for
+// a peer that sends an octet at a time. The size is kept from when the holding
+// read is full until the connection reads again.
+TEST(ServerUnread, TheSizeIsKeptWhileNothingReads) {
+  NEEDS_SIZE_LOCK(true);
+  Fixture f;
+  f.make();
+  TestLoop * t = f.add_loop();
+  Upload one;
+  ASSERT_NO_FATAL_FAILURE(one.connect(f, t, f.listen()));
+  GNIO_Conn * conn = f.peer(0)->conn;
+  for (int i = 0; i < 2; i++) {
+    SCOPED_TRACE(i);
+    EXPECT_FALSE(one.settled());
+    t->on_thread([&] { EXPECT_EQ(gnio_conn_pause_read(conn), GNIO_OK); });
+    one.burst();
+    EXPECT_TRUE(eventually([&] { return one.settled(); }));
+    t->on_thread([&] { EXPECT_EQ(gnio_conn_resume_read(conn), GNIO_OK); });
+    EXPECT_FALSE(one.settled()) << "the system sizes it again";
+  }
+}
+
 TEST(ServerUnread, AChangedBoundIsANewConnections) {
   Fixture f;
   GNIO_ServerConfig cfg;
@@ -1161,6 +1183,9 @@ TEST(ServerUnread, WhatTheSystemHoldsForAPausedUploadIsBounded) {
   GTEST_SKIP() << "a receive buffer's size is told and kept on Linux alone";
 }
 TEST(ServerUnread, ASmallBoundHoldsFromTheStart) {
+  GTEST_SKIP() << "a receive buffer's size is told and kept on Linux alone";
+}
+TEST(ServerUnread, TheSizeIsKeptWhileNothingReads) {
   GTEST_SKIP() << "a receive buffer's size is told and kept on Linux alone";
 }
 TEST(ServerUnread, ASizeNearTheBoundIsKept) {

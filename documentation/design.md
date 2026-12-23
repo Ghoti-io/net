@@ -437,6 +437,14 @@ byte.
   twice `net.core.rmem_max`, which many systems have at 208 KiB, so there a
   buffer that jumped is left with 416 KiB.
 
+  A buffer that nobody reads can grow as well. A peer that sends an octet at a
+  time has each charged as a whole segment, and the system enlarges the buffer
+  for it: on loopback, a connection never read was charged 2.6 MiB for 112 KiB
+  of input after 20 seconds, and one that had read 64 MiB first, 32 MiB. So the
+  size is also kept from when a read ends with no other begun until the
+  connection reads again, which held the two to 137 and 365 KiB. A system
+  without `SO_BUF_LOCK` does not have this part.
+
   The other ways were measured with one upload on Linux 7 through a device that
   delays each packet (9,000 octets, none lost), in megabytes a second, the median
   of three, and the most the system then held for the paused connection:
@@ -2429,6 +2437,8 @@ rules out:
 | `prefix-mapped-taken` | a prefix of IPv4-mapped addresses is taken, and matches no IPv4 client | `Prefix.RefusesAnIpv4PrefixInAnIpv6Spelling` |
 | `unread-unbounded` | the size of the receive buffer is not looked at after a read | `ServerUnread.WhatTheSystemHoldsForAPausedUploadIsBounded` |
 | `unread-size-not-kept` | a size near the bound is not kept, and the system goes on from it | `ServerUnread.ASizeNearTheBoundIsKept` |
+| `unread-stopped-not-kept` | the buffer of a connection that nobody reads is left for the system to enlarge | `ServerUnread.TheSizeIsKeptWhileNothingReads` |
+| `unread-kept-for-good` | its size is still kept when the connection reads again | `ServerUnread.TheSizeIsKeptWhileNothingReads` |
 | `unread-zero-is-none` | a zeroed `max_unread_bytes` is no bound | `ServerUnread.WhatTheSystemHoldsForAPausedUploadIsBounded` |
 | `unread-start-unbounded` | a bound under the size a buffer starts with waits for a first read | `ServerUnread.ASmallBoundHoldsFromTheStart` |
 | `unread-unbounded-dialed` | a dialed connection has no bound | `DialLoop.ADialedConnectionBoundsWhatTheSystemHoldsUnread` |
