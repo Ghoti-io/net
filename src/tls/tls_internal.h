@@ -56,6 +56,21 @@ GNIO_INTERNAL_API const GTLS_Context * gnio_tls_ctx_context(
 GNIO_INTERNAL_API const GNIO_TlsFetcher * gnio_tls_ctx_fetcher(
     const GNIO_TlsCtx * ctx);
 
+/**
+ * Wrap session @p index of @p conn, a client's connection under @p ctx: one
+ * reference, the caller's. NULL when there is no memory.
+ */
+GNIO_INTERNAL_API GNIO_TlsSession * gnio_tls_session_make(
+    const GNIO_TlsCtx * ctx, const GTLS_Conn * conn, size_t index);
+
+/**
+ * Offer a session on a connection under @p ctx that has not started. One that
+ * does not belong there is passed over, with ::GTLS_OK; any other result is
+ * one the connection cannot start after.
+ */
+GNIO_INTERNAL_API GTLS_Result gnio_tls_session_offer(GNIO_TlsSession * session,
+    const GNIO_TlsCtx * ctx, GTLS_Conn * conn, int64_t unix_s);
+
 /** The role the endpoint was created for. */
 GNIO_INTERNAL_API GTLS_Role gnio_tls_endpoint_role(
     const GNIO_TlsEndpoint * endpoint);

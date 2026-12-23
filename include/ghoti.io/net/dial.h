@@ -181,6 +181,11 @@ typedef struct GNIO_DialOptions {
    * both rules to a name.
    */
   const GNIO_AddressRule * address_rule;
+  /** With `tls`, a session to offer the server (::GNIO_TlsSession), or NULL.
+   *  The dial holds a reference until its outcome. One that cannot be offered
+   *  is passed over, and the handshake is a full one. It is not part of the
+   *  pool key. ::GNIO_ERR_INVALID without `tls`. */
+  GNIO_TlsSession * session;
 } GNIO_DialOptions;
 
 /**

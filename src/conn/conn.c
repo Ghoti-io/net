@@ -161,6 +161,7 @@ struct GNIO_Conn {
                          // connected, and only its identity waits
   bool pha_pending;      // gnio_conn_tls_request_client_auth() was accepted
                          // and the outcome has not been told
+  size_t sessions_seen;  // tls's count of sessions, as far as told
   uint32_t renegotiations; // tls's count of attempts, as last seen
   GNIO_TlsFetcher fetcher;
   bool has_fetcher;
@@ -1127,6 +1128,25 @@ static bool tls_renegotiated(GNIO_Conn * c) {
 }
 
 /*
+ * The next session the server gave and the protocol has not heard of. After
+ * the handshake has been reported, like the outcomes above, so that a session
+ * TLS 1.2 gives in its handshake follows on_open. True when one was told, and
+ * the protocol may have changed anything.
+ */
+static bool tls_session(GNIO_Conn * c) {
+  if (!c->tls_ready || !c->h.on_tls_session
+      || gtls_conn_session_count(c->tls) <= c->sessions_seen) {
+    return false;
+  }
+  GNIO_TlsSession * s =
+      gnio_tls_session_make(c->tls_ctx, c->tls, c->sessions_seen++);
+  if (s) {
+    c->h.on_tls_session(c, c->ctx, s);
+  }
+  return true;
+}
+
+/*
  * The transport's stream has ended and tls has taken every byte read. Every
  * plaintext byte tls holds is read out first, into phold (`held`), and only
  * then is tls told: a failed connection discards what it held. A
@@ -1407,6 +1427,11 @@ static void pump(GNIO_Conn * c) {
       if (st != GTLS_CLIENT_AUTH_PENDING) {
         continue;
       }
+    }
+    // A session is told ahead of the data: a protocol that closes when it has
+    // its answer would otherwise never hear of one that came with it.
+    if (tls_session(c)) {
+      continue;
     }
     // Early data was sent before anything else the peer sent.
     if (tls_early(c)) {
@@ -1978,7 +2003,8 @@ GNIO_Result gnio_conn_start_tls(GNIO_Conn * c, GNIO_TlsEndpoint * endpoint,
   // A client names whom it dials; a server takes no name.
   bool client = gnio_tls_endpoint_role(endpoint) == GTLS_ROLE_CLIENT;
   if (client ? !host_ok(start->host, start->host_len)
-             : start->host != NULL || start->host_len != 0) {
+             : start->host != NULL || start->host_len != 0
+                 || start->session) {
     return GNIO_ERR_INVALID;
   }
   bool implicit = !c->started;
@@ -2061,6 +2087,10 @@ GNIO_Result gnio_conn_start_tls(GNIO_Conn * c, GNIO_TlsEndpoint * endpoint,
         r = client ? gtls_conn_new(context, start->host, start->host_len,
                          &c->tls)
                    : gtls_conn_new_server(context, &c->tls);
+        if (r == GTLS_OK && start->session) {
+          r = gnio_tls_session_offer(start->session, c->tls_ctx, c->tls,
+              unix_now(c));
+        }
         if (r == GTLS_OK) {
           r = gtls_conn_start(c->tls);
         }
@@ -2134,6 +2164,10 @@ uint16_t gnio_conn_tls_version(const GNIO_Conn * c) {
   return c && c->tls ? gtls_conn_version(c->tls) : 0;
 }
 
+bool gnio_conn_tls_resumed(const GNIO_Conn * c) {
+  return c && c->tls && c->tls_ready && gtls_conn_resumed(c->tls);
+}
+
 uint16_t gnio_conn_tls_suite(const GNIO_Conn * c) {
   return c && c->tls ? gtls_conn_suite(c->tls) : 0;
 }
@@ -2176,4 +2210,8 @@ GTLS_Result gnio_conn_tls_failure(const GNIO_Conn * c) {
 
 unsigned gnio_conn_tls_alert(const GNIO_Conn * c) {
   return c && c->tls ? gtls_conn_alert(c->tls) : 0;
+}
+
+unsigned gnio_conn_tls_peer_alert(const GNIO_Conn * c) {
+  return c && c->tls ? gtls_conn_peer_alert(c->tls) : 0;
 }

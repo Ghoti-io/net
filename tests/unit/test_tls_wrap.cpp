@@ -814,12 +814,13 @@ struct Tls12ServerPeer : Tls12Records {
   Recorder r;
   Net n;
   size_t taken = 0; // bytes of what the client sent, fed to the server
+  std::string greeting; // written as soon as the handshake is over
 
-  Tls12ServerPeer() {
+  explicit Tls12ServerPeer(unsigned versions = GTLS_VERSION_TLS12) {
     std::memset(ticket.name, 'k', sizeof ticket.name);
     std::memset(ticket.key, 's', sizeof ticket.key);
     ticket.not_after = 1800000000;
-    sc.cfg.versions = GTLS_VERSION_TLS12;
+    sc.cfg.versions = versions;
     sc.cfg.ticket_keys = &ticket;
     sc.cfg.ticket_key_count = 1;
     EXPECT_EQ(gtls_context_new(nullptr, &sc.cfg, &ctx), GTLS_OK);
@@ -853,38 +854,52 @@ struct Tls12ServerPeer : Tls12Records {
     gtls_conn_free(server);
     gtls_context_free(ctx);
   }
-  void handshake() {
-    ASSERT_EQ(n.open(Recorder::handler(), &r), GNIO_OK);
+  // What the client has sent goes to the server, and what that has to say comes back,
+  // in one read.
+  void turn() {
+    n.run();
+    size_t len = 0;
+    const uint8_t * got = gnio_script_received(n.script, &len);
+    if (client_random.empty() && len > 0) {
+      client_random = random_of(got, len);
+    }
+    if (len > taken) {
+      size_t k = 0;
+      ASSERT_EQ(gtls_conn_stream_feed(
+                    server, got + taken, len - taken, 1700000000, &k),
+          GTLS_OK);
+      taken += k;
+    }
+    if (!greeting.empty() && gtls_conn_is_connected(server)) {
+      size_t w = 0;
+      ASSERT_EQ(gtls_conn_write(server, greeting.data(), greeting.size(), &w),
+          GTLS_OK);
+      greeting.clear();
+    }
+    const unsigned char * out = nullptr;
+    size_t olen = 0;
+    gtls_conn_stream_output(server, &out, &olen);
+    if (olen > 0) {
+      if (server_random.empty()) {
+        server_random = random_of(out, olen);
+      }
+      ASSERT_EQ(gnio_script_send(n.script, out, olen), GNIO_OK);
+      gtls_conn_stream_consume(server, olen);
+    }
+  }
+  void start(const GNIO_ConnHandler & handler) {
+    ASSERT_EQ(n.open(handler, &r), GNIO_OK);
     r.conn = n.conn;
     GNIO_TlsStart st;
     std::memset(&st, 0, sizeof st);
     st.host = "toy.test";
     st.host_len = 8;
     ASSERT_EQ(gnio_conn_start_tls(n.conn, ep, &st), GNIO_OK);
+  }
+  void handshake() {
+    ASSERT_NO_FATAL_FAILURE(start(Recorder::handler()));
     for (int i = 0; i < 20 && r.events.empty(); i++) {
-      n.run();
-      size_t len = 0;
-      const uint8_t * got = gnio_script_received(n.script, &len);
-      if (client_random.empty() && len > 0) {
-        client_random = random_of(got, len);
-      }
-      if (len > taken) {
-        size_t k = 0;
-        ASSERT_EQ(gtls_conn_stream_feed(
-                      server, got + taken, len - taken, 1700000000, &k),
-            GTLS_OK);
-        taken += k;
-      }
-      const unsigned char * out = nullptr;
-      size_t olen = 0;
-      gtls_conn_stream_output(server, &out, &olen);
-      if (olen > 0) {
-        if (server_random.empty()) {
-          server_random = random_of(out, olen);
-        }
-        ASSERT_EQ(gnio_script_send(n.script, out, olen), GNIO_OK);
-        gtls_conn_stream_consume(server, olen);
-      }
+      ASSERT_NO_FATAL_FAILURE(turn());
     }
     ASSERT_EQ(r.events, (std::vector<std::string>{"open"}));
     ASSERT_EQ(gnio_conn_tls_version(n.conn), 0x0303);
@@ -1033,6 +1048,59 @@ TEST(TlsRenegotiation, AClientIsNotToldOfTheHelloRequestPastTheCap) {
   EXPECT_EQ(std::count(p.r.events.begin(), p.r.events.end(), "renegotiation"),
       4);
   EXPECT_EQ(p.r.data, "");
+}
+
+// A server's tickets follow its handshake, with its first data behind them. A protocol
+// that closes once it has its answer hears of them all the same.
+TEST(TlsSession, OneThatComesWithDataIsToldFirst) {
+  Tls12ServerPeer p(GTLS_VERSION_TLS13);
+  p.greeting = "hello";
+  GNIO_ConnHandler h = Recorder::handler();
+  h.on_tls_session = [](GNIO_Conn *, void * ctx, GNIO_TlsSession * s) {
+    static_cast<Recorder *>(ctx)->events.push_back("session");
+    gnio_tls_session_release(s);
+  };
+  ASSERT_NO_FATAL_FAILURE(p.start(h));
+  for (int i = 0; i < 20 && p.r.data.empty(); i++) {
+    ASSERT_NO_FATAL_FAILURE(p.turn());
+  }
+  ASSERT_EQ(p.r.data, "hello");
+  ASSERT_GE(p.r.events.size(), 3u);
+  EXPECT_EQ(p.r.events[0], "open");
+  EXPECT_EQ(p.r.events[1], "session");
+  EXPECT_EQ(p.r.events.back(), "data");
+}
+
+TEST(TlsEnd, ThePeersAlertIsTold) {
+  struct Seen : Recorder {
+    GTLS_Result failure = GTLS_OK;
+    unsigned theirs = 0;
+    unsigned ours = 0;
+  } r;
+  Endpoint e(false); // for 127.0.0.1 only
+  Net n;
+  Client c("toy.test");
+  GNIO_ConnHandler h = Recorder::handler();
+  h.on_end = [](GNIO_Conn * conn, void * ctx, GNIO_EndReason reason) {
+    // Readable until this returns.
+    Seen * s = static_cast<Seen *>(static_cast<Recorder *>(ctx));
+    s->failure = gnio_conn_tls_failure(conn);
+    s->theirs = gnio_conn_tls_peer_alert(conn);
+    s->ours = gnio_conn_tls_alert(conn);
+    s->end_reason = reason;
+    s->ended = true;
+  };
+  ASSERT_EQ(n.open(h, static_cast<Recorder *>(&r)), GNIO_OK);
+  c.step(n);
+  ASSERT_EQ(start_tls(n, e), GNIO_OK);
+  EXPECT_EQ(gnio_conn_tls_peer_alert(n.conn), 0u);
+  exchange(n, c);
+  EXPECT_EQ(r.end_reason, GNIO_END_TLS_FAILED);
+  EXPECT_EQ(r.failure, GTLS_ERR_ALERT);
+  EXPECT_NE(r.theirs, 0u);
+  EXPECT_EQ(r.theirs, gtls_conn_alert(c.conn));
+  EXPECT_EQ(r.ours, 0u);
+  EXPECT_EQ(gnio_conn_tls_peer_alert(nullptr), 0u);
 }
 
 // A response cut short: the bytes all arrive, and the stream ends without

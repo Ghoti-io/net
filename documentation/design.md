@@ -1286,8 +1286,22 @@ when the server's bytes run past its go-ahead, as a server refuses a client's
 (RFC 3207, section 4.2), and nothing of them reaches `tls`. A client handshake
 is not counted against a loop's handshake cap, which bounds what peers can make
 this process do. A client's settings name no ticket keys and leave
-`strict_server_name` AUTO, and it takes no `status_store`. A client does not
-resume sessions: there is no store here to hold them.
+`strict_server_name` AUTO, and it takes no `status_store`.
+
+**Sessions.** A client hears of each session the server gives it through
+`GNIO_ConnHandler.on_tls_session` and may offer it on a later connection
+(`GNIO_DialOptions.session`, `GNIO_TlsStart.session`). There is no store here:
+which session goes with which dial is the protocol's to say. What this library
+does hold to is what `tls` leaves to its caller. A resumed handshake checks no
+certificate, so a session is good only under the settings it was made under.
+Every context an endpoint builds has a number no other has, a session carries
+the number of its own, and one offered under another is passed over: after a
+swap that drops a trusted root, no session made before it resumes. A TLS 1.3
+session is offered by one connection only, however many are given it (RFC 9846,
+appendix C.4). A session passed over costs a full handshake and is no error;
+`gnio_conn_tls_resumed` says which happened. ALPN is the endpoint's: `tls` takes
+the list with the context, so a client that offers different protocols to
+different origins has an endpoint for each list.
 
 **Starting it.** `gnio_conn_start_tls(conn, endpoint, start)` takes a
 reference to the endpoint's current context and starts a `tls` connection
@@ -2576,6 +2590,15 @@ rules out:
 | `dial-rule-literal-unjudged` | a literal is dialed whatever the dial's own rule says | `DialRule.AnAddressThatIsNotLookedUpIsJudgedToo` |
 | `dial-rule-name-unjudged` | a name's answers are not held to the dial's own rule | `DialRule.ANameWithOneAddressItRefusesIsRefusedWhole` |
 | `dial-rule-refusal-unnamed` | a refusal reads as a name that was not found | `ResolverJudged.AZeroRuleRefusesLoopback` |
+| `session-of-old-settings` | a session made under other settings resumes, with their trust | `TlsSession.OneOfOtherSettingsIsPassedOver` |
+| `session-contexts-unnumbered` | a session outlives a swap of its endpoint's settings | `TlsSession.OneOfOtherSettingsIsPassedOver` |
+| `session-ticket-twice` | a TLS 1.3 ticket is offered by every connection given it | `TlsSession.ATls13OneIsOfferedOnce` |
+| `session-tls12-spent` | a TLS 1.2 session is spent by its first use | `TlsSession.ATls12OneServesAgain` |
+| `session-not-offered` | a dial forgets the session it was given | `TlsSession.OneIsResumed` |
+| `session-not-held` | a dial does not hold the session it was given | `TlsSession.ADialHoldsTheOneItIsGiven` |
+| `session-after-data` | a session is told after the data it came before | `TlsSession.OneThatComesWithDataIsToldFirst` |
+| `session-without-tls` | a session for a dial without TLS is taken and forgotten | `TlsSession.OneThatHasNoPlaceIsRefused` |
+| `peer-alert-is-ours` | the alert the peer sent is told as the one this end did | `TlsEnd.ThePeersAlertIsTold` |
 | `judged-address-unchecked` | the addresses of a name are not judged | `ResolverJudged.AZeroRuleRefusesLoopback` |
 | `judged-first-address-only` | only the first address of a name is judged | `ResolverJudged.AMixedNameIsRefusedWhole` |
 | `judged-one-family` | only one family is judged | `ResolverJudged.AnAddressInTheOtherFamilyRefusesTheNameToo` |

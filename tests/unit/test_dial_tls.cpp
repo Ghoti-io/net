@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstring>
 #include <string>
+#include <vector>
 
 using loopfx::Client;
 using loopfx::Loop;
@@ -669,6 +670,211 @@ TEST(DialTls, AFiberAdaptersUnreadBytesRefuseTheUpgrade) {
   }
   gnio_script_destroy(script);
   gnio_virtual_clock_destroy(vc);
+}
+
+namespace {
+
+// The echoing server, with a key to seal tickets under.
+struct Visits {
+  Loop loop;
+  TlsServer server{loop};
+  TlsDialer dialer{loop};
+  Visits() {
+    GTLS_TicketKey k;
+    std::memset(&k, 0, sizeof k);
+    std::memset(k.name, 'k', sizeof k.name);
+    std::memset(k.key, 7, sizeof k.key);
+    k.not_after = int64_t(1) << 40;
+    EXPECT_EQ(gnio_tls_endpoint_rotate_ticket_key(server.endpoint.ep, &k, 1),
+        GNIO_OK);
+  }
+};
+
+struct Visitor : TlsClient {
+  std::vector<std::string> events;
+  std::vector<GNIO_TlsSession *> sessions;
+  bool resumed = false;
+  ~Visitor() {
+    for (GNIO_TlsSession * s : sessions) {
+      gnio_tls_session_release(s);
+    }
+  }
+  static Visitor * of(void * ctx) {
+    return static_cast<Visitor *>(static_cast<Client *>(ctx));
+  }
+};
+
+// Dial, echo one line, close; `release` gives the session back as soon as the
+// dial has been made.
+void visit(Visits & v, Visitor & c, GNIO_TlsEndpoint * tls,
+    GNIO_TlsSession * session, bool release = false) {
+  GCU_Socket_Address a = address("127.0.0.1", v.server.port);
+  GNIO_DialOptions o = c.options();
+  o.handler.on_open = [](GNIO_Conn * conn, void * ctx) {
+    Visitor * c = Visitor::of(ctx);
+    c->open = true;
+    c->events.push_back("open");
+    c->resumed = gnio_conn_tls_resumed(conn);
+    (void)gnio_conn_write(conn, reinterpret_cast<const uint8_t *>("hi"), 2);
+  };
+  o.handler.on_data = [](GNIO_Conn *, void * ctx, const uint8_t *, size_t) {
+    Visitor::of(ctx)->events.push_back("data");
+  };
+  o.handler.on_tls_session = [](GNIO_Conn *, void * ctx,
+                                 GNIO_TlsSession * s) {
+    Visitor::of(ctx)->events.push_back("session");
+    Visitor::of(ctx)->sessions.push_back(s);
+  };
+  o.ctx = static_cast<Client *>(&c);
+  o.tls = tls;
+  o.tls_host = "toy.test";
+  o.tls_host_len = 8;
+  o.session = session;
+  ASSERT_EQ(gnio_dial_address(v.dialer.get(), v.loop.gcu, &a, 1, &o, &c.dial),
+      GNIO_OK);
+  if (release) {
+    gnio_tls_session_release(session);
+  }
+  ASSERT_TRUE(v.loop.until([&] {
+    return c.ended != GNIO_END_OPEN
+        || (!c.events.empty() && c.events.back() == "data");
+  }));
+  ASSERT_TRUE(c.open) << gnio_end_reason_string(c.ended);
+  c.destroy();
+}
+
+} // namespace
+
+TEST(TlsSession, OneIsResumed) {
+  NEEDS_A_LOOP();
+  Visits v;
+  ClientEndpoint client;
+  Visitor first;
+  visit(v, first, client.ep, nullptr);
+  EXPECT_FALSE(first.resumed);
+  ASSERT_FALSE(first.sessions.empty());
+  EXPECT_EQ(first.events[0], "open");
+  GTLS_SessionInfo info;
+  ASSERT_EQ(gnio_tls_session_info(first.sessions[0], &info), GNIO_OK);
+  EXPECT_EQ(info.version, 0x0304);
+  EXPECT_EQ(std::string(reinterpret_cast<const char *>(info.host),
+                info.host_len),
+      "toy.test");
+  EXPECT_EQ(gnio_tls_session_info(nullptr, &info), GNIO_ERR_INVALID);
+  EXPECT_EQ(gnio_tls_session_info(first.sessions[0], nullptr),
+      GNIO_ERR_INVALID);
+  Visitor second;
+  visit(v, second, client.ep, first.sessions[0]);
+  EXPECT_TRUE(second.resumed);
+}
+
+TEST(TlsSession, ATls13OneIsOfferedOnce) {
+  NEEDS_A_LOOP();
+  Visits v;
+  ClientEndpoint client;
+  Visitor first;
+  visit(v, first, client.ep, nullptr);
+  ASSERT_FALSE(first.sessions.empty());
+  Visitor second;
+  visit(v, second, client.ep, first.sessions[0]);
+  ASSERT_TRUE(second.resumed);
+  Visitor third;
+  visit(v, third, client.ep, first.sessions[0]);
+  EXPECT_FALSE(third.resumed);
+}
+
+TEST(TlsSession, ATls12OneServesAgain) {
+  NEEDS_A_LOOP();
+  Visits v;
+  v.server.endpoint.sc->cfg.versions = GTLS_VERSION_TLS12;
+  ASSERT_EQ(gnio_tls_endpoint_swap(v.server.endpoint.ep,
+                &v.server.endpoint.settings),
+      GNIO_OK);
+  ClientEndpoint client(false);
+  client.cfg.versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
+  ASSERT_EQ(client.make(), GNIO_OK);
+  Visitor first;
+  visit(v, first, client.ep, nullptr);
+  ASSERT_EQ(first.sessions.size(), 1u);
+  EXPECT_EQ(first.events[0], "open");
+  for (int i = 0; i < 2; i++) {
+    Visitor again;
+    visit(v, again, client.ep, first.sessions[0]);
+    EXPECT_TRUE(again.resumed) << i;
+  }
+}
+
+// A resumed handshake checks no certificate, so a session made under settings
+// that are gone must not carry their trust over.
+TEST(TlsSession, OneOfOtherSettingsIsPassedOver) {
+  NEEDS_A_LOOP();
+  Visits v;
+  ClientEndpoint client;
+  ClientEndpoint other;
+  Visitor first;
+  visit(v, first, client.ep, nullptr);
+  ASSERT_GE(first.sessions.size(), 1u);
+  Visitor elsewhere;
+  visit(v, elsewhere, other.ep, first.sessions[0]);
+  EXPECT_FALSE(elsewhere.resumed);
+  ASSERT_EQ(gnio_tls_endpoint_swap(client.ep, &client.settings), GNIO_OK);
+  Visitor after;
+  visit(v, after, client.ep, first.sessions[0]);
+  EXPECT_FALSE(after.resumed);
+  // It was never offered, so this says nothing of a ticket being spent.
+  Visitor next;
+  ASSERT_FALSE(after.sessions.empty());
+  visit(v, next, client.ep, after.sessions[0]);
+  EXPECT_TRUE(next.resumed);
+}
+
+TEST(TlsSession, ADialHoldsTheOneItIsGiven) {
+  NEEDS_A_LOOP();
+  tlsfx::Quarantine q; // frees are parked, so one too early is seen
+  Visits v;
+  ClientEndpoint client(false);
+  client.ec.allocator = &q.a;
+  ASSERT_EQ(client.make(), GNIO_OK);
+  {
+    Visitor first;
+    visit(v, first, client.ep, nullptr);
+    ASSERT_FALSE(first.sessions.empty());
+    GNIO_TlsSession * s = first.sessions[0];
+    first.sessions.erase(first.sessions.begin());
+    Visitor second;
+    visit(v, second, client.ep, s, true);
+    EXPECT_TRUE(second.resumed);
+  }
+}
+
+TEST(TlsSession, OneThatHasNoPlaceIsRefused) {
+  NEEDS_A_LOOP();
+  Visits v;
+  ClientEndpoint client;
+  Visitor first;
+  visit(v, first, client.ep, nullptr);
+  ASSERT_FALSE(first.sessions.empty());
+  GNIO_DialOptions o = first.options();
+  GCU_Socket_Address a = address("127.0.0.1", v.server.port);
+  o.session = first.sessions[0];
+  GNIO_Dial * d = nullptr;
+  GNIO_Result r =
+      gnio_dial_address(v.dialer.get(), v.loop.gcu, &a, 1, &o, &d);
+  if (r == GNIO_OK) {
+    EXPECT_EQ(gnio_dial_cancel(d), GNIO_OK);
+  }
+  EXPECT_EQ(r, GNIO_ERR_INVALID);
+  // A server offers none.
+  Net n;
+  Recorder rec;
+  ASSERT_EQ(n.open(Recorder::handler(), &rec), GNIO_OK);
+  GNIO_TlsStart st;
+  std::memset(&st, 0, sizeof st);
+  st.session = first.sessions[0];
+  EXPECT_EQ(gnio_conn_start_tls(n.conn, v.server.endpoint.ep, &st),
+      GNIO_ERR_INVALID);
+  gnio_tls_session_retain(nullptr);
+  gnio_tls_session_release(nullptr);
 }
 
 int main(int argc, char ** argv) {

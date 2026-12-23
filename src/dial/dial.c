@@ -867,6 +867,7 @@ static void succeed(GNIO_Dial * d, GNIO_Attempt * a) {
     memset(&start, 0, sizeof start);
     start.host = d->tls_host;
     start.host_len = d->tls_host_len;
+    start.session = d->options.session;
     start.handshake_ms = dialer->timeouts.handshake_ms;
     (void)gnio_conn_start_tls(conn, d->options.tls, &start);
   } else {
@@ -1052,6 +1053,7 @@ static void schedule(GNIO_Dial * d) {
 static void release_endpoint(GNIO_Dial * d) {
   if (d->options.tls) {
     gnio_tls_endpoint_unhold(d->options.tls);
+    gnio_tls_session_release(d->options.session);
   }
 }
 
@@ -1202,7 +1204,8 @@ void gnio_attempt_complete(GNIO_Attempt * a, GNIO_Result result, int os_error,
 
 static GNIO_Result check_options(const GNIO_DialOptions * options) {
   if (!options || !options->on_dialed || !options->handler.on_data
-      || (options->hop_count && !options->hops)) {
+      || (options->hop_count && !options->hops)
+      || (options->session && !options->tls)) {
     return GNIO_ERR_INVALID;
   }
   if (options->hop_count) {
@@ -1279,6 +1282,7 @@ static void set_tls(GNIO_Dial * d, const char * host, size_t host_len) {
     memcpy(d->tls_host, host, host_len + 1);
     d->tls_host_len = host_len;
     gnio_tls_endpoint_hold(d->options.tls);
+    gnio_tls_session_retain(d->options.session);
   }
 }
 

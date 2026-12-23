@@ -363,6 +363,17 @@ typedef struct GNIO_ConnHandler {
   void (*on_tls_client_auth)(GNIO_Conn * conn, void * ctx,
       GTLS_ClientAuthStatus status);
   /**
+   * The server gave this client connection a session to resume with. Called
+   * once for each one, on the loop thread, in the order they came: after
+   * `on_open` or `on_tls_ready`, and before any byte the same read brought.
+   * @p session is the protocol's from here, to give back with
+   * gnio_tls_session_release(). One there is no memory for is lost and not
+   * told: resuming only saves time. NULL if the protocol keeps none; nothing
+   * is made then.
+   */
+  void (*on_tls_session)(GNIO_Conn * conn, void * ctx,
+      GNIO_TlsSession * session);
+  /**
    * The next @p len bytes `tls` accepted as early data (a TLS 1.3 server;
    * 0-RTT, RFC 9846 section 2.3), in order. **These bytes may have been
    * replayed**: whoever recorded the connection can send them again, so a
@@ -906,8 +917,9 @@ GNIO_API GNIO_EndReason gnio_conn_end_reason(const GNIO_Conn * conn);
  * server's takes no `host`, a client's requires one (a dial with TLS does
  * this itself). An upgrade as a client refuses the server's plaintext past
  * its go-ahead the same way (RFC 3207, section 4.2: what was learned before
- * TLS is discarded). A client does not resume a session
- * yet: resumption is planned with connection pooling.
+ * TLS is discarded). A client
+ * resumes a session it is given in @p start `session`, when the server takes
+ * it (gnio_conn_tls_resumed()).
  *
  * May call the protocol back.
  *
@@ -998,6 +1010,10 @@ GNIO_API GTLS_Result gnio_conn_tls_server_name(const GNIO_Conn * conn,
     const unsigned char ** name, size_t * len);
 /** @brief The protocol version (`gtls_conn_version()`); 0 for none. */
 GNIO_API uint16_t gnio_conn_tls_version(const GNIO_Conn * conn);
+/** @brief Whether the handshake resumed an earlier session
+ *         (`gtls_conn_resumed()`): no certificate was sent or checked in it.
+ *         False before the handshake completes. */
+GNIO_API bool gnio_conn_tls_resumed(const GNIO_Conn * conn);
 /** @brief The cipher suite (`gtls_conn_suite()`); 0 for none. */
 GNIO_API uint16_t gnio_conn_tls_suite(const GNIO_Conn * conn);
 /** @brief The identity served (`gtls_conn_identity()`). */
@@ -1040,6 +1056,9 @@ GNIO_API GTLS_Result gnio_conn_tls_failure(const GNIO_Conn * conn);
 /** @brief The alert this end sent when it failed (`gtls_conn_alert()`); 0 for
  *         none. */
 GNIO_API unsigned gnio_conn_tls_alert(const GNIO_Conn * conn);
+/** @brief The fatal alert the peer sent (`gtls_conn_peer_alert()`), with
+ *         ::GTLS_ERR_ALERT for a failure; 0 for none. */
+GNIO_API unsigned gnio_conn_tls_peer_alert(const GNIO_Conn * conn);
 
 #ifdef __cplusplus
 }

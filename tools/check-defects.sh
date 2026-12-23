@@ -1681,6 +1681,83 @@ plant dial-endpoint-not-held src/dial/dial.c testDial_tls \
   '    gnio_tls_endpoint_unhold(d->options.tls);' \
   ''
 
+# A session made under settings since replaced resumes, with their trust.
+plant session-of-old-settings src/tls/endpoint.c testDial_tls \
+  'TlsSession.OneOfOtherSettingsIsPassedOver' \
+  'assert: tests/unit/test_dial_tls.cpp: Value of: elsewhere.resumed' \
+  '  if (s->number != t->number) {' \
+  '  if (t->number == 0) {'
+
+# A swap keeps the number of the settings before.
+plant session-contexts-unnumbered src/tls/endpoint.c testDial_tls \
+  'TlsSession.OneOfOtherSettingsIsPassedOver' \
+  'assert: tests/unit/test_dial_tls.cpp: Value of: after.resumed' \
+  '  t->number = gcu_atomic_fetch_add_u64(&last_number, 1) + 1;' \
+  '  t->number = ep->current ? ep->current->number
+                         : gcu_atomic_fetch_add_u64(&last_number, 1) + 1;'
+
+# A TLS 1.3 ticket is offered as often as it is given.
+plant session-ticket-twice src/tls/endpoint.c testDial_tls \
+  'TlsSession.ATls13OneIsOfferedOnce' \
+  'assert: tests/unit/test_dial_tls.cpp: Value of: third.resumed' \
+  '  if (s->once
+      && ' \
+  '  if (false && '
+
+# A TLS 1.2 session is spent by its first use.
+plant session-tls12-spent src/tls/endpoint.c testDial_tls \
+  'TlsSession.ATls12OneServesAgain' \
+  'assert: tests/unit/test_dial_tls.cpp: Value of: again.resumed' \
+  '  s->once = info.version == 0x0304;' \
+  '  s->once = true;'
+
+# A dial forgets the session it was given.
+plant session-not-offered src/dial/dial.c testDial_tls \
+  'TlsSession.OneIsResumed' \
+  'assert: tests/unit/test_dial_tls.cpp: Value of: second.resumed' \
+  '    start.session = d->options.session;' \
+  ''
+
+# A dial does not hold the session it was given.
+plant session-not-held src/dial/dial.c testDial_tls \
+  'TlsSession.ADialHoldsTheOneItIsGiven' \
+  'assert: tests/unit/test_dial_tls.cpp: Value of: second.resumed' \
+  '    gnio_tls_session_retain(d->options.session);' \
+  '' \
+  '    gnio_tls_session_release(d->options.session);' \
+  ''
+
+# A session is told once nothing else is left to do.
+plant session-after-data src/conn/conn.c testTls_wrap \
+  'TlsSession.OneThatComesWithDataIsToldFirst' \
+  'assert: tests/unit/test_tls_wrap.cpp: p.r.events[1] == "session"' \
+  '    if (tls_session(c)) {
+      continue;
+    }
+' '' \
+  '    if (!progressed) {
+      break;' \
+  '    if (tls_session(c)) {
+      continue;
+    }
+    if (!progressed) {
+      break;'
+
+# A session without TLS is taken and forgotten.
+plant session-without-tls src/dial/dial.c testDial_tls \
+  'TlsSession.OneThatHasNoPlaceIsRefused' \
+  'assert: tests/unit/test_dial_tls.cpp: r == GNIO_ERR_INVALID' \
+  '
+      || (options->session && !options->tls)) {' \
+  ') {'
+
+# The alert the peer sent is told as the one this end did.
+plant peer-alert-is-ours src/conn/conn.c testTls_wrap \
+  'TlsEnd.ThePeersAlertIsTold' \
+  'assert: tests/unit/test_tls_wrap.cpp: Expected: (r.theirs) != (0u)' \
+  '  return c && c->tls ? gtls_conn_peer_alert(c->tls) : 0;' \
+  '  return c && c->tls ? gtls_conn_alert(c->tls) : 0;'
+
 # A dial with TLS hands over a connection in plaintext.
 plant dial-tls-not-started src/dial/dial.c testDial_tls \
   'DialTls.CompletesAgainstAListener' \

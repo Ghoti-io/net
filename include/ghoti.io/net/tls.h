@@ -415,6 +415,47 @@ typedef struct GNIO_HandshakeCounter {
   void * ctx;
 } GNIO_HandshakeCounter;
 
+/**
+ * @brief A session a server gave a client connection, to resume with later.
+ *
+ * It comes from GNIO_ConnHandler::on_tls_session and is offered through
+ * GNIO_DialOptions::session or GNIO_TlsStart::session. It is **a secret**: it
+ * holds the key the resumed connection starts from. It is wiped when the last
+ * reference to it is given back.
+ *
+ * A resumed handshake checks no certificate: it rests on the check the first
+ * one made. So a session belongs to the settings it was made under, and one
+ * offered to another endpoint, or to the same endpoint after
+ * gnio_tls_endpoint_swap(), is passed over and the handshake is a full one.
+ * So is one for another host, one whose time has passed, and a TLS 1.3 one
+ * that a connection has offered before: a ticket used twice lets whoever
+ * watches tell that the two connections are one client's (RFC 9846, appendix
+ * C.4).
+ *
+ * It is allocated as its endpoint's contexts are. It may outlive the endpoint,
+ * and must be given back before the endpoint's allocator is gone. Any thread
+ * may hold one, offer it or give it back.
+ */
+typedef struct GNIO_TlsSession GNIO_TlsSession;
+
+/**
+ * @brief What a session is for and until when (`gtls_session_info()`).
+ *
+ * @param session The session.
+ * @param out_info Receives the facts; what it points at lives as long as the
+ *        session.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for a NULL argument.
+ */
+GNIO_API GNIO_Result gnio_tls_session_info(const GNIO_TlsSession * session,
+    GTLS_SessionInfo * out_info);
+
+/** @brief Take one more reference to @p session; NULL does nothing. */
+GNIO_API void gnio_tls_session_retain(GNIO_TlsSession * session);
+
+/** @brief Give a reference back; the last wipes and frees the session. NULL
+ *         does nothing. */
+GNIO_API void gnio_tls_session_release(GNIO_TlsSession * session);
+
 /** @brief How gnio_conn_start_tls() starts TLS. Zero it, then set what is
  *         needed. */
 typedef struct GNIO_TlsStart {
@@ -446,6 +487,11 @@ typedef struct GNIO_TlsStart {
   const char * host;
   /** The length of `host`; 0 for a server endpoint. */
   size_t host_len;
+  /** For a client endpoint, a session to offer the server, or NULL.
+   *  Borrowed during the call. One that cannot be offered is passed over
+   *  (::GNIO_TlsSession), and gnio_conn_tls_resumed() says what became of it.
+   *  NULL for a server endpoint. */
+  GNIO_TlsSession * session;
 } GNIO_TlsStart;
 
 #ifdef __cplusplus

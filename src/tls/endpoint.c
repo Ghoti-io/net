@@ -354,6 +354,7 @@ struct GNIO_TlsCtx {
   GNIO_TlsFetcher fetcher;
   bool has_fetcher;
   bool strict;
+  uint64_t number; // the settings' own, which no other context has
   const void * built_status;
   const void * built_revocation;
 };
@@ -396,6 +397,10 @@ static void ctx_free(GNIO_TlsCtx * t) {
   a->free_fn(a->ctx, t);
 }
 
+/* The last number given to a context: a session is known by it to belong to
+ * the settings it was made under, without holding them. */
+static uint64_t last_number;
+
 /* Build a context; on failure nothing is held. */
 static GNIO_Result ctx_build(GNIO_TlsEndpoint * ep, const GNIO_TlsSettings * s,
     const GTLS_TicketKey * keys, size_t key_count, GNIO_TlsCtx ** out) {
@@ -419,6 +424,7 @@ static GNIO_Result ctx_build(GNIO_TlsEndpoint * ep, const GNIO_TlsSettings * s,
     return from_tls(r);
   }
   t->strict = cfg.strict_server_name != 0;
+  t->number = gcu_atomic_fetch_add_u64(&last_number, 1) + 1;
   t->built_status = cfg.status_store;
   t->built_revocation = cfg.revocation_store;
   if (s->fetcher && s->config->revocation_fetch != GTLS_REVOCATION_FETCH_OFF) {
@@ -674,6 +680,81 @@ GNIO_Result gnio_tls_endpoint_destroy(GNIO_TlsEndpoint * ep,
   const GNIO_Allocator * a = ep->alloc;
   a->free_fn(a->ctx, ep);
   return GNIO_OK;
+}
+
+/* ---- Sessions ------------------------------------------------------------- */
+
+struct GNIO_TlsSession {
+  const GNIO_Allocator * alloc;
+  GTLS_Session * tls;
+  uint64_t number;         // of the context it was made under
+  bool once;               // a TLS 1.3 ticket: offered by one connection
+  GCU_Atomic_Size offered; // 1 once one has
+  GCU_Atomic_Size count;
+};
+
+GNIO_TlsSession * gnio_tls_session_make(const GNIO_TlsCtx * t,
+    const GTLS_Conn * conn, size_t index) {
+  const GNIO_Allocator * a = t->ep->alloc;
+  GNIO_TlsSession * s = a->malloc_fn(a->ctx, sizeof *s);
+  if (!s) {
+    return NULL;
+  }
+  memset(s, 0, sizeof *s);
+  GTLS_SessionInfo info;
+  if (gtls_conn_session(conn, index, &s->tls) != GTLS_OK
+      || gtls_session_info(s->tls, &info) != GTLS_OK) {
+    gtls_session_free(s->tls);
+    a->free_fn(a->ctx, s);
+    return NULL;
+  }
+  s->alloc = a;
+  s->number = t->number;
+  s->once = info.version == 0x0304;
+  gcu_atomic_size_store(&s->offered, 0);
+  gcu_atomic_size_store(&s->count, 1);
+  return s;
+}
+
+GTLS_Result gnio_tls_session_offer(GNIO_TlsSession * s, const GNIO_TlsCtx * t,
+    GTLS_Conn * conn, int64_t unix_s) {
+  // tls binds a session to its host and not to what the server's certificate
+  // was checked against, so a session of other settings is stopped here.
+  if (s->number != t->number) {
+    return GTLS_OK;
+  }
+  size_t unused = 0;
+  if (s->once
+      && !gcu_atomic_size_compare_exchange(&s->offered, &unused, 1)) {
+    return GTLS_OK;
+  }
+  GTLS_Result r = gtls_conn_set_session(conn, s->tls, unix_s);
+  // Another host's, or out of time: the connection is as it was.
+  return r == GTLS_ERR_INVALID ? GTLS_OK : r;
+}
+
+GNIO_Result gnio_tls_session_info(const GNIO_TlsSession * s,
+    GTLS_SessionInfo * out) {
+  if (!s || !out) {
+    return GNIO_ERR_INVALID;
+  }
+  return gtls_session_info(s->tls, out) == GTLS_OK ? GNIO_OK
+                                                   : GNIO_ERR_INVALID;
+}
+
+void gnio_tls_session_retain(GNIO_TlsSession * s) {
+  if (s) {
+    gcu_atomic_size_fetch_add(&s->count, 1);
+  }
+}
+
+void gnio_tls_session_release(GNIO_TlsSession * s) {
+  if (!s || gcu_atomic_size_fetch_sub(&s->count, 1) != 1) {
+    return;
+  }
+  gtls_session_free(s->tls);
+  const GNIO_Allocator * a = s->alloc;
+  a->free_fn(a->ctx, s);
 }
 
 /* ---- What connections, listeners and tests use ---------------------------- */
