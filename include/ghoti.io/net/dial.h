@@ -208,7 +208,11 @@ typedef struct GNIO_DialerConfig {
    * budget is pressed (gnio_budget_pressed()). The budget's owner sets the
    * share at which that is; `limits.budget_pressure_permille` is not read
    * here. A dialer on a server's budget must be destroyed, and its
-   * connections gone, before the server can be.
+   * connections gone, before the server can be. After a TLS failure a
+   * connection's memory is held for up to two seconds more, on a loop that has
+   * to run meanwhile, and nothing tells of its end: until then
+   * gnio_server_destroy() refuses, and is to be called again. Destroying the
+   * loop releases the memory at once.
    */
   GNIO_Budget * budget;
   const GNIO_Clock * clock; ///< NULL for the system's.
