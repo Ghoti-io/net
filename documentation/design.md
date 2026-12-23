@@ -2469,6 +2469,9 @@ rules out:
 | `prefix-mapped-not-ipv4` | a prefix of mapped addresses is not the IPv4 prefix it spells | `PrefixMatch.APrefixOfMappedAddressesIsTheIPv4Prefix` |
 | `unread-foreign-lock-cleared` | keeping the receive buffer's size lets go of the send buffer's | `ServerUnread.TheSendBuffersOwnSizeIsNotLetGo` |
 | `unread-own-size-taken` | an adopted listener's own receive buffer size is let go | `ServerUnread.AnAdoptedListenersOwnSizesAreKept` |
+| `listener-fails-open` | a listener closed inside the pause's event fails with its socket open | `ListenerClose.ClosedInsideTheEventOfAPauseThatFails` |
+| `listener-close-told-early` | the close asked for is told ahead of the failure it met | `ListenerClose.ClosedInsideTheEventOfAPauseThatFails` |
+| `listener-close-told-open` | the close is told of before the socket closes | `ListenerClose.ItsAddressIsFreeAtTheEvent` |
 | `prefix-mapped-not-matched` | an IPv4 prefix no longer matches the IPv4-mapped form of its addresses | `PrefixMatch.AnIPv4PrefixMatchesItsAddressesAndTheirMappedForm` |
 | `prefix-length-unchecked` | a prefix longer than its family's addresses compares the bytes past them | `PrefixMatch.WhatCannotBeAPrefixMatchesNothing` |
 | `conn-local-certificate-not-passed` | the certificate served is answered empty rather than read from the connection | `TlsWrap.TheCertificateServedIsReadFromTheConnection` |
