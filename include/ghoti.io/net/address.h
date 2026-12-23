@@ -49,7 +49,9 @@ extern "C" {
  *
  * An address is in one class at most; a public address is in none. An address
  * that carries another (an IPv4-mapped or IPv4-translated IPv6 address, NAT64,
- * 6to4) is in the class of the one it carries.
+ * 6to4) is in the class of the one it carries. A network that translates with a
+ * NAT64 prefix of its own (RFC 6052 section 2.2) cannot be told from any other:
+ * such an address is judged by its prefix alone.
  */
 typedef enum GNIO_AddressClass {
   GNIO_ADDRESS_UNSPECIFIED = 1u << 0, ///< 0.0.0.0/8 and `::`.
@@ -62,9 +64,13 @@ typedef enum GNIO_AddressClass {
   GNIO_ADDRESS_METADATA = 1u << 4,
   /** 224.0.0.0/4, the limited broadcast address and ff00::/8. */
   GNIO_ADDRESS_MULTICAST = 1u << 5,
-  /** 240.0.0.0/4, 192.0.0.0/24, 192.88.99.0/24, the documentation and
-   *  benchmarking ranges (2001:2::/48 and 3fff::/20 among them), Teredo, and
-   *  100::/64. */
+  /** Every other block that IANA's registries of special-purpose addresses do
+   *  not call globally reachable: 240.0.0.0/4, 192.0.0.0/24, 192.88.99.0/24,
+   *  the documentation and benchmarking ranges, 100::/64, 100:0:0:1::/64,
+   *  5f00::/16, Teredo, and what of 2001::/23 is not assigned to a public use.
+   *  Also the anycast addresses for port mapping, TURN and service registration
+   *  (192.0.0.9, 192.0.0.10, 2001:1::1 to 2001:1::3): IANA calls them
+   *  reachable, and what answers is a server of the caller's own network. */
   GNIO_ADDRESS_RESERVED = 1u << 6,
   GNIO_ADDRESS_ALL = 0x7fu            ///< Every class above.
 } GNIO_AddressClass;

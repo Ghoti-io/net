@@ -254,7 +254,8 @@ endif
 INCLUDE := -I include/ -I $(GEN_DIR)/
 
 # libver-gen writes the generated header, which needs no dependency.
-DEPLESS_GOALS := docs docs-pdf clean fuzz-clean cloc help libver-gen specs
+DEPLESS_GOALS := docs docs-pdf clean fuzz-clean cloc help libver-gen specs \
+	check-address-table
 ifeq ($(filter-out $(DEPLESS_GOALS),$(or $(MAKECMDGOALS),all)),)
 SKIP_DEP_CHECK := 1
 endif
@@ -424,7 +425,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 
 .PHONY: test-tsan check-alloc-sweep check-gate-tools check-gate-plants
 .PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-harden check-aliasing check-edges check-counters
-.PHONY: check-defects check-defects-selftest fuzz-replay specs check-interop interop-plants check-interop-anchors
+.PHONY: check-address-table check-defects check-defects-selftest fuzz-replay specs check-interop interop-plants check-interop-anchors
 .PHONY: libver-gen
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
@@ -598,6 +599,13 @@ interop-plants: $(INTEROP_PROGRAMS) ## Plant each interop defect in a scratch co
 
 check-interop-anchors: ## Fail if an interop plant no longer applies exactly once
 	@python3 tools/oracle/interop.py --anchors
+
+# Not in make test: IANA changes the registries in place, so this fails, rightly,
+# on the day it does, in a tree nobody touched.
+ADDRESS_REGISTRY_DIR ?= $(BUILD_DIR)/address-registry
+check-address-table: ## Compare src/address/special.inc with a fresh copy of IANA's registries
+	@python3 -B tools/make-address-table.py fetch $(ADDRESS_REGISTRY_DIR)
+	@python3 -B tools/make-address-table.py check $(ADDRESS_REGISTRY_DIR)
 
 specs: ## Download the cited specification texts into .specs/ and check their pins
 	@tools/specs/fetch.sh

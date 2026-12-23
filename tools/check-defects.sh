@@ -4468,25 +4468,25 @@ plant prefix-mapped-taken src/address/address.c testPrefix \
   '(false && bits >= 96 && memcmp'
 
 # 172.16.0.0/12 is taken for 172.0.0.0/11.
-plant address-private-172 src/address/class.c testAddress \
+plant address-private-172 src/address/special.inc testAddress \
   'AddressClass.EveryClassOfIpv4' \
   'assert: tests/unit/test_address.cpp: class_of(c.text) == c.cls' \
-  '(a[0] == 172 && (a[1] & 0xf0) == 16)' \
-  '(a[0] == 172 && (a[1] & 0xe0) == 0)'
+  '{{172, 16}, 12, GNIO_ADDRESS_PRIVATE}' \
+  '{{172, 0}, 11, GNIO_ADDRESS_PRIVATE}'
 
 # Only 0.0.0.0 is unspecified, not its network.
-plant address-unspecified-slash-8 src/address/class.c testAddress \
+plant address-unspecified-slash-8 src/address/special.inc testAddress \
   'AddressClass.EveryClassOfIpv4' \
   'assert: tests/unit/test_address.cpp: class_of(c.text) == c.cls' \
-  '  if (a[0] == 0) {' \
-  '  if (a[0] == 0 && a[1] == 0 && a[2] == 0 && a[3] == 0) {'
+  '  {{0}, 8, GNIO_ADDRESS_UNSPECIFIED},' \
+  '  {{0}, 32, GNIO_ADDRESS_UNSPECIFIED},'
 
 # The commonest metadata address is not named.
-plant address-metadata-unnamed src/address/class.c testAddress \
+plant address-metadata-unnamed src/address/special.inc testAddress \
   'AddressClass.ACloudMetadataAddressIsNeitherLinkLocalNorPrivate' \
   'assert: tests/unit/test_address.cpp: class_of(text) == M' \
-  '  if (is_v4(a, 169, 254, 169, 254) || is_v4(a, 169, 254, 170, 2) ||' \
-  '  if (is_v4(a, 169, 254, 169, 1) || is_v4(a, 169, 254, 170, 2) ||'
+  '{{169, 254, 169, 254}, 32,' \
+  '{{169, 254, 169, 1}, 32,'
 
 # Allowing link-local addresses allows the metadata service.
 plant address-metadata-is-link-local src/address/class.c testAddress \
@@ -4500,11 +4500,41 @@ plant address-metadata-is-link-local src/address/class.c testAddress \
   return (c & ~allow) == 0;'
 
 # fe80::/10 is taken for fe80::/9.
-plant address-v6-link-local-wide src/address/class.c testAddress \
+plant address-v6-link-local-wide src/address/special.inc testAddress \
   'AddressClass.EveryClassOfIpv6' \
   'assert: tests/unit/test_address.cpp: class_of(c.text) == c.cls' \
-  '  if (a[0] == 0xfe && (a[1] & 0xc0) == 0x80) {' \
-  '  if (a[0] == 0xfe && (a[1] & 0x80) == 0x80) {'
+  '  {{0xfe, 0x80}, 10, GNIO_ADDRESS_LINK_LOCAL},' \
+  '  {{0xfe, 0x80}, 9, GNIO_ADDRESS_LINK_LOCAL},'
+
+# A block narrower than a whole number of octets is matched by its octets alone.
+plant address-prefix-rest-ignored src/address/class.c testAddress \
+  'AddressClass.EveryClassOfIpv6' \
+  'assert: tests/unit/test_address.cpp: class_of(c.text) == c.cls' \
+  '      (rest == 0 || ((a[whole] ^ block->prefix[whole]) >> (8 - rest)) == 0);' \
+  '      rest < 8;'
+
+# The segment-routing block is public.
+plant address-srv6-public src/address/special.inc testAddress \
+  'AddressClass.EveryClassOfIpv6' \
+  'assert: tests/unit/test_address.cpp: class_of(c.text) == c.cls' \
+  '{{0x5f, 0x00}, 16, GNIO_ADDRESS_RESERVED}' \
+  '{{0x5f, 0x00}, 16, 0}'
+
+# What of 2001::/23 nobody was assigned is public.
+plant address-protocol-block-public src/address/special.inc testAddress \
+  'AddressClass.EveryClassOfIpv6' \
+  'assert: tests/unit/test_address.cpp: class_of(c.text) == c.cls' \
+  '{{0x20, 0x01, 0x00}, 23, GNIO_ADDRESS_RESERVED}' \
+  '{{0x20, 0x01, 0x00}, 23, 0}'
+
+# The widest block that holds an address decides, not the narrowest.
+plant address-widest-block-decides src/address/class.c testAddress \
+  'AddressClass.EveryClassOfIpv6' \
+  'assert: tests/unit/test_address.cpp: class_of(c.text) == c.cls' \
+  '  for (size_t i = 0; i < count; i++) {
+    if (has_prefix(a, &blocks[i])) {' \
+  '  for (size_t i = count; i-- > 0;) {
+    if (has_prefix(a, &blocks[i])) {'
 
 # An IPv4-mapped address is not judged as the address it carries.
 plant address-mapped-unwrapped src/address/class.c testAddress \
@@ -4517,10 +4547,10 @@ plant address-mapped-unwrapped src/address/class.c testAddress \
 plant address-nat64-unwrapped src/address/class.c testAddress \
   'AddressClass.AnAddressInsideAnotherIsJudgedAsTheOneItCarries' \
   'assert: tests/unit/test_address.cpp: class_of(c.text) == c.cls' \
-  '    if (all_zero(a + 4, 8)) {
-      return classify_v4(a + 12);' \
-  '    if (all_zero(a + 4, 8)) {
-      return 0;'
+  '      all_zero(a + 4, 8)) {
+    return classify_v4(a + 12);' \
+  '      all_zero(a + 4, 8)) {
+    return 0;'
 
 # Every 6to4 address is public.
 plant address-6to4-unwrapped src/address/class.c testAddress \

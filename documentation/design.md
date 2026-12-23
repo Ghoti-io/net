@@ -1937,8 +1937,18 @@ broadcast, reserved) or in none, which is a public address. One that carries
 another (IPv4-mapped, IPv4-translated and IPv4-compatible IPv6 addresses, NAT64,
 6to4) is in the class of the one it carries, so `::ffff:127.0.0.1` is loopback.
 The metadata services (169.254.169.254 and its kin) are a class of their own,
-which allowing link-local or private addresses does not allow. A
-`GNIO_AddressRule` is the set of classes allowed besides public addresses, and
+which allowing link-local or private addresses does not allow. The blocks are
+IANA's two registries of special-purpose addresses, written into
+`src/address/special.inc` by `tools/make-address-table.py`, which holds the
+class of each: one that the registry does not call globally reachable is
+reserved unless it has a class of its own, and the narrowest block that holds
+an address decides. Against the registry, the anycast addresses for port
+mapping, TURN and service registration are reserved too, since what answers
+them is a server of the caller's own network. `make check-address-table`
+compares the table with a fresh copy of the registries. IANA changes those in
+place, so it is not part of `make test`, where the unit tests name every block.
+A network's own NAT64 prefix cannot be recognized, and an address under one is
+judged as the IPv6 address it is. A `GNIO_AddressRule` is the set of classes allowed besides public addresses, and
 its zero value allows none.
 
 `gnio_resolver_judged` puts a rule in front of any resolver. It holds a lookup's
@@ -2549,6 +2559,10 @@ rules out:
 | `address-metadata-unnamed` | the commonest metadata address is not named | `AddressClass.ACloudMetadataAddressIsNeitherLinkLocalNorPrivate` |
 | `address-metadata-is-link-local` | allowing link-local addresses allows the metadata service | `AddressClass.ACloudMetadataAddressIsNeitherLinkLocalNorPrivate` |
 | `address-v6-link-local-wide` | fe80::/10 is taken for fe80::/9 | `AddressClass.EveryClassOfIpv6` |
+| `address-prefix-rest-ignored` | the bits of a prefix past its last whole octet are not compared | `AddressClass.EveryClassOfIpv6` |
+| `address-srv6-public` | 5f00::/16 is public | `AddressClass.EveryClassOfIpv6` |
+| `address-protocol-block-public` | the unassigned rest of 2001::/23 is public | `AddressClass.EveryClassOfIpv6` |
+| `address-widest-block-decides` | the widest block that holds an address decides, not the narrowest | `AddressClass.EveryClassOfIpv6` |
 | `address-mapped-unwrapped` | an IPv4-mapped address is not judged as the address it carries | `AddressClass.AnAddressInsideAnotherIsJudgedAsTheOneItCarries` |
 | `address-nat64-unwrapped` | every NAT64 address is public | `AddressClass.AnAddressInsideAnotherIsJudgedAsTheOneItCarries` |
 | `address-6to4-unwrapped` | every 6to4 address is public | `AddressClass.AnAddressInsideAnotherIsJudgedAsTheOneItCarries` |
