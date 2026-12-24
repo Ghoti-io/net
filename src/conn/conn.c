@@ -2035,7 +2035,7 @@ GNIO_Result gnio_conn_start_tls(GNIO_Conn * c, GNIO_TlsEndpoint * endpoint,
   bool client = gnio_tls_endpoint_role(endpoint) == GTLS_ROLE_CLIENT;
   if (client ? !host_ok(start->host, start->host_len)
              : start->host != NULL || start->host_len != 0
-                 || start->session) {
+                 || start->session || start->offer_early_data) {
     return GNIO_ERR_INVALID;
   }
   bool implicit = !c->started;
@@ -2121,6 +2121,9 @@ GNIO_Result gnio_conn_start_tls(GNIO_Conn * c, GNIO_TlsEndpoint * endpoint,
         if (r == GTLS_OK && start->session) {
           r = gnio_tls_session_offer(start->session, c->tls_ctx, c->tls,
               unix_now(c));
+        }
+        if (r == GTLS_OK && client && !start->offer_early_data) {
+          r = gtls_conn_offer_early_data(c->tls, 0);
         }
         if (r == GTLS_OK) {
           r = gtls_conn_start(c->tls);

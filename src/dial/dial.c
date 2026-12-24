@@ -918,6 +918,7 @@ static void hand_over(GNIO_Dial * d, const GNIO_Transport * transport) {
     start.host = d->tls_host;
     start.host_len = d->tls_host_len;
     start.session = d->options.session;
+    start.offer_early_data = d->options.offer_early_data;
     start.handshake_ms = dialer->timeouts.handshake_ms;
     (void)gnio_conn_start_tls(conn, d->options.tls, &start);
   } else {
@@ -1342,7 +1343,7 @@ void gnio_attempt_complete(GNIO_Attempt * a, GNIO_Result result, int os_error,
 
 static GNIO_Result check_options(const GNIO_DialOptions * options) {
   if (!options || !options->on_dialed || !options->handler.on_data
-      || (options->session && !options->tls)) {
+      || ((options->session || options->offer_early_data) && !options->tls)) {
     return GNIO_ERR_INVALID;
   }
   return GNIO_OK;

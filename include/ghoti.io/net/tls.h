@@ -492,6 +492,14 @@ typedef struct GNIO_TlsStart {
    *  (::GNIO_TlsSession), and gnio_conn_tls_resumed() says what became of it.
    *  NULL for a server endpoint. */
   GNIO_TlsSession * session;
+  /**
+   * For a client endpoint, nonzero to offer early data with `session`, where
+   * the session and the endpoint's settings permit it, so that
+   * gnio_conn_write_early() can be called. 0, the default, offers none: the
+   * session is resumed all the same, and the server sees no `early_data`. 0 for
+   * a server endpoint.
+   */
+  int offer_early_data;
 } GNIO_TlsStart;
 
 #ifdef __cplusplus

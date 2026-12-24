@@ -5467,6 +5467,12 @@ plant early-write-goes src/conn/conn.c testDial_tls \
   'gtls_conn_write_early(c->tls, data, len, &taken)' \
   'gtls_conn_write_early(c->tls, data, 0, &taken)'
 
+plant early-offered-unasked src/conn/conn.c testDial_tls \
+  'TlsSession.EarlyDataIsOfferedOnlyWhenAsked' \
+  'assert: tests/unit/test_dial_tls.cpp: got.wrote == GNIO_ERR_REFUSED' \
+  'r = gtls_conn_offer_early_data(c->tls, 0);' \
+  'r = GTLS_OK;'
+
 # A method that was not offered is gone along with.
 plant socks-method-not-offered src/dial/socks5.c testDial_route \
   'Socks5.WhatAProxyMayNotSay' \

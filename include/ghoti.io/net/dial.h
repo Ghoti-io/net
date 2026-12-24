@@ -199,6 +199,9 @@ typedef struct GNIO_DialOptions {
    *  is passed over, and the handshake is a full one. It is not part of the
    *  pool key. ::GNIO_ERR_INVALID without `tls`. */
   GNIO_TlsSession * session;
+  /** With `session`, nonzero to offer early data too
+   *  (GNIO_TlsStart::offer_early_data). ::GNIO_ERR_INVALID without `tls`. */
+  int offer_early_data;
 } GNIO_DialOptions;
 
 /**

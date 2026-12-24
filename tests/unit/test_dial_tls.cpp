@@ -735,7 +735,7 @@ struct Early {
 };
 
 void early_visit(Visits & v, GNIO_TlsEndpoint * tls, GNIO_TlsSession * session,
-    Early & got) {
+    Early & got, int offer = 1) {
   Visitor c;
   static Early * out;
   out = &got;
@@ -770,6 +770,7 @@ void early_visit(Visits & v, GNIO_TlsEndpoint * tls, GNIO_TlsSession * session,
   o.tls_host = "toy.test";
   o.tls_host_len = 8;
   o.session = session;
+  o.offer_early_data = offer;
   ASSERT_EQ(gnio_dial_address(v.dialer.get(), v.loop.gcu, &a, 1, &o, &c.dial),
       GNIO_OK);
   // The caller says what had to come.
@@ -819,6 +820,31 @@ TEST(TlsSession, EarlyDataIsWrittenWhileTheHandshakeRuns) {
     EXPECT_EQ(got.after, GNIO_ERR_REFUSED);
     EXPECT_EQ(got.echoed, "these go first+more");
   }
+}
+
+TEST(TlsSession, EarlyDataIsOfferedOnlyWhenAsked) {
+  NEEDS_A_LOOP();
+  Visits v;
+  v.server.endpoint.sc->cfg.max_early_data = 1024;
+  v.server.endpoint.sc->cfg.anti_replay =
+      +[](void *, const GTLS_EarlyOffer *) { return 1; };
+  ASSERT_EQ(gnio_tls_endpoint_swap(
+                v.server.endpoint.ep, &v.server.endpoint.settings),
+      GNIO_OK);
+  ClientEndpoint client(false);
+  client.cfg.max_early_data = 1024;
+  ASSERT_EQ(client.make(), GNIO_OK);
+  Visitor first;
+  visit(v, first, client.ep, nullptr);
+  ASSERT_FALSE(first.sessions.empty());
+  Early got;
+  got.first = "after the handshake";
+  early_visit(v, client.ep, first.sessions[0], got, 0);
+  ASSERT_TRUE(got.open);
+  EXPECT_EQ(got.wrote, GNIO_ERR_REFUSED);
+  EXPECT_EQ(got.taken, 0u);
+  EXPECT_EQ(got.status, GTLS_EARLY_NONE);
+  EXPECT_EQ(got.echoed, "after the handshake+more");
 }
 
 TEST(TlsSession, ATls13OneIsOfferedOnce) {

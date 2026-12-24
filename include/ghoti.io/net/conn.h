@@ -1032,7 +1032,8 @@ GNIO_API GTLS_Result gnio_conn_tls_peer_chain(const GNIO_Conn * conn,
  *        connection whose handshake is under way.
  *
  * The connection was started with a session that permits early data, by an
- * endpoint whose settings offer it. gnio_conn_write() takes nothing until the
+ * endpoint whose settings offer it, and asking for it
+ * (GNIO_TlsStart::offer_early_data). gnio_conn_write() takes nothing until the
  * handshake is over; this takes what may go before that. A call that would take
  * the total past what the session and the settings permit takes nothing.
  *
