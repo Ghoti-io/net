@@ -382,7 +382,8 @@ struct Fixture;
 
 struct Peer {
   Fixture * f = nullptr;
-  GNIO_Conn * conn = nullptr;
+  // Set by on_open on its loop's thread, after what else it records there.
+  std::atomic<GNIO_Conn *> conn{nullptr};
   GNIO_ConnInfo info;
   GNIO_EndReason end = GNIO_END_OPEN; // (Fixture::m)
   // Written on a loop's thread and read on the test's.
@@ -574,7 +575,6 @@ struct Fixture {
     std::memset(h, 0, sizeof *h);
     h->on_open = [](GNIO_Conn * c, void * ctx) {
       Peer * p = static_cast<Peer *>(ctx);
-      p->conn = c;
       const GNIO_ConnInfo * i = gnio_conn_info(c);
       p->info_from_conn = i && i->loop == p->info.loop
           && i->peer.port == p->info.peer.port;
@@ -587,6 +587,7 @@ struct Fixture {
         (void)gnio_conn_set_deadline(c,
             gnio_conn_now_ms(c) + p->f->deadline_ms);
       }
+      p->conn = c;
     };
     h->on_data = [](GNIO_Conn * c, void * ctx, const uint8_t * d, size_t n) {
       Peer * p = static_cast<Peer *>(ctx);
@@ -1261,8 +1262,13 @@ TEST(ServerUnread, ABoundPastTheOptionsLeavesTheSystemsOwn) {
   Upload one;
   ASSERT_NO_FATAL_FAILURE(one.connect(f, t, f.listen()));
   // The system gives more only to a reader that keeps up, which one under
-  // Valgrind may not: there, only that it was not told to keep the size.
+  // Valgrind or ThreadSanitizer may not: there, only that it was not told to
+  // keep the size.
+#ifdef __SANITIZE_THREAD__
+  const bool slow = true;
+#else
   const bool slow = under_valgrind();
+#endif
   const uint64_t largest = one.upload(
       [&] { return one.size() > 2 * MiB; }, slow ? 2000ms : 30000ms);
   EXPECT_TRUE(slow || largest > 2 * MiB) << largest;
@@ -4450,10 +4456,10 @@ TEST(ServerTls, AListenerServesTlsFromTheStart) {
     TlsClient t;
     ASSERT_TRUE(t.sock.connect_to(a));
     ASSERT_TRUE(f.wait_accepted(1));
-    EXPECT_EQ(f.peer(0)->conn, nullptr) << "on_open before the handshake";
+    EXPECT_EQ(f.peer(0)->conn.load(), nullptr) << "on_open before the handshake";
     ASSERT_TRUE(t.handshake());
     EXPECT_TRUE(t.echo("over tls"));
-    EXPECT_NE(f.peer(0)->conn, nullptr);
+    EXPECT_NE(f.peer(0)->conn.load(), nullptr);
     EXPECT_TRUE(eventually([&] { return stats_of(f.s).handshakes == 0; }));
   }
 }
