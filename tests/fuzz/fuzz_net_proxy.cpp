@@ -281,7 +281,7 @@ Reading oracle_v1(const std::vector<uint8_t> & d) {
     o.v = Verdict::Refused;
     return o;
   }
-  std::string line(d.begin() + 6, d.begin() + std::ptrdiff_t(end));
+  std::string line(reinterpret_cast<const char *>(d.data()) + 6, end - 6);
   o.v = Verdict::Refused;
   if (line == "UNKNOWN" || line.compare(0, 8, "UNKNOWN ") == 0) {
     o.v = Verdict::Header;

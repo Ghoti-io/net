@@ -957,7 +957,8 @@ static bool flush(GNIO_Conn * c) {
     } else {
       // Plaintext, or what was queued before an upgrade: it goes out as it
       // is, ahead of every TLS byte.
-      p = c->out + c->out_start;
+      // Nothing has been queued yet: there is no buffer to point into.
+      p = c->out == NULL ? NULL : c->out + c->out_start;
       len = c->tls ? c->raw_len : c->out_len;
     }
     if (len == 0) {
