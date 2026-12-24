@@ -3195,7 +3195,7 @@ TEST(ServerAcceptErrors, AConnectionAbortedBeforeItsAcceptDelaysNobody) {
   f.s->accept_start = AbortedAccepts::start;
   GCU_Socket_Address a = f.listen();
   Client c;
-  ASSERT_TRUE(c.connect_to(a));
+  EXPECT_TRUE(c.connect_to(a));
   expect_echo(c, "next");
   GNIO_ServerStats st = stats_of(f.s);
   EXPECT_EQ(st.accept_errors, 1000u);

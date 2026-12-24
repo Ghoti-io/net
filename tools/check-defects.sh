@@ -1294,7 +1294,7 @@ plant accept-aborted-pauses src/server/server.c testServer \
 # ... or closes it, so any client can stop the service.
 plant accept-aborted-closes-the-listener src/server/server.c testServer \
   'ServerAcceptErrors.AConnectionAbortedBeforeItsAcceptDelaysNobody' \
-  'assert: tests/unit/test_server.cpp: Value of: c.connect_to(a)' \
+  'assert: tests/unit/test_server.cpp: st.accept_errors == 1000u' \
   '  case GNIO_ACCEPT_RETRY:
     arm_accept(l);
     break;' '  case GNIO_ACCEPT_RETRY:
@@ -1631,8 +1631,8 @@ plant server-host-accepted src/conn/conn.c testDial_tls \
   'DialTls.TheRoleDecidesWhetherAHostIsGiven' \
   'assert: tests/unit/test_dial_tls.cpp: ghotiio_net_0_gnio_conn_start_tls(u.conn, server_side.ep, &s) == GNIO_ERR_INVALID' \
   '             : start->host != NULL || start->host_len != 0
-                 || start->session) {' \
-  '             : start->session != NULL) {'
+                 || start->session || start->offer_early_data) {' \
+  '             : start->session != NULL || start->offer_early_data) {'
 
 # A client handshake takes a place under the loop's cap.
 plant client-handshake-counted src/conn/conn.c testDial_tls \
@@ -1749,7 +1749,7 @@ plant session-without-tls src/dial/dial.c testDial_tls \
   'TlsSession.OneThatHasNoPlaceIsRefused' \
   'assert: tests/unit/test_dial_tls.cpp: r == GNIO_ERR_INVALID' \
   '
-      || (options->session && !options->tls)) {' \
+      || ((options->session || options->offer_early_data) && !options->tls)) {' \
   ') {'
 
 # The alert the peer sent is told as the one this end did.
