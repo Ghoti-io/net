@@ -5360,16 +5360,6 @@ plant socks-reply-ignored src/dial/socks5.c testDial_route \
   '  if (s->have >= 2 && s->in[1] != 0) {' \
   '  if (s->have >= 2 && s->in[1] == 0xFF) {'
 
-# A method that was not offered is gone along with.
-plant socks-method-not-offered src/dial/socks5.c testDial_route \
-  'Socks5.WhatAProxyMayNotSay' \
-  'assert: tests/unit/test_dial_route.cpp: s.hear(a.said, cut) == a.step' \
-  '    if (!h->username_len) {
-      return GNIO_HOP_BROKEN; // It was not offered.
-    }
-' \
-  ''
-
 # A refused place is taken for reached.
 plant fuzz-tunnel-step src/dial/socks5.c fuzz-replay \
   'step' \
@@ -5463,6 +5453,16 @@ plant fuzz-tunnel-freed src/dial/hop.c fuzz-replay \
 }
 
 // ---- For'
+
+# A method that was not offered is gone along with.
+plant socks-method-not-offered src/dial/socks5.c testDial_route \
+  'Socks5.WhatAProxyMayNotSay' \
+  'assert: tests/unit/test_dial_route.cpp: s.hear(a.said, cut) == a.step' \
+  '    if (!h->username_len) {
+      return GNIO_HOP_BROKEN; // It was not offered.
+    }
+' \
+  ''
 
 # ---- Run what was queued above ---------------------------------------------------
 

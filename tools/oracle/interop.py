@@ -347,11 +347,11 @@ PLANTS = {
     # server is sent a name, and a certificate without the address passes.
     "interop-dial-sni-for-an-address": (
         "src/dial/dial.c",
-        [("          || !tls_name(options->tls_host ? options->tls_host : n.host,\n"
-          "              options->tls_host ? options->tls_host_len : n.host_len,",
-          "          || !tls_name(options->tls_host ? options->tls_host\n"
+        [("      && !gnio_dial_tls_name(options->tls_host ? options->tls_host : n.host,\n"
+          "          options->tls_host ? options->tls_host_len : n.host_len,",
+          "      && !gnio_dial_tls_name(options->tls_host ? options->tls_host\n"
           "              : n.literal ? \"localhost\" : n.host,\n"
-          "              options->tls_host ? options->tls_host_len\n"
+          "          options->tls_host ? options->tls_host_len\n"
           "              : n.literal ? 9 : n.host_len,")],
         {**every(DIAL_CASES, ["ipv4", "ipv6"], r"the server name 'localhost', not None"),
          **every(DIAL_CASES, ["wrong-name"], r"^served, where")}),
