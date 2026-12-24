@@ -1118,7 +1118,10 @@ TEST(DialRoute, WhatLingersIsBoundedAndCounted) {
   // Half of the eighth above the pressure share is for what lingers, and all of it free.
   EXPECT_TRUE(gnio_budget_linger_begin(budget, 262144)) << "counted off";
   gnio_budget_linger_end(budget, 262144);
-  gnio_budget_destroy(budget);
+  // The last connection's memory goes on a later turn of the loop.
+  EXPECT_TRUE(loop.until([&] { return gnio_budget_in_use(budget) == 0; }))
+      << gnio_budget_in_use(budget);
+  EXPECT_EQ(gnio_budget_destroy(budget), GNIO_OK);
   gnio_route_release(r);
 }
 
