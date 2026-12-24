@@ -1262,12 +1262,13 @@ TEST(ServerUnread, ABoundPastTheOptionsLeavesTheSystemsOwn) {
   Upload one;
   ASSERT_NO_FATAL_FAILURE(one.connect(f, t, f.listen()));
   // The system gives more only to a reader that keeps up, which one under
-  // Valgrind or ThreadSanitizer may not: there, only that it was not told to
-  // keep the size.
+  // Valgrind, ThreadSanitizer or an emulator (GNIO_TEST_SLOW) may not: there,
+  // only that it was not told to keep the size.
 #ifdef __SANITIZE_THREAD__
   const bool slow = true;
 #else
-  const bool slow = under_valgrind();
+  const bool slow =
+      under_valgrind() || std::getenv("GNIO_TEST_SLOW") != nullptr;
 #endif
   const uint64_t largest = one.upload(
       [&] { return one.size() > 2 * MiB; }, slow ? 2000ms : 30000ms);
