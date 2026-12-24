@@ -2218,6 +2218,30 @@ GTLS_Result gnio_conn_tls_peer_chain(const GNIO_Conn * c,
   return c && c->tls ? gtls_conn_peer_chain(c->tls, out) : GTLS_ERR_INVALID;
 }
 
+GNIO_Result gnio_conn_write_early(GNIO_Conn * c, const uint8_t * data,
+    size_t len, size_t * out_taken) {
+  if (!c || (!data && len > 0) || !out_taken || !c->started || c->ended
+      || c->shut_requested) {
+    return GNIO_ERR_INVALID;
+  }
+  *out_taken = 0;
+  if (!c->tls) { // once the server has answered, tls refuses
+    return GNIO_ERR_REFUSED;
+  }
+  size_t taken = 0;
+  enter(c);
+  GTLS_Result r = gtls_conn_write_early(c->tls, data, len, &taken);
+  bool cancelled = leave(c); // which sends what tls made of it
+  if (r == GTLS_ERR_OOM) {
+    return GNIO_ERR_OOM;
+  }
+  if (r != GTLS_OK && r != GTLS_ERR_LIMIT) {
+    return GNIO_ERR_REFUSED;
+  }
+  *out_taken = r == GTLS_OK ? taken : 0;
+  return cancelled ? GNIO_ERR_CANCELLED : GNIO_OK;
+}
+
 GTLS_Result gnio_conn_tls_early_status(const GNIO_Conn * c,
     GTLS_EarlyStatus * out_status) {
   return c && c->tls ? gtls_conn_early_status(c->tls, out_status)

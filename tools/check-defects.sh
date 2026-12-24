@@ -5454,6 +5454,13 @@ plant fuzz-tunnel-freed src/dial/hop.c fuzz-replay \
 
 // ---- For'
 
+# Early data: it goes while the handshake runs, and only what the session permits.
+plant early-write-goes src/conn/conn.c testDial_tls \
+  'TlsSession.EarlyDataIsWrittenWhileTheHandshakeRuns' \
+  'assert: tests/unit/test_dial_tls.cpp: got.taken == k.taken' \
+  'gtls_conn_write_early(c->tls, data, len, &taken)' \
+  'gtls_conn_write_early(c->tls, data, 0, &taken)'
+
 # A method that was not offered is gone along with.
 plant socks-method-not-offered src/dial/socks5.c testDial_route \
   'Socks5.WhatAProxyMayNotSay' \

@@ -723,6 +723,104 @@ TEST(TlsSession, OneIsResumed) {
   EXPECT_TRUE(second.resumed);
 }
 
+// A visit that writes early from `on_dialed`, and what became of it.
+struct Early {
+  std::string first;
+  std::string echoed;
+  GNIO_Result wrote = GNIO_ERR_INTERNAL;
+  GNIO_Result after = GNIO_ERR_INTERNAL;
+  size_t taken = 0;
+  GTLS_EarlyStatus status = GTLS_EARLY_NONE;
+  bool open = false;
+};
+
+void early_visit(Visits & v, GNIO_TlsEndpoint * tls, GNIO_TlsSession * session,
+    Early & got) {
+  Visitor c;
+  static Early * out;
+  out = &got;
+  GCU_Socket_Address a = address("127.0.0.1", v.server.port);
+  GNIO_DialOptions o = c.options();
+  o.handler.on_open = [](GNIO_Conn * conn, void *) {
+    out->open = true;
+    size_t n = 0;
+    out->after = gnio_conn_write_early(
+        conn, reinterpret_cast<const uint8_t *>("x"), 1, &n);
+    (void)gnio_conn_tls_early_status(conn, &out->status);
+    // What the server has not had goes now.
+    size_t had = out->status == GTLS_EARLY_ACCEPTED ? out->taken : 0;
+    std::string rest = out->first.substr(had) + "+more";
+    (void)gnio_conn_write(conn,
+        reinterpret_cast<const uint8_t *>(rest.data()), rest.size());
+  };
+  o.handler.on_data = [](GNIO_Conn *, void *, const uint8_t * d, size_t n) {
+    out->echoed.append(reinterpret_cast<const char *>(d), n);
+  };
+  o.ctx = static_cast<Client *>(&c);
+  o.on_dialed = [](void * user, GNIO_Dial *, GNIO_Result result,
+                    GNIO_Conn * conn, const GNIO_DialReport *) {
+    static_cast<Client *>(user)->conn = conn;
+    if (result == GNIO_OK) {
+      out->wrote = gnio_conn_write_early(conn,
+          reinterpret_cast<const uint8_t *>(out->first.data()),
+          out->first.size(), &out->taken);
+    }
+  };
+  o.tls = tls;
+  o.tls_host = "toy.test";
+  o.tls_host_len = 8;
+  o.session = session;
+  ASSERT_EQ(gnio_dial_address(v.dialer.get(), v.loop.gcu, &a, 1, &o, &c.dial),
+      GNIO_OK);
+  // The caller says what had to come.
+  (void)v.loop.until([&] {
+    return got.echoed.size() >= got.first.size() + 5;
+  });
+  c.destroy();
+}
+
+TEST(TlsSession, EarlyDataIsWrittenWhileTheHandshakeRuns) {
+  NEEDS_A_LOOP();
+  // Accepted, refused, more than is permitted, and a session that permits none.
+  struct Case {
+    uint32_t allowed;
+    bool refused;
+    size_t taken;
+    GTLS_EarlyStatus status;
+  };
+  for (const Case & k : {Case{1024, false, 14, GTLS_EARLY_ACCEPTED},
+           Case{1024, true, 14, GTLS_EARLY_REJECTED},
+           Case{4, false, 0, GTLS_EARLY_ACCEPTED},
+           Case{0, false, 0, GTLS_EARLY_NONE}}) {
+    SCOPED_TRACE(std::to_string(k.allowed) + (k.refused ? " refused" : ""));
+    Visits v;
+    if (k.allowed) {
+      v.server.endpoint.sc->cfg.max_early_data = k.allowed;
+      v.server.endpoint.sc->cfg.anti_replay =
+          k.refused ? +[](void *, const GTLS_EarlyOffer *) { return 0; }
+                    : +[](void *, const GTLS_EarlyOffer *) { return 1; };
+      ASSERT_EQ(gnio_tls_endpoint_swap(v.server.endpoint.ep,
+                    &v.server.endpoint.settings),
+          GNIO_OK);
+    }
+    ClientEndpoint client(false);
+    client.cfg.max_early_data = 1024;
+    ASSERT_EQ(client.make(), GNIO_OK);
+    Visitor first;
+    visit(v, first, client.ep, nullptr);
+    ASSERT_FALSE(first.sessions.empty());
+    Early got;
+    got.first = "these go first";
+    early_visit(v, client.ep, first.sessions[0], got);
+    ASSERT_TRUE(got.open);
+    EXPECT_EQ(got.wrote, k.allowed ? GNIO_OK : GNIO_ERR_REFUSED);
+    EXPECT_EQ(got.taken, k.taken);
+    EXPECT_EQ(got.status, k.status);
+    EXPECT_EQ(got.after, GNIO_ERR_REFUSED);
+    EXPECT_EQ(got.echoed, "these go first+more");
+  }
+}
+
 TEST(TlsSession, ATls13OneIsOfferedOnce) {
   NEEDS_A_LOOP();
   Visits v;

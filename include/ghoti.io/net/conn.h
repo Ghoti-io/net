@@ -1028,6 +1028,35 @@ GNIO_API GTLS_Result gnio_conn_tls_local_certificate(const GNIO_Conn * conn,
 GNIO_API GTLS_Result gnio_conn_tls_peer_chain(const GNIO_Conn * conn,
     GTLS_PeerChain * out);
 /**
+ * @brief Send bytes as TLS early data (RFC 8446, section 2.3), on a client's
+ *        connection whose handshake is under way.
+ *
+ * The connection was started with a session that permits early data, by an
+ * endpoint whose settings offer it. gnio_conn_write() takes nothing until the
+ * handshake is over; this takes what may go before that. A call that would take
+ * the total past what the session and the settings permit takes nothing.
+ *
+ * **What is sent this way can be replayed** by anyone who records it, so give
+ * only what may be acted on twice. **The server may refuse it**, and then has
+ * not had it: once the handshake is over, gnio_conn_tls_early_status() says
+ * which, and nothing is kept here to send again. A caller that sends it again
+ * checks first that the protocol chosen is the one it wrote in.
+ *
+ * @param c The connection.
+ * @param data The bytes.
+ * @param len How many.
+ * @param out_taken How many of them went, which may be fewer than @p len when
+ *                  the output is full; zero when they are more than is
+ *                  permitted. Set on ::GNIO_OK.
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for a missing argument or a connection
+ *         that is not started or has ended; ::GNIO_ERR_REFUSED without TLS,
+ *         without a session that permits early data, once the server has
+ *         answered or the handshake is over; ::GNIO_ERR_OOM.
+ */
+GNIO_API GNIO_Result gnio_conn_write_early(GNIO_Conn * c, const uint8_t * data,
+    size_t len, size_t * out_taken);
+
+/**
  * @brief What became of a client's offer of early data.
  *
  * ::gtls_conn_early_status on the connection's `tls`; which bytes were early is

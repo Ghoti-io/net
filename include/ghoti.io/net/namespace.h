@@ -143,6 +143,7 @@
 #define gnio_conn_tls_alpn GHOTIIO_NET(gnio_conn_tls_alpn)
 #define gnio_conn_tls_client_auth GHOTIIO_NET(gnio_conn_tls_client_auth)
 #define gnio_conn_tls_early_status GHOTIIO_NET(gnio_conn_tls_early_status)
+#define gnio_conn_write_early GHOTIIO_NET(gnio_conn_write_early)
 #define gnio_conn_tls_failure GHOTIIO_NET(gnio_conn_tls_failure)
 #define gnio_conn_tls_identity GHOTIIO_NET(gnio_conn_tls_identity)
 #define gnio_conn_tls_local_certificate GHOTIIO_NET(gnio_conn_tls_local_certificate)
