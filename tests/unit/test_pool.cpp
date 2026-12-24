@@ -223,6 +223,22 @@ TEST(Pool, OpensAConnectionAndKeepsItForTheNext) {
   EXPECT_EQ(s.waiting, 0u);
 }
 
+TEST(Pool, ServesAtOnceWhenAsked) {
+  Total total(10);
+  Clock clock;
+  Pool p(total, clock);
+  p.ask("A");
+  EXPECT_EQ(p.next(), "open P1 a.test for A");
+  EXPECT_EQ(gnio_pool_opened(p.at(1), 1), GNIO_OK);
+  EXPECT_EQ(p.heard(), "");
+  EXPECT_EQ(gnio_pool_serve(p.p), GNIO_OK);
+  EXPECT_EQ(p.heard(), "A has P1");
+  EXPECT_EQ(gnio_pool_serve(p.p), GNIO_OK);
+  EXPECT_EQ(p.heard(), "") << "told once";
+  EXPECT_EQ(gnio_pool_serve(nullptr), GNIO_ERR_INVALID);
+  p.done(1);
+}
+
 TEST(Pool, KeepsTargetsApart) {
   Total total(10);
   Clock clock;

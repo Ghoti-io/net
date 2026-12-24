@@ -3266,6 +3266,12 @@ plant link-not-holding-endpoint src/server/link.c testServer \
 # ---- The connection pool ----------------------------------------------------------
 
 # A request rides a connection of another scheme or TLS endpoint.
+plant pool-serve-now src/pool/pool.c testPool \
+  'Pool.ServesAtOnceWhenAsked' \
+  'assert: tests/unit/test_pool.cpp: p.heard() == "A has P1"' \
+    'turn(p); // the wake that is already posted finds nothing left' \
+    '(void)0;'
+
 plant pool-key-parts src/pool/pool.c testPool \
   'Pool.KeepsTargetsApart' \
   'assert: tests/unit/test_pool.cpp: p.places.size() == i + 2' \

@@ -358,6 +358,7 @@
 #define gnio_pool_key_equal GHOTIIO_NET(gnio_pool_key_equal)
 #define gnio_pool_acquire GHOTIIO_NET(gnio_pool_acquire)
 #define gnio_pool_tick GHOTIIO_NET(gnio_pool_tick)
+#define gnio_pool_serve GHOTIIO_NET(gnio_pool_serve)
 #define gnio_pool_destroy GHOTIIO_NET(gnio_pool_destroy)
 #define gnio_pool_stats GHOTIIO_NET(gnio_pool_stats)
 #define gnio_pool_total_create GHOTIIO_NET(gnio_pool_total_create)

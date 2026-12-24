@@ -1098,6 +1098,18 @@ GNIO_Result gnio_pool_tick(GNIO_Pool * p) {
   return GNIO_OK;
 }
 
+GNIO_Result gnio_pool_serve(GNIO_Pool * p) {
+  if (!p) {
+    return GNIO_ERR_INVALID;
+  }
+  if (p->running) {
+    p->again = true;
+  } else {
+    turn(p); // the wake that is already posted finds nothing left
+  }
+  return GNIO_OK;
+}
+
 // ---- Waiting for a place -----------------------------------------------------------
 
 GNIO_Result gnio_pool_acquire(GNIO_Pool * p, const GNIO_PoolTarget * target,

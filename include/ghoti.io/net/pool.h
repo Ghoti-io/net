@@ -269,6 +269,22 @@ GNIO_API uint64_t gnio_pool_next_wakeup(GNIO_Pool * pool);
  *         inside a callback. */
 GNIO_API GNIO_Result gnio_pool_tick(GNIO_Pool * pool);
 
+/**
+ * @brief Take now the turn that the pool would take on its loop's next one, on the
+ *        pool's thread.
+ *
+ * Waits that can be served are told from inside this call, and places are opened and
+ * closed. It is for a caller that cannot let the loop run first: a client with TLS early
+ * data to send has to have its request before the server's answer is read.
+ *
+ * From inside one of the pool's own callbacks nothing is done here, and the turn under
+ * way takes up what there is. As after gnio_pool_tick(), the pool may be gone if it was
+ * draining and this emptied it.
+ *
+ * @return ::GNIO_OK; ::GNIO_ERR_INVALID for NULL.
+ */
+GNIO_API GNIO_Result gnio_pool_serve(GNIO_Pool * pool);
+
 // ---- Waiting for a place -------------------------------------------------------
 
 /**
