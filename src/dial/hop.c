@@ -693,6 +693,14 @@ GNIO_Result gnio_hop_begin(const GNIO_HopConfig * c,
     a->free_fn(a->ctx, h);
     return r;
   }
+  // A password said at this hop or a later one is written through this
+  // connection, and so is wiped from it.
+  for (size_t i = (size_t)(c->hop - c->route->hops); i < c->route->count; i++) {
+    if (c->route->hops[i].username_len) {
+      gnio_conn_set_secret_output(h->in);
+      break;
+    }
+  }
   r = gnio_link_attach(
       transport, h->in, c->limits, c->hop_ms, c->clock, c->budget);
   if (r != GNIO_OK) {

@@ -110,6 +110,16 @@ GNIO_INTERNAL_API void gnio_conn_finish_now(GNIO_Conn * conn);
 /** Whether the FIN has gone out after everything written. */
 GNIO_INTERNAL_API bool gnio_conn_fin_sent(const GNIO_Conn * conn);
 
+/** From here on the connection wipes what it was given to write: what the transport or
+ *  tls has taken as it takes it, and the whole buffer before it grows or is freed. For a
+ *  connection that carries a credential of the library's own (the SOCKS password of
+ *  dial/hop.c). Set it before the credential is written; it cannot be unset. */
+GNIO_INTERNAL_API void gnio_conn_set_secret_output(GNIO_Conn * conn);
+
+/** Whether gnio_conn_set_secret_output() was called: a transport that copies what it is
+ *  given wipes its copy too. */
+GNIO_INTERNAL_API bool gnio_conn_output_is_secret(const GNIO_Conn * conn);
+
 /** Keep what is held while reading is paused, though both sides have closed: for a
  *  protocol that carries another connection, whose reader is only behind. */
 GNIO_INTERNAL_API void gnio_conn_set_keeps(GNIO_Conn * conn);

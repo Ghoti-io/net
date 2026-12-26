@@ -50,6 +50,7 @@
 #define _DEFAULT_SOURCE // SO_BUF_LOCK, which the C library keeps from strict C
 #endif
 
+#include <ghoti.io/security/secret.h>
 #include <ghoti.io/net/macros.h>
 
 #include <ghoti.io/cutil/clock.h>
@@ -141,6 +142,8 @@ struct GNIO_Link {
   GNIO_Budget * budget; // what counts its memory, or NULL
   bool tell;                  // the transport's close begins it
   bool fin;                   // the sending side is shut
+  // What tx holds is wiped once it is sent: the connection's output is secret.
+  bool secret_tx;
   uint8_t * rest;             // what tls had still to send
   size_t rest_len;
   size_t rest_pos;
@@ -194,6 +197,13 @@ static void settings_done(GNIO_Link * link) {
   link->info.settings = NULL;
   link->settings = NULL;
   gnio_server_settings_unref(link->server, settings);
+}
+
+static void tx_free(GNIO_Link * link) {
+  if (link->secret_tx && link->tx) {
+    (void)gsec_wipe(link->tx, link->tx_cap);
+  }
+  l_free(link->alloc, link->tx);
 }
 
 /* Free the link itself, letting go of its hold on the endpoint. */
@@ -567,6 +577,9 @@ static GNIO_IoStatus t_write(void * ctx, const uint8_t * data, size_t len,
     return GNIO_IO_WOULD_BLOCK;
   }
   size_t n = len < link->tx_cap ? len : link->tx_cap;
+  if (link->conn && gnio_conn_output_is_secret(link->conn)) {
+    link->secret_tx = true; // sticky: the connection may be gone at the free
+  }
   memcpy(link->tx, data, n);
   if (link->phase != PHASE_RUNNING
       || gcu_loop_write(link->gcu, &link->write_op, link->sock, link->tx,
@@ -744,6 +757,9 @@ static void tell_begin(GNIO_Link * link) {
  * flight, which is also how the loop's destroy reaches the link. */
 static void tell_step(GNIO_Link * link) {
   if (!gcu_loop_op_is_pending(&link->write_op)) {
+    if (link->secret_tx && link->tx) {
+      (void)gsec_wipe(link->tx, link->tx_cap);
+    }
     if (link->tx_status == GNIO_IO_OK && link->rest_pos < link->rest_len) {
       size_t n = link->rest_len - link->rest_pos;
       if (n > link->tx_cap) {
@@ -825,7 +841,7 @@ static void link_free(GNIO_Link * link) {
     (void)gcu_socket_close(link->sock);
     l_free(link->alloc, link->rest);
     l_free(link->alloc, link->rx);
-    l_free(link->alloc, link->tx);
+    tx_free(link);
     gnio_budget_linger_end(link->budget, link->linger_bytes);
     l_free_link(link); // last: its budget may be destroyed from here on
     return;
@@ -848,7 +864,7 @@ static void link_free(GNIO_Link * link) {
       s, loop, link->table, &link->key, true, !link->lingers);
   l_free(link->alloc, link->rest);
   l_free(link->alloc, link->rx);
-  l_free(link->alloc, link->tx);
+  tx_free(link);
   gnio_budget_linger_end(link->budget, link->linger_bytes);
   l_free_link(link);
   gnio_loop_check_drained(loop);

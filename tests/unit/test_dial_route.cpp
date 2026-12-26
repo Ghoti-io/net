@@ -17,6 +17,7 @@
 #include "proxy_fixture.h"
 #include "tls_fixture.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -590,6 +591,96 @@ TEST(DialRoute, ThroughSocksWithAPassword) {
     }
     gnio_route_release(r); // before the connection goes
   }
+}
+
+// An allocator that looks in every block it is given back for a password. A
+// realloc counts as giving the old block back, since it may move it.
+struct Watching {
+  static constexpr size_t HEADER = 16;
+  std::string secret;
+  size_t found = 0;
+  GNIO_Allocator a{};
+  explicit Watching(const std::string & s) : secret(s) {
+    a.ctx = this;
+    a.malloc_fn = [](void * ctx, size_t n) { return take(ctx, n); };
+    a.calloc_fn = [](void * ctx, size_t count, size_t size) {
+      void * p = take(ctx, count * size);
+      if (p) {
+        std::memset(p, 0, count * size);
+      }
+      return p;
+    };
+    a.realloc_fn = [](void * ctx, void * p, size_t n) {
+      void * q = take(ctx, n);
+      if (q && p) {
+        const size_t old = size_of(p);
+        std::memcpy(q, p, old < n ? old : n);
+        give(ctx, p);
+      }
+      return q;
+    };
+    a.free_fn = [](void * ctx, void * p) { give(ctx, p); };
+  }
+  static size_t size_of(void * p) {
+    size_t n;
+    std::memcpy(&n, static_cast<char *>(p) - HEADER, sizeof n);
+    return n;
+  }
+  static void * take(void *, size_t n) {
+    char * raw = static_cast<char *>(std::malloc(HEADER + n));
+    if (!raw) {
+      return nullptr;
+    }
+    std::memcpy(raw, &n, sizeof n);
+    std::memset(raw + HEADER, 0, n); // nothing of an earlier block's
+    return raw + HEADER;
+  }
+  static void give(void * ctx, void * p) {
+    if (!p) {
+      return;
+    }
+    auto * self = static_cast<Watching *>(ctx);
+    const std::string block(static_cast<char *>(p), size_of(p));
+    if (block.find(self->secret) != std::string::npos) {
+      self->found++;
+    }
+    std::free(static_cast<char *>(p) - HEADER);
+  }
+};
+
+TEST(DialRoute, APasswordIsNotLeftInAFreedBlock) {
+  NEEDS_A_LOOP();
+  // Long, and one unit repeated: what is written after it covers only the front
+  // of it, so any unit left in a block is the password's.
+  const std::string unit = "not-to-be-found-d9f2c1a7/";
+  std::string password;
+  while (password.size() < 200) {
+    password += unit;
+  }
+  Watching watching(unit);
+  {
+    Loop loop;
+    Place place(loop);
+    place.listen();
+    Proxy proxy(loop, Proxy::SOCKS);
+    proxy.user = "me";
+    proxy.password = password;
+    proxy.places["place.test"] = place.port;
+    proxy.listen();
+    Hops h;
+    h.socks(proxy.port);
+    with_user(h.list[0], "me", password.c_str());
+    GNIO_Route * r = nullptr;
+    ASSERT_EQ(gnio_route_create(&watching.a, h.list.data(), h.list.size(), &r), GNIO_OK);
+    {
+      Through t(loop);
+      t.config.allocator = &watching.a;
+      ASSERT_TRUE(t.run(r)) << t.failure;
+      EXPECT_TRUE(t.echoed("hello"));
+      gnio_route_release(r); // before the connection goes
+    }
+  }
+  EXPECT_EQ(watching.found, 0u);
 }
 
 TEST(DialRoute, ThroughACallersExchange) {

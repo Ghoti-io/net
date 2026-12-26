@@ -30,6 +30,7 @@
  * reading, is what the holding read provides.
  */
 
+#include <ghoti.io/security/secret.h>
 #include <ghoti.io/net/macros.h>
 
 #include <ghoti.io/net/conn.h>
@@ -79,6 +80,7 @@ struct GNIO_Conn {
   // Output not yet taken by the transport: out[out_start, out_start+out_len).
   uint8_t * out;
   size_t out_alloc;
+  bool secret_out; // gnio_conn_set_secret_output()
   size_t out_start;
   size_t out_len;
 
@@ -471,6 +473,23 @@ static void conn_free(GNIO_Conn * c, void * p) {
   }
 }
 
+/* The output buffer, whole: what was drained from it may still be in it. */
+static void out_free(GNIO_Conn * c) {
+  if (c->secret_out && c->out) {
+    (void)gsec_wipe(c->out, c->out_alloc);
+  }
+  conn_free(c, c->out);
+}
+
+/* The transport or tls has taken @p n bytes from the front of the queue. */
+static void out_taken(GNIO_Conn * c, size_t n) {
+  if (c->secret_out) {
+    (void)gsec_wipe(c->out + c->out_start, n);
+  }
+  c->out_start += n;
+  c->out_len -= n;
+}
+
 /* The handshake is over, however it ended: give its place back. */
 static void hs_release(GNIO_Conn * c) {
   c->hs_deadline = GNIO_NEVER;
@@ -587,7 +606,7 @@ static void finalize(GNIO_Conn * c) {
   c->ended_ms = now_ms(c);
   conn_free(c, c->hold);
   c->hold = NULL;
-  conn_free(c, c->out);
+  out_free(c);
   c->out = NULL;
   c->out_alloc = 0;
   conn_free(c, c->pbuf);
@@ -882,8 +901,7 @@ static bool tls_seal(GNIO_Conn * c) {
       w = c->out_len;
     }
     if (w > 0) {
-      c->out_start += w;
-      c->out_len -= w;
+      out_taken(c, w);
       if (c->out_len == 0) {
         c->out_start = 0;
       }
@@ -978,8 +996,7 @@ static bool flush(GNIO_Conn * c) {
     if (from_tls) {
       (void)gtls_conn_stream_consume(c->tls, n);
     } else {
-      c->out_start += n;
-      c->out_len -= n;
+      out_taken(c, n);
       if (c->tls) {
         c->raw_len -= n;
       }
@@ -1472,7 +1489,7 @@ static void pump(GNIO_Conn * c) {
 
 static void free_conn(GNIO_Conn * c) {
   conn_free(c, c->hold);
-  conn_free(c, c->out);
+  out_free(c);
   conn_free(c, c->pbuf);
   conn_free(c, c->phold);
   tls_free(c);
@@ -1619,6 +1636,14 @@ GNIO_Result gnio_conn_writable(GNIO_Conn * c) {
   return leave(c) ? GNIO_ERR_CANCELLED : GNIO_OK;
 }
 
+void gnio_conn_set_secret_output(GNIO_Conn * c) {
+  c->secret_out = true;
+}
+
+bool gnio_conn_output_is_secret(const GNIO_Conn * c) {
+  return c->secret_out;
+}
+
 GNIO_Result gnio_conn_write(GNIO_Conn * c, const uint8_t * data, size_t len) {
   if (!c || (!data && len > 0)) {
     return GNIO_ERR_INVALID;
@@ -1645,6 +1670,10 @@ GNIO_Result gnio_conn_write(GNIO_Conn * c, const uint8_t * data, size_t len) {
   if (c->out_start + need > c->out_alloc) {
     if (c->out_start > 0) {
       memmove(c->out, c->out + c->out_start, c->out_len);
+      if (c->secret_out) {
+        // What moved is left behind it as well.
+        (void)gsec_wipe(c->out + c->out_len, c->out_start);
+      }
       c->out_start = 0;
     }
     if (need > c->out_alloc) {
@@ -1658,9 +1687,19 @@ GNIO_Result gnio_conn_write(GNIO_Conn * c, const uint8_t * data, size_t len) {
       if (cap > c->out_max && need <= c->out_max) {
         cap = c->out_max;
       }
-      uint8_t * grown = c->alloc->realloc_fn(c->alloc->ctx, c->out, cap);
+      // realloc may move the block and leave the old one as it was, so one
+      // that carries a secret is copied and wiped here.
+      uint8_t * grown = c->secret_out
+          ? conn_alloc(c, cap)
+          : c->alloc->realloc_fn(c->alloc->ctx, c->out, cap);
       if (!grown) {
         return GNIO_ERR_OOM;
+      }
+      if (c->secret_out) {
+        if (c->out_len > 0) {
+          memcpy(grown, c->out, c->out_len); // compacted above
+        }
+        out_free(c);
       }
       c->out = grown;
       c->out_alloc = cap;
